@@ -7,11 +7,12 @@ use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::header::{CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
 use hyper::{Request, StatusCode, Uri};
-use lettre::message::{Mailbox, MultiPart};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use minijinja::value::Value;
 use minijinja::{AutoEscape, Environment, context};
+use serde::Deserialize;
 use sha2::Sha256;
 
 use super::presentation::{self, truncate_chars};
@@ -212,16 +213,41 @@ impl NotificationSender for SmtpSender {
                 "expected SMTP channel configuration",
             ));
         };
-        let payload: NotificationPayload = serde_json::from_str(context.payload_json)
-            .map_err(|error| DeliveryError::permanent("invalid_payload", error.to_string()))?;
-        let rendered = render_email(&payload)
-            .map_err(|error| DeliveryError::permanent("email_render_failed", error))?;
+        let (subject, body) = match receipt_for(&context)? {
+            Some(event) => {
+                let en = event.rule.locale == NotificationLocale::EnUs;
+                let summary = event.receipt.summary(en);
+                let date = event.receipt.from.clone();
+                let pages = receipt_pages(event.receipt, en).await?;
+                let mut body = MultiPart::mixed().singlepart(SinglePart::plain(summary));
+                for (i, png) in pages.into_iter().enumerate() {
+                    let filename = format!("little-gate-{date}-{}.png", i + 1);
+                    body = body.singlepart(Attachment::new(filename).body(
+                        png,
+                        ContentType::parse("image/png").map_err(|e| {
+                            DeliveryError::permanent("email_build_failed", e.to_string())
+                        })?,
+                    ));
+                }
+                (format!("{} · {}", event.rule.name, date), body)
+            }
+            None => {
+                let payload: NotificationPayload = serde_json::from_str(context.payload_json)
+                    .map_err(|e| DeliveryError::permanent("invalid_payload", e.to_string()))?;
+                let rendered = render_email(&payload)
+                    .map_err(|e| DeliveryError::permanent("email_render_failed", e))?;
+                (
+                    rendered.subject,
+                    MultiPart::alternative_plain_html(rendered.text, rendered.html),
+                )
+            }
+        };
         let from = parse_mailbox(config.from_name.as_deref(), &config.from_email)
             .map_err(|error| DeliveryError::permanent("invalid_from_email", error))?;
         let mut builder = Message::builder()
             .from(from)
             .message_id(Some(format!("{}@little-gate.local", context.delivery_id)))
-            .subject(rendered.subject);
+            .subject(subject);
         for recipient in &config.recipients {
             let mailbox = recipient.parse::<Mailbox>().map_err(|error| {
                 DeliveryError::permanent("invalid_recipient", error.to_string())
@@ -229,10 +255,7 @@ impl NotificationSender for SmtpSender {
             builder = builder.to(mailbox);
         }
         let message = builder
-            .multipart(MultiPart::alternative_plain_html(
-                rendered.text,
-                rendered.html,
-            ))
+            .multipart(body)
             .map_err(|error| DeliveryError::permanent("email_build_failed", error.to_string()))?;
 
         let builder = match config.security {
@@ -289,7 +312,20 @@ impl NotificationSender for WebhookSender {
             ));
         };
         let timestamp = util::now_ms().div_euclid(1_000).to_string();
-        let request_body = build_webhook_body(config, context.payload_json, &timestamp)?;
+        let request_body = if config.format == WebhookFormat::Generic {
+            context.payload_json.to_owned()
+        } else if let Some(event) = receipt_for(&context)? {
+            let en = event.rule.locale == NotificationLocale::EnUs;
+            let message = event.receipt.summary(en);
+            if config.format == WebhookFormat::Wecom {
+                let pages = receipt_pages(event.receipt, en).await?;
+                wecom_receipt_body(&pages, &message)
+            } else {
+                platform_text(config, &timestamp, &message)?
+            }
+        } else {
+            build_webhook_body(config, context.payload_json, &timestamp)?
+        };
         if request_body.len() > MAX_WEBHOOK_BYTES {
             return Err(DeliveryError::permanent(
                 "webhook_payload_too_large",
@@ -386,6 +422,58 @@ impl NotificationSender for WebhookSender {
     }
 }
 
+#[derive(Deserialize)]
+struct ReceiptDelivery {
+    rule: ReceiptRule,
+    receipt: crate::receipt::Receipt,
+}
+#[derive(Deserialize)]
+struct ReceiptRule {
+    name: String,
+    locale: NotificationLocale,
+}
+fn receipt_for(context: &DeliveryContext<'_>) -> Result<Option<ReceiptDelivery>, DeliveryError> {
+    if matches!(context.event_type, "daily_receipt" | "manual_receipt") {
+        serde_json::from_str(context.payload_json)
+            .map(Some)
+            .map_err(|e| DeliveryError::permanent("invalid_receipt", e.to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn receipt_pages(
+    receipt: crate::receipt::Receipt,
+    english: bool,
+) -> Result<Vec<Vec<u8>>, DeliveryError> {
+    tokio::task::spawn_blocking(move || receipt.png_pages(english))
+        .await
+        .map_err(|e| DeliveryError::permanent("receipt_render_failed", e.to_string()))?
+        .map_err(|e| DeliveryError::permanent("receipt_render_failed", e))
+}
+
+fn wecom_receipt_body(pages: &[Vec<u8>], message: &str) -> String {
+    if let [page] = pages
+        && page.len() < MAX_WEBHOOK_BYTES * 3 / 4 - 128
+    {
+        use md5::{Digest, Md5};
+        serde_json::json!({
+            "msgtype": "image",
+            "image": {
+                "base64": base64::engine::general_purpose::STANDARD.encode(page),
+                "md5": hex::encode(Md5::digest(page)),
+            }
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "msgtype": "text",
+            "text": { "content": presentation::truncate_utf8_bytes(message, 2048) }
+        })
+        .to_string()
+    }
+}
+
 fn build_webhook_body(
     config: &WebhookChannelConfig,
     payload_json: &str,
@@ -405,9 +493,17 @@ fn build_webhook_body(
     let rendered = render_email(&payload)
         .map_err(|error| DeliveryError::permanent("webhook_render_failed", error))?;
     let message = format!("{}\n\n{}", rendered.subject, rendered.text);
+    platform_text(config, timestamp, &message)
+}
+
+fn platform_text(
+    config: &WebhookChannelConfig,
+    timestamp: &str,
+    message: &str,
+) -> Result<String, DeliveryError> {
     let message = match config.format {
-        WebhookFormat::Discord => truncate_chars(&message, MAX_DISCORD_MESSAGE_CHARS),
-        _ => truncate_chars(&message, MAX_CHAT_MESSAGE_CHARS),
+        WebhookFormat::Discord => truncate_chars(message, MAX_DISCORD_MESSAGE_CHARS),
+        _ => truncate_chars(message, MAX_CHAT_MESSAGE_CHARS),
     };
     let body = match config.format {
         WebhookFormat::Generic => unreachable!("generic webhook returned before rendering"),
@@ -1148,5 +1244,86 @@ mod tests {
             alert: None,
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn receipt_for_parses_daily_and_manual_receipt_events_only() {
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "rule": { "name": "Daily receipt", "locale": "zh-CN" },
+            "receipt": {
+                "from": "2026-12-05",
+                "to": "2026-12-05",
+                "timezone": "Asia/Shanghai",
+                "issued_at_ms": 1_796_486_400_000_i64,
+                "outside_retention": false,
+                "totals": {
+                    "requests": 3,
+                    "failed": 0,
+                    "missing_usage": 0,
+                    "unpriced": 0,
+                    "input": 100,
+                    "output": 50,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "cost_usd": "0.12"
+                },
+                "providers": []
+            }
+        })
+        .to_string();
+
+        let daily = receipt_for(&DeliveryContext {
+            delivery_id: "d-1",
+            event_type: "daily_receipt",
+            payload_json: &payload,
+        })
+        .expect("parse daily receipt")
+        .expect("daily receipt present");
+        assert_eq!(daily.rule.name, "Daily receipt");
+        assert_eq!(daily.receipt.from, "2026-12-05");
+
+        let manual = receipt_for(&DeliveryContext {
+            delivery_id: "d-2",
+            event_type: "manual_receipt",
+            payload_json: &payload,
+        })
+        .expect("parse manual receipt");
+        assert!(manual.is_some());
+
+        let overview = receipt_for(&DeliveryContext {
+            delivery_id: "d-3",
+            event_type: "scheduled_report",
+            payload_json: "{}",
+        })
+        .expect("ignore non-receipt");
+        assert!(overview.is_none());
+    }
+
+    #[test]
+    fn wecom_receipt_sends_single_image_and_falls_back_to_text_when_multipage_or_oversized() {
+        let single_raw = wecom_receipt_body(&[b"fake-png".to_vec()], "summary");
+        let single: serde_json::Value = serde_json::from_str(&single_raw).expect("valid json");
+        assert_eq!(single["msgtype"], "image");
+        assert_eq!(
+            single["image"]["base64"],
+            base64::engine::general_purpose::STANDARD.encode(b"fake-png")
+        );
+        assert_eq!(single["image"]["md5"].as_str().map(str::len), Some(32));
+
+        let multipage_raw =
+            wecom_receipt_body(&[b"p1".to_vec(), b"p2".to_vec()], "multi-page summary");
+        let multipage: serde_json::Value =
+            serde_json::from_str(&multipage_raw).expect("valid json");
+        assert_eq!(multipage["msgtype"], "text");
+        assert_eq!(multipage["text"]["content"], "multi-page summary");
+
+        let oversized = vec![0_u8; MAX_WEBHOOK_BYTES];
+        let long_message = "小票明细".repeat(400);
+        let fallback_raw = wecom_receipt_body(&[oversized], &long_message);
+        let fallback: serde_json::Value = serde_json::from_str(&fallback_raw).expect("valid json");
+        assert_eq!(fallback["msgtype"], "text");
+        let content = fallback["text"]["content"].as_str().expect("text content");
+        assert!(content.len() <= 2048);
     }
 }

@@ -12,8 +12,8 @@ use super::store::{
 use super::transport::{DeliveryContext, send_delivery};
 use super::{
     ChannelConfig, DELIVERY_LEASE_MS, HISTORY_RETENTION_MS, NotificationError, NotificationLocale,
-    RULE_LEASE_MS, RuleConfig, decode_rule_config, missed_occurrence_count, next_occurrences,
-    previous_occurrence,
+    RULE_LEASE_MS, ReportContent, RuleConfig, ScheduledReportConfig, decode_rule_config,
+    missed_occurrence_count, next_occurrences, previous_occurrence,
 };
 use crate::crypto;
 use crate::state::SharedState;
@@ -105,6 +105,27 @@ async fn process_rule(
     match config {
         RuleConfig::ScheduledReport(config) => {
             flush_recent_telemetry(state).await;
+            if config.content == ReportContent::DailyReceipt {
+                let occurrence = rule.next_run_at_ms;
+                let (_, end) =
+                    enqueue_receipt(state, rule, &config, occurrence, now_ms, false).await?;
+                let next = super::receipt_occurrences(
+                    &config.cron,
+                    &config.timezone,
+                    occurrence,
+                    true,
+                    1,
+                )?
+                .into_iter()
+                .next()
+                .ok_or_else(|| NotificationError::internal("no next receipt occurrence"))?;
+                state
+                    .db
+                    .notification_complete_rule(rule.id, owner, next, Some(end), now_ms)
+                    .await?;
+                state.notifications.wake();
+                return Ok(());
+            }
             let boundary = previous_occurrence(&config.cron, &config.timezone, now_ms + 1)?;
             let from_ms = match rule.last_window_end_ms {
                 Some(value) if value < boundary => value,
@@ -559,6 +580,59 @@ pub async fn enqueue_channel_test(
     Ok(run_id)
 }
 
+async fn enqueue_receipt(
+    state: &SharedState,
+    rule: &RuleRecord,
+    config: &ScheduledReportConfig,
+    occurrence: i64,
+    now: i64,
+    manual: bool,
+) -> Result<(String, i64), NotificationError> {
+    let zone = config
+        .timezone
+        .trim()
+        .parse::<chrono_tz::Tz>()
+        .map_err(|e| NotificationError::internal(e.to_string()))?;
+    let date = super::datetime_from_ms(occurrence)?
+        .with_timezone(&zone)
+        .date_naive()
+        .pred_opt()
+        .ok_or_else(|| NotificationError::internal("invalid receipt occurrence"))?;
+    let (start, end) = crate::receipt::window(date, date, zone, now)
+        .ok_or_else(|| NotificationError::internal("invalid receipt window"))?;
+    let run_id = util::new_ulid();
+    let receipt = crate::receipt::Receipt::build(state, date, date, zone, now).await?;
+    let event_type = if manual {
+        "manual_receipt"
+    } else {
+        "daily_receipt"
+    };
+    let payload = json!({
+        "schema_version":1,"event":{"id":run_id,"type":event_type,"occurred_at_ms":now},
+        "rule":{"id":rule.id,"name":rule.name,"locale":config.locale},
+        "window":{"from_ms":start,"to_ms":end,"timezone":zone.name()},
+        "scheduled_at_ms":occurrence, "receipt":receipt
+    });
+    let channels = state.db.notification_rule_channel_ids(rule.id).await?;
+    // A business date has one scheduled run even if a lease expires or the cron fires twice.
+    state
+        .db
+        .notification_create_run(
+            &run_id,
+            Some(rule.id),
+            &rule.name,
+            event_type,
+            if manual { now } else { start },
+            Some(start),
+            Some(end),
+            &serde_json::to_string(&payload)?,
+            &channels,
+            now,
+        )
+        .await?;
+    Ok((run_id, end))
+}
+
 pub async fn enqueue_rule_run(
     state: &SharedState,
     rule: &RuleRecord,
@@ -572,6 +646,11 @@ pub async fn enqueue_rule_run(
     };
     let now_ms = util::now_ms();
     flush_recent_telemetry(state).await;
+    if config.content == ReportContent::DailyReceipt {
+        let (id, _) = enqueue_receipt(state, rule, &config, now_ms, now_ms, true).await?;
+        state.notifications.wake();
+        return Ok(id);
+    }
     let from_ms = previous_occurrence(&config.cron, &config.timezone, now_ms)?;
     let run_id = util::new_ulid();
     let payload = build_payload(

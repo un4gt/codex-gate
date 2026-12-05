@@ -835,11 +835,11 @@ impl Database {
     ) -> Result<(), DbError> {
         match self {
             Self::Sqlite(pool) => {
-                sqlx::query("UPDATE notification_rules SET next_run_at_ms = ?, lease_owner = NULL, lease_until_ms = NULL, updated_at_ms = ? WHERE id = ? AND lease_owner = ?")
+                sqlx::query("UPDATE notification_rules SET lease_owner = NULL, lease_until_ms = ?, updated_at_ms = ? WHERE id = ? AND lease_owner = ?")
                     .bind(retry_at_ms).bind(now_ms).bind(id).bind(owner).execute(pool).await?;
             }
             Self::Postgres(pool) => {
-                sqlx::query("UPDATE notification_rules SET next_run_at_ms = $1, lease_owner = NULL, lease_until_ms = NULL, updated_at_ms = $2 WHERE id = $3 AND lease_owner = $4")
+                sqlx::query("UPDATE notification_rules SET lease_owner = NULL, lease_until_ms = $1, updated_at_ms = $2 WHERE id = $3 AND lease_owner = $4")
                     .bind(retry_at_ms).bind(now_ms).bind(id).bind(owner).execute(pool).await?;
             }
         }

@@ -252,8 +252,18 @@ impl ChannelConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportContent {
+    #[default]
+    Overview,
+    DailyReceipt,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScheduledReportConfig {
+    #[serde(default)]
+    pub content: ReportContent,
     pub cron: String,
     #[serde(default = "default_timezone")]
     pub timezone: String,
@@ -350,6 +360,8 @@ pub struct UpdateRuleRequest {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SchedulePreviewRequest {
+    #[serde(default)]
+    pub content: ReportContent,
     pub cron: String,
     #[serde(default = "default_timezone")]
     pub timezone: String,
@@ -580,6 +592,31 @@ pub fn next_occurrences(
         .collect())
 }
 
+/// Daily receipts issue once on a local date even when the cron matches several times.
+pub fn receipt_occurrences(
+    cron: &str,
+    timezone: &str,
+    after_ms: i64,
+    skip_current_day: bool,
+    count: usize,
+) -> Result<Vec<i64>, NotificationError> {
+    let (schedule, zone) = parse_schedule(cron, timezone)?;
+    let after = datetime_from_ms(after_ms)?.with_timezone(&zone);
+    let mut last = skip_current_day.then_some(after.date_naive());
+    Ok(schedule
+        .after(&after)
+        .filter_map(|at| {
+            let day = at.date_naive();
+            if last == Some(day) {
+                return None;
+            }
+            last = Some(day);
+            Some(at.timestamp_millis())
+        })
+        .take(count)
+        .collect())
+}
+
 pub fn previous_occurrence(
     expression: &str,
     timezone: &str,
@@ -753,5 +790,42 @@ mod tests {
         });
         let error = validate_rule_config(&config).unwrap_err();
         assert_eq!(error.code, "metric_scope_unsupported");
+    }
+
+    #[test]
+    fn receipt_occurrences_deduplicates_multiple_matches_on_same_local_day() {
+        let start = Utc
+            .with_ymd_and_hms(2026, 1, 2, 0, 30, 0)
+            .single()
+            .expect("start")
+            .timestamp_millis();
+        let times = receipt_occurrences("0 */6 * * *", "UTC", start, false, 3)
+            .expect("receipt occurrences");
+        assert_eq!(times.len(), 3);
+        let days: Vec<_> = times
+            .iter()
+            .map(|&ms| {
+                datetime_from_ms(ms)
+                    .expect("dt")
+                    .with_timezone(&chrono_tz::UTC)
+                    .date_naive()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(days, vec!["2026-01-02", "2026-01-03", "2026-01-04"]);
+
+        let skipped = receipt_occurrences("0 */6 * * *", "UTC", start, true, 2)
+            .expect("receipt occurrences skipping current day");
+        let skipped_days: Vec<_> = skipped
+            .iter()
+            .map(|&ms| {
+                datetime_from_ms(ms)
+                    .expect("dt")
+                    .with_timezone(&chrono_tz::UTC)
+                    .date_naive()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(skipped_days, vec!["2026-01-03", "2026-01-04"]);
     }
 }

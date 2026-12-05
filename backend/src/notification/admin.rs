@@ -60,6 +60,8 @@ struct SchedulePreviewResponse {
     cron: String,
     timezone: String,
     occurrences_ms: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    receipt_dates: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -546,18 +548,41 @@ async fn schedule_preview(
     state: &SharedState,
 ) -> Result<HttpResponse, NotificationError> {
     let body = read_json::<SchedulePreviewRequest>(req, state.config.max_request_bytes).await?;
-    let occurrences_ms = next_occurrences(
-        &body.cron,
-        &body.timezone,
-        util::now_ms(),
-        SCHEDULE_PREVIEW_COUNT,
-    )?;
+    let now = util::now_ms();
+    let (occurrences_ms, receipt_dates) = if body.content == super::ReportContent::DailyReceipt {
+        let times = super::receipt_occurrences(
+            &body.cron,
+            &body.timezone,
+            now,
+            false,
+            SCHEDULE_PREVIEW_COUNT,
+        )?;
+        let (_, zone) = super::parse_schedule(&body.cron, &body.timezone)?;
+        let dates = times
+            .iter()
+            .map(|&ms| {
+                super::datetime_from_ms(ms)?
+                    .with_timezone(&zone)
+                    .date_naive()
+                    .pred_opt()
+                    .map(|d| d.to_string())
+                    .ok_or_else(|| NotificationError::internal("invalid receipt date"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (times, dates)
+    } else {
+        (
+            next_occurrences(&body.cron, &body.timezone, now, SCHEDULE_PREVIEW_COUNT)?,
+            Vec::new(),
+        )
+    };
     Ok(http::json(
         StatusCode::OK,
         &SchedulePreviewResponse {
             cron: body.cron.trim().to_string(),
             timezone: body.timezone.trim().to_string(),
             occurrences_ms,
+            receipt_dates,
         },
     ))
 }
