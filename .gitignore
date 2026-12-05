@@ -47,6 +47,7 @@ Thumbs.db
 .claude/
 .codex/
 /.agents/
+/.scratch/
 /skills-lock.json
 refrence/
 
