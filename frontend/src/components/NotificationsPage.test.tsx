@@ -399,4 +399,161 @@ describe('notification management page', () => {
     }));
     expect(consoleError).not.toHaveBeenCalled();
   });
+
+  it('supports daily receipt rules, previews receipt dates, ignores hidden topN, and labels receipt deliveries', async () => {
+    let patchBody: unknown;
+    let previewBody: unknown;
+    const rule = {
+      id: 9,
+      name: 'Morning receipt',
+      enabled: true,
+      channel_ids: [3],
+      kind: 'scheduled_report' as const,
+      config: {
+        content: 'daily_receipt' as const,
+        cron: '0 8 * * *',
+        timezone: 'Asia/Shanghai',
+        locale: 'en-US' as const,
+        top_n: 20,
+      },
+      next_run_at_ms: 2_000_000_000_000,
+      last_window_end_ms: null,
+      created_at_ms: 1_900_000_000_000,
+      updated_at_ms: 1_900_000_000_000,
+    };
+    fetchRequest.mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.pathname.endsWith('/schedule-preview')) {
+        previewBody = JSON.parse(String(init?.body));
+        return jsonResponse({
+          cron: '0 8 * * *',
+          timezone: 'Asia/Shanghai',
+          occurrences_ms: [1_796_428_800_000],
+          receipt_dates: ['2026-12-04'],
+        });
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/rules/9')) {
+        patchBody = JSON.parse(String(init?.body));
+        return jsonResponse({ ...rule, updated_at_ms: 1_900_000_000_001 });
+      }
+      if (url.pathname.endsWith('/summary')) {
+        return jsonResponse({ enabled_channels: 1, enabled_rules: 1, firing_alerts: 0, failed_deliveries_24h: 0 });
+      }
+      if (url.pathname.endsWith('/channels')) {
+        return jsonResponse({
+          items: [{
+            id: 3,
+            name: 'Ops webhook',
+            enabled: true,
+            kind: 'webhook',
+            config: {
+              url_masked: 'https://qyapi.weixin.qq.com/…',
+              format: 'wecom',
+              has_signing_secret: false,
+              headers: [],
+            },
+            created_at_ms: 1_900_000_000_000,
+            updated_at_ms: 1_900_000_000_000,
+          }],
+        });
+      }
+      if (url.pathname.endsWith('/rules')) return jsonResponse({ items: [rule] });
+      if (url.pathname.endsWith('/deliveries')) {
+        return jsonResponse({
+          items: [
+            {
+              id: 'delivery-r1',
+              run_id: 'run-r1',
+              rule_id: 9,
+              rule_name: 'Morning receipt',
+              event_type: 'daily_receipt',
+              channel_id: 3,
+              channel_name: 'Ops webhook',
+              channel_kind: 'webhook',
+              status: 'succeeded',
+              attempts: 1,
+              next_attempt_at_ms: null,
+              last_attempt_at_ms: 1_900_000_000_000,
+              delivered_at_ms: 1_900_000_000_000,
+              last_error_code: null,
+              last_error_message: null,
+              created_at_ms: 1_900_000_000_000,
+              window_from_ms: 1_899_000_000_000,
+              window_to_ms: 1_900_000_000_000,
+            },
+            {
+              id: 'delivery-r2',
+              run_id: 'run-r2',
+              rule_id: 9,
+              rule_name: 'Morning receipt',
+              event_type: 'manual_receipt',
+              channel_id: 3,
+              channel_name: 'Ops webhook',
+              channel_kind: 'webhook',
+              status: 'succeeded',
+              attempts: 1,
+              next_attempt_at_ms: null,
+              last_attempt_at_ms: 1_900_000_000_000,
+              delivered_at_ms: 1_900_000_000_000,
+              last_error_code: null,
+              last_error_message: null,
+              created_at_ms: 1_900_000_000_000,
+              window_from_ms: 1_899_000_000_000,
+              window_to_ms: 1_900_000_000_000,
+            },
+          ],
+          offset: 0,
+          limit: 50,
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderWithTheme(<NotificationsPage
+      settings={{ apiBase: 'http://127.0.0.1:8080', adminToken: 'test-token' }}
+      providers={[]}
+      apiKeys={[]}
+      onMessage={() => undefined}
+    />);
+
+    expect(await screen.findByText('Daily receipt · 0 8 * * * · Asia/Shanghai')).toBeDefined();
+    expect(screen.getByText('Daily receipt')).toBeDefined();
+    expect(screen.getByText('Manual receipt')).toBeDefined();
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[1]);
+    expect(screen.queryByLabelText('Email Top N')).toBeNull();
+
+    // Switch to overview, enter an invalid topN, switch back to daily_receipt, and verify save still succeeds.
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Report content' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Overview report' }));
+    fireEvent.change(screen.getByLabelText('Email Top N'), { target: { value: '' } });
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Report content' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Daily receipt' }));
+    expect(screen.queryByLabelText('Email Top N')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview Future Runs' }));
+    expect(await screen.findByText(/usage for 2026-12-04/)).toBeDefined();
+    expect(previewBody).toEqual({
+      cron: '0 8 * * *',
+      timezone: 'Asia/Shanghai',
+      content: 'daily_receipt',
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(patchBody).toEqual({
+      name: 'Morning receipt',
+      enabled: true,
+      channel_ids: [3],
+      kind: 'scheduled_report',
+      config: {
+        content: 'daily_receipt',
+        cron: '0 8 * * *',
+        timezone: 'Asia/Shanghai',
+        locale: 'en-US',
+        top_n: 20,
+      },
+    }));
+    expect(consoleError).not.toHaveBeenCalled();
+  });
 });

@@ -144,6 +144,7 @@ interface RuleDraft {
   cron: string;
   timezone: string;
   topN: string;
+  content: "overview" | "daily_receipt";
   metric: NotificationAlertMetric;
   scopeKind: NotificationAlertScope;
   scopeId: string;
@@ -257,6 +258,7 @@ function emptyRuleDraft(kind: NotificationRuleKind): RuleDraft {
     cron: "0 9 * * *",
     timezone: "Asia/Shanghai",
     topN: "20",
+    content: "overview",
     metric: "error_rate_percent",
     scopeKind: "global",
     scopeId: "",
@@ -283,6 +285,7 @@ function ruleDraftFrom(rule: NotificationRule): RuleDraft {
       cron: rule.config.cron,
       timezone: rule.config.timezone,
       topN: String(rule.config.top_n),
+      content: rule.config.content ?? "overview",
     };
   }
   return {
@@ -417,16 +420,24 @@ function ruleInputFromDraft(draft: RuleDraft): NotificationRuleInput {
   if (draft.channelIds.length === 0)
     throw new Error(t("请至少选择一个通知通道。"));
   if (draft.kind === "scheduled_report") {
+    const parsedTopN = Number(draft.topN);
+    const topN =
+      draft.content === "daily_receipt"
+        ? Number.isInteger(parsedTopN) && parsedTopN >= 5 && parsedTopN <= 100
+          ? parsedTopN
+          : 20
+        : positiveInteger(draft.topN, t("Top N"));
     return {
       name,
       enabled: draft.enabled,
       channel_ids: draft.channelIds,
       kind: "scheduled_report",
       config: {
+        ...(draft.content === "daily_receipt" ? { content: draft.content } : {}),
         cron: draft.cron.trim(),
         timezone: draft.timezone.trim(),
         locale: draft.locale,
-        top_n: positiveInteger(draft.topN, t("Top N")),
+        top_n: topN,
       },
     };
   }
@@ -1091,7 +1102,7 @@ export function NotificationsPage(props: NotificationsPageProps) {
   const [generatedSecret, setGeneratedSecret] = useState("");
   const [channelDraft, setChannelDraft] = useState<ChannelDraft | null>(null);
   const [ruleDraft, setRuleDraft] = useState<RuleDraft | null>(null);
-  const [schedulePreview, setSchedulePreview] = useState<number[]>([]);
+  const [schedulePreview, setSchedulePreview] = useState<string[]>([]);
   const [selectedDelivery, setSelectedDelivery] =
     useState<NotificationDelivery | null>(null);
   const [deliveryDetail, setDeliveryDetail] =
@@ -2367,7 +2378,18 @@ export function NotificationsPage(props: NotificationsPageProps) {
         apiKeys={apiKeyOptions}
         busy={busy === "rule-save"}
         preview={schedulePreview}
-        onChange={setRuleDraft}
+        onChange={(next) => {
+          if (
+            next &&
+            ruleDraft &&
+            (next.content !== ruleDraft.content ||
+              next.cron !== ruleDraft.cron ||
+              next.timezone !== ruleDraft.timezone)
+          ) {
+            setSchedulePreview([]);
+          }
+          setRuleDraft(next);
+        }}
         onClose={() => {
           setRuleDraft(null);
           setSchedulePreview([]);
@@ -2382,8 +2404,13 @@ export function NotificationsPage(props: NotificationsPageProps) {
               props.settings,
               ruleDraft.cron,
               ruleDraft.timezone,
+              ruleDraft.content,
             );
-            setSchedulePreview(response.occurrences_ms);
+            setSchedulePreview(response.occurrences_ms.map((ms,i) => {
+              const local = new Date(ms).toLocaleString(getLocale() === "zh" ? "zh-CN" : "en-US", { timeZone: response.timezone });
+              const day = response.receipt_dates?.[i];
+              return day ? t("{{time}} 发送 · 统计 {{day}}", { time: local, day }) : local;
+            }));
           } catch (previewError) {
             setError(
               previewError instanceof Error
@@ -2471,10 +2498,15 @@ function RuleCards(props: {
                 component="p"
               >
                 {rule.kind === "scheduled_report"
-                  ? t("{{cron}} · {{timezone}}", {
-                      cron: rule.config.cron,
-                      timezone: rule.config.timezone,
-                    })
+                  ? t(
+                      rule.config.content === "daily_receipt"
+                        ? "每日小票 · {{cron}} · {{timezone}}"
+                        : "{{cron}} · {{timezone}}",
+                      {
+                        cron: rule.config.cron,
+                        timezone: rule.config.timezone,
+                      },
+                    )
                   : t(
                       "{{metric}} {{operator}} {{threshold}} · {{minutes}} 分钟窗口",
                       {
@@ -3168,7 +3200,7 @@ function RuleDialog(props: {
   providers: Array<{ id: number; name: string }>;
   apiKeys: Array<{ id: number; name: string }>;
   busy: boolean;
-  preview: number[];
+  preview: string[];
   onChange: (draft: RuleDraft | null) => void;
   onClose: () => void;
   onSubmit: (event: FormEvent) => void;
@@ -3296,6 +3328,12 @@ function RuleDialog(props: {
                     },
                   }}
                 >
+                  <TextField select label={t("报表内容")} value={draft.content}
+                    onChange={event => update("content", event.target.value === "daily_receipt" ? "daily_receipt" : "overview")}
+                    helperText={draft.content === "daily_receipt" ? t("按规则时区发送上一个自然日的小票，同一天只自动发送一次。") : undefined}>
+                    <MenuItem value="overview">{t("常规汇总")}</MenuItem>
+                    <MenuItem value="daily_receipt">{t("每日小票")}</MenuItem>
+                  </TextField>
                   <FormControl>
                     <TextField
                       label={t("Cron（5 段）")}
@@ -3332,7 +3370,7 @@ function RuleDialog(props: {
                     },
                   }}
                 >
-                  <FormControl>
+                  {draft.content === "overview" && <FormControl>
                     <TextField
                       label={t("邮件 Top N")}
                       value={draft.topN}
@@ -3343,7 +3381,7 @@ function RuleDialog(props: {
                       }}
                     />
                     <FormHelperText>{t("范围 5–100")}</FormHelperText>
-                  </FormControl>
+                  </FormControl>}
                   <Button
                     type="button"
                     variant="outlined"
@@ -3371,7 +3409,7 @@ function RuleDialog(props: {
                       aria-live="polite"
                     >
                       {props.preview.map((value) => (
-                        <Box key={value}>{formatDateTime(value)}</Box>
+                        <Box key={value}>{value}</Box>
                       ))}
                     </Box>
                   ) : null}

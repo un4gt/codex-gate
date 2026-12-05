@@ -267,6 +267,7 @@ export interface NotificationChannelCreateResponse {
 }
 
 export interface ScheduledNotificationConfig {
+  content?: "overview" | "daily_receipt";
   cron: string;
   timezone: string;
   locale: NotificationLocale;
@@ -367,6 +368,7 @@ export interface NotificationDeliveryDetail extends NotificationDelivery {
 }
 
 export interface NotificationSchedulePreview {
+  receipt_dates?: string[];
   cron: string;
   timezone: string;
   occurrences_ms: number[];
@@ -1087,4 +1089,30 @@ export interface StatItem {
   hint?: string;
   title?: string;
   tone?: "default" | "success" | "warning" | "destructive";
+}
+
+export interface ReceiptTotals {
+  requests: number;
+  failed: number;
+  missing_usage: number;
+  unpriced: number;
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  cost_usd: string;
+}
+
+export interface StatsReceipt {
+  from: string;
+  to: string;
+  issued_at_ms: number;
+  outside_retention: boolean;
+  totals: ReceiptTotals;
+  providers: Array<{
+    id: number | null;
+    name: string | null;
+    totals: ReceiptTotals;
+    models: Array<{ model: string | null; totals: ReceiptTotals }>;
+  }>;
 }

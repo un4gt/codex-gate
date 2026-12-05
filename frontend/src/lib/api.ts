@@ -42,6 +42,7 @@ import type {
   StatsPeriod,
   StatsDailyRow,
   StatsOverviewResponse,
+  StatsReceipt,
   SystemConfigResponse,
   UpdateApiKeyInput,
   UpdateEndpointInput,
@@ -276,13 +277,14 @@ export async function previewNotificationSchedule(
   settings: ConnectionSettings,
   cron: string,
   timezone: string,
+  content: "overview" | "daily_receipt" = "overview",
 ) {
   const { apiBase, adminToken } = requireConnection(settings);
   return postJson<NotificationSchedulePreview>(
     apiBase,
     '/api/v1/notifications/schedule-preview',
     adminToken,
-    { cron, timezone },
+    { cron, timezone, ...(content === "daily_receipt" ? { content } : {}) },
   );
 }
 
@@ -346,6 +348,12 @@ export async function loadStatsDaily(settings: ConnectionSettings, days: number)
   const { apiBase, adminToken } = requireConnection(settings);
   const safeDays = Math.max(1, Math.min(Math.trunc(days), 2000));
   return fetchJson<StatsDailyRow[]>(apiBase, `/api/v1/stats/daily?days=${safeDays}`, adminToken);
+}
+
+export async function loadStatsReceipt(settings: ConnectionSettings, from: string, to: string, lang: string) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  const query = new URLSearchParams({ from, to, lang, format: "preview" });
+  return fetchJson<{ receipt: StatsReceipt; pages: string[] }>(apiBase, `/api/v1/stats/receipt?${query}`, adminToken);
 }
 
 export async function loadRequestLogs(settings: ConnectionSettings, params: RequestLogSearchParams): Promise<RequestLogRow[]> {

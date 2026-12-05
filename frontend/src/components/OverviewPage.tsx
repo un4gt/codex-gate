@@ -21,6 +21,7 @@ import Check from "@mui/icons-material/CheckOutlined";
 import Copy from "@mui/icons-material/ContentCopyOutlined";
 import Server from "@mui/icons-material/DnsOutlined";
 import KeyRound from "@mui/icons-material/KeyOutlined";
+import ReceiptOutlined from "@mui/icons-material/ReceiptLongOutlined";
 import Cpu from "@mui/icons-material/MemoryOutlined";
 import Alert from "@mui/material/Alert";
 import AlertTitle from "@mui/material/AlertTitle";
@@ -69,6 +70,7 @@ import {
 } from "react";
 import { Link } from "react-router";
 import { TableSkeleton } from "./console/TableSkeleton";
+import { ReceiptDialog } from "./console/ReceiptDialog";
 
 const TREND_MARGIN = { left: 4, right: 4, top: 12, bottom: 4 };
 const TREND_TOKEN_AXIS_WIDTH = 44;
@@ -429,6 +431,7 @@ export default function OverviewPage(props: { data: AppDataContext }) {
   // Concrete colors let chart internals recompute styles when the scheme changes.
   const palette = theme.colorSchemes?.[chartColorScheme]?.palette ?? theme.palette;
   const [period, setPeriod] = useState<StatsPeriod>("today");
+  const [receiptOpen, setReceiptOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [trendView, setTrendView] = useState<"all" | "requests" | "tokens">("all");
   const [hasShownTrend, setHasShownTrend] = useState(false);
@@ -819,6 +822,9 @@ export default function OverviewPage(props: { data: AppDataContext }) {
                 )}
                 {t(copied ? "已复制" : "COPY URL")}
               </Button>
+              <Button variant="outlined" startIcon={<ReceiptOutlined />} onClick={() => setReceiptOpen(true)}>
+                {t("每日小票")}
+              </Button>
               <Button component={Link} to="/keys">
                 <KeyRound fontSize="small" />
                 {t("CREATE KEY")}
@@ -827,6 +833,7 @@ export default function OverviewPage(props: { data: AppDataContext }) {
           </Box>
         }
       </Stack>
+      {receiptOpen && <ReceiptDialog settings={props.data.settings} onClose={() => setReceiptOpen(false)} />}
       {resource.error ? (
         <Alert
           severity="error"
