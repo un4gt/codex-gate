@@ -51,6 +51,8 @@ time = { version = "0.3", default-features = false, features = ["formatting", "p
 thiserror = "2"
 ulid = { version = "1", default-features = false, features = ["std"] }
 url = "2"
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+md-5 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

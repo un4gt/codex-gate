@@ -1687,13 +1687,26 @@ WHERE id = $7
         &self,
         time_from_ms: i64,
         time_to_ms: i64,
+        include_missing_usage: bool,
     ) -> Result<Vec<StatsUsageBreakdownRow>, DbError> {
         match self {
             Database::Sqlite(pool) => {
-                aggregate_stats_usage_breakdown_sqlite(pool, time_from_ms, time_to_ms).await
+                aggregate_stats_usage_breakdown_sqlite(
+                    pool,
+                    time_from_ms,
+                    time_to_ms,
+                    include_missing_usage,
+                )
+                .await
             }
             Database::Postgres(pool) => {
-                aggregate_stats_usage_breakdown_postgres(pool, time_from_ms, time_to_ms).await
+                aggregate_stats_usage_breakdown_postgres(
+                    pool,
+                    time_from_ms,
+                    time_to_ms,
+                    include_missing_usage,
+                )
+                .await
             }
         }
     }
@@ -3898,6 +3911,7 @@ async fn aggregate_stats_usage_breakdown_sqlite(
     pool: &SqlitePool,
     time_from_ms: i64,
     time_to_ms: i64,
+    include_missing_usage: bool,
 ) -> Result<Vec<StatsUsageBreakdownRow>, DbError> {
     // Read pricing from events rather than hourly aggregates: reconciliation
     // repairs event/log price IDs, while hourly rows retain their original
@@ -3905,11 +3919,13 @@ async fn aggregate_stats_usage_breakdown_sqlite(
     let rows = sqlx::query(
         r#"
 SELECT
+  event.usage_observed,
   event.model,
   event.provider_id,
   COALESCE(provider.name, '') AS provider_name,
   NULLIF(event.price_version_id, 0) AS price_version_id,
   CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
+  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END) AS failed_requests,
   COUNT(*) AS request_count,
   COALESCE(SUM(event.input_tokens), 0) AS input_tokens,
   COALESCE(SUM(event.output_tokens), 0) AS output_tokens,
@@ -3917,8 +3933,9 @@ SELECT
   COALESCE(SUM(event.cache_creation_input_tokens), 0) AS cache_creation_input_tokens
 FROM stats_events event
 LEFT JOIN upstream_providers provider ON provider.id = event.provider_id
-WHERE event.time_ms >= ? AND event.time_ms <= ? AND event.usage_observed != 0
+WHERE event.time_ms >= ? AND event.time_ms <= ? AND (? OR event.usage_observed != 0)
 GROUP BY
+  event.usage_observed,
   event.model,
   event.provider_id,
   provider.name,
@@ -3936,12 +3953,15 @@ ORDER BY (
     )
     .bind(time_from_ms)
     .bind(time_to_ms)
+    .bind(include_missing_usage)
     .fetch_all(pool)
     .await?;
 
     Ok(rows
         .into_iter()
         .map(|row| StatsUsageBreakdownRow {
+            usage_observed: row.get("usage_observed"),
+            failed_requests: row.get("failed_requests"),
             model: row.get::<Option<String>, _>("model"),
             provider_id: row.get::<Option<i64>, _>("provider_id"),
             provider_name: Some(row.get::<String, _>("provider_name"))
@@ -3961,15 +3981,18 @@ async fn aggregate_stats_usage_breakdown_postgres(
     pool: &PgPool,
     time_from_ms: i64,
     time_to_ms: i64,
+    include_missing_usage: bool,
 ) -> Result<Vec<StatsUsageBreakdownRow>, DbError> {
     let rows = sqlx::query(
         r#"
 SELECT
+  event.usage_observed,
   event.model,
   event.provider_id,
   COALESCE(provider.name, '') AS provider_name,
   NULLIF(event.price_version_id, 0) AS price_version_id,
   CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
+  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END)::BIGINT AS failed_requests,
   COUNT(*)::BIGINT AS request_count,
   COALESCE(SUM(event.input_tokens), 0)::BIGINT AS input_tokens,
   COALESCE(SUM(event.output_tokens), 0)::BIGINT AS output_tokens,
@@ -3977,8 +4000,9 @@ SELECT
   COALESCE(SUM(event.cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
 FROM stats_events event
 LEFT JOIN upstream_providers provider ON provider.id = event.provider_id
-WHERE event.time_ms >= $1 AND event.time_ms <= $2 AND event.usage_observed
+WHERE event.time_ms >= $1 AND event.time_ms <= $2 AND ($3 OR event.usage_observed)
 GROUP BY
+  event.usage_observed,
   event.model,
   event.provider_id,
   provider.name,
@@ -3996,12 +4020,15 @@ ORDER BY (
     )
     .bind(time_from_ms)
     .bind(time_to_ms)
+    .bind(include_missing_usage)
     .fetch_all(pool)
     .await?;
 
     Ok(rows
         .into_iter()
         .map(|row| StatsUsageBreakdownRow {
+            usage_observed: row.get("usage_observed"),
+            failed_requests: row.get("failed_requests"),
             model: row.get::<Option<String>, _>("model"),
             provider_id: row.get::<Option<i64>, _>("provider_id"),
             provider_name: Some(row.get::<String, _>("provider_name"))
@@ -8187,7 +8214,7 @@ CREATE TABLE stats_events (
             .expect("insert stats events");
 
         let rows = db
-            .aggregate_stats_usage_breakdown(1_000, 2_000)
+            .aggregate_stats_usage_breakdown(1_000, 2_000, false)
             .await
             .expect("usage breakdown");
         assert_eq!(rows.len(), 2);
@@ -8210,6 +8237,18 @@ CREATE TABLE stats_events (
         assert_eq!(model_b.request_count, 1);
         assert_eq!(model_b.price_version_id, None);
         assert_eq!(model_b.price_tier_index, None);
+
+        let all_rows = db
+            .aggregate_stats_usage_breakdown(1_000, 2_000, true)
+            .await
+            .expect("usage breakdown including missing usage");
+        assert_eq!(all_rows.len(), 3);
+        let unobserved = all_rows
+            .iter()
+            .find(|row| !row.usage_observed)
+            .expect("unobserved row");
+        assert_eq!(unobserved.request_count, 1);
+        assert_eq!(unobserved.failed_requests, 0);
     }
 
     #[tokio::test]

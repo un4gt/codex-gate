@@ -23,7 +23,7 @@ RUN cargo build --release --locked --manifest-path backend/Cargo.toml
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata wget \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk tzdata wget \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /app littlegate
 WORKDIR /app

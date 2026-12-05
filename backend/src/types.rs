@@ -309,6 +309,10 @@ pub struct PricingUsageGroupRow {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StatsUsageBreakdownRow {
+    #[serde(skip)]
+    pub usage_observed: bool,
+    #[serde(skip)]
+    pub failed_requests: i64,
     pub model: Option<String>,
     pub provider_id: Option<i64>,
     pub provider_name: Option<String>,

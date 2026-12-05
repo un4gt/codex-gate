@@ -1,3 +1,4 @@
+mod receipt;
 mod upstreams;
 use base64::Engine;
 use http_body_util::{BodyExt, Full, Limited};
@@ -215,6 +216,7 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
         (Method::POST, "/api/v1/model-aliases") => return create_model_alias(req, state).await,
 
         (Method::GET, "/api/v1/stats/daily") => return stats_daily(req, state).await,
+        (Method::GET, "/api/v1/stats/receipt") => return receipt::handle(req, state).await,
         (Method::GET, "/api/v1/stats/overview") => return stats_overview(req, state).await,
         (Method::GET, "/api/v1/stats/live") => return stats_live(req, state).await,
         (Method::GET, "/api/v1/logs") => return list_logs(req, state).await,
@@ -4057,7 +4059,9 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
     let breakdown_timeout = std::time::Duration::from_secs(2);
     let usage_breakdown = match tokio_time::timeout(
         breakdown_timeout,
-        state.db.aggregate_stats_usage_breakdown(from_ms, to_ms),
+        state
+            .db
+            .aggregate_stats_usage_breakdown(from_ms, to_ms, false),
     )
     .await
     {

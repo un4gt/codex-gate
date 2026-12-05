@@ -23,6 +23,7 @@ mod price_sync;
 mod pricing;
 mod provider_runtime;
 mod proxy;
+mod receipt;
 mod request_overrides;
 mod resilience;
 mod response_events;
