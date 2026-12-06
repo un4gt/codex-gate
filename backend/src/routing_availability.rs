@@ -211,15 +211,13 @@ pub(crate) fn provider_retry_at(
         .filter(|until| *until > now)
 }
 
-pub(crate) async fn health_counts(state: &SharedState) -> Result<(u32, u32, u32), String> {
-    let snap = state
-        .caches
-        .upstream
-        .get(&state.db, &state.config.master_key)
-        .await?;
+pub(crate) fn health_counts_for_snapshot(
+    state: &SharedState,
+    snap: &UpstreamSnapshot,
+) -> (u32, u32, u32) {
     let mut counts = (0, 0, 0);
     for item in snap.providers.iter().filter(|item| item.enabled) {
-        let status = provider(state, &snap, item);
+        let status = provider(state, snap, item);
         if status.available {
             if state
                 .provider_runtime
@@ -240,5 +238,14 @@ pub(crate) async fn health_counts(state: &SharedState) -> Result<(u32, u32, u32)
             counts.2 += 1;
         }
     }
-    Ok(counts)
+    counts
+}
+
+pub(crate) async fn health_counts(state: &SharedState) -> Result<(u32, u32, u32), String> {
+    let snap = state
+        .caches
+        .upstream
+        .get(&state.db, &state.config.master_key)
+        .await?;
+    Ok(health_counts_for_snapshot(state, &snap))
 }

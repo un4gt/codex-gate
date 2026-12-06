@@ -214,7 +214,7 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
         let (_, body, _) =
             match http::read_json_limited::<Reset>(req, state.config.max_request_bytes).await {
                 Ok(v) => v,
-                Err(e) => return e,
+                Err(e) => return *e,
             };
         if body.model_name.trim().is_empty() || body.model_name == "*" {
             return http::json_error(StatusCode::BAD_REQUEST, "default route cannot be removed");
@@ -235,7 +235,7 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
     let (_, policy, _) =
         match http::read_json_limited::<RoutePolicy>(req, state.config.max_request_bytes).await {
             Ok(v) => v,
-            Err(e) => return e,
+            Err(e) => return *e,
         };
     if policy.model_name.trim().is_empty()
         || !matches!(policy.mode.as_str(), "ordered" | "weighted")

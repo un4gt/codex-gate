@@ -1420,6 +1420,7 @@ ORDER BY priority ASC, id ASC
         }
     }
 
+    #[cfg(test)]
     pub async fn list_upstream_keys_meta(&self) -> Result<Vec<UpstreamKeyMeta>, DbError> {
         match self {
             Database::Sqlite(pool) => {

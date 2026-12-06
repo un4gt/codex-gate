@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeSet,
     fmt::Write,
+    path::PathBuf,
     sync::{Arc, LazyLock},
 };
 
@@ -9,9 +11,83 @@ use rust_decimal::Decimal;
 
 const WIDTH: u32 = 720;
 const ROWS_PER_PAGE: usize = 18;
+const INK_PRIMARY: &str = "#272422";
+const INK_MUTED: &str = "#6d6862";
+const RULE_COLOR: &str = "#c8c3ba";
+const PAPER_COLOR: &str = "#faf6ee";
+fn receipt_font_config() -> (&'static str, &'static str, &'static [&'static str]) {
+    if cfg!(target_os = "windows") {
+        (
+            "Microsoft YaHei",
+            "Microsoft YaHei, Noto Sans CJK SC, sans-serif",
+            &["Microsoft YaHei", "Noto Sans CJK SC"],
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "PingFang SC",
+            "PingFang SC, Hiragino Sans GB, Noto Sans CJK SC, sans-serif",
+            &["PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC"],
+        )
+    } else {
+        (
+            "Noto Sans CJK SC",
+            "Noto Sans CJK SC, sans-serif",
+            &["Noto Sans CJK SC"],
+        )
+    }
+}
+
+// `fontdb` without `memmap` reads `Source::File` from disk on every glyph lookup.
+// Preload the resolved receipt font files into `Source::Binary` once so rendering
+// stays in memory without loading every unrelated system font.
+fn cache_receipt_font_files(db: &mut usvg::fontdb::Database) {
+    let (_, _, preferred_families) = receipt_font_config();
+    let weights = [
+        usvg::fontdb::Weight::NORMAL,
+        usvg::fontdb::Weight::SEMIBOLD,
+        usvg::fontdb::Weight::BOLD,
+    ];
+    let mut paths = BTreeSet::<PathBuf>::new();
+    let mut collect = |family: usvg::fontdb::Family<'_>| {
+        for weight in weights {
+            let query = usvg::fontdb::Query {
+                families: &[family],
+                weight,
+                ..usvg::fontdb::Query::default()
+            };
+            if let Some(id) = db.query(&query)
+                && let Some(face) = db.face(id)
+                && let usvg::fontdb::Source::File(path) = &face.source
+            {
+                paths.insert(path.clone());
+            }
+        }
+    };
+    for family in preferred_families {
+        collect(usvg::fontdb::Family::Name(family));
+    }
+    collect(usvg::fontdb::Family::SansSerif);
+
+    for path in paths {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let face_ids: Vec<_> = db
+            .faces()
+            .filter(|face| matches!(&face.source, usvg::fontdb::Source::File(p) if p == &path))
+            .map(|face| face.id)
+            .collect();
+        for id in face_ids {
+            db.remove_face(id);
+        }
+        db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(bytes)));
+    }
+}
+
 static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
     let mut db = usvg::fontdb::Database::new();
     db.load_system_fonts();
+    cache_receipt_font_files(&mut db);
     Arc::new(db)
 });
 
@@ -45,12 +121,12 @@ fn compact_tokens(n: i64) -> String {
         1_000_000_000.. => (1_000_000_000, "B"),
         1_000_000.. => (1_000_000, "M"),
         1_000.. => (1_000, "K"),
-        _ => return format!("{n} token"),
+        _ => return n.to_string(),
     };
     let value = (Decimal::from(n) / Decimal::from(divisor))
         .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
         .normalize();
-    format!("{value}{suffix} token")
+    format!("{value}{suffix}")
 }
 
 impl ReceiptTotals {
@@ -120,11 +196,22 @@ fn paginate(rows: &[Line]) -> Vec<Vec<&Line>> {
     pages
 }
 
-fn text(svg: &mut String, x: u32, y: u32, size: u32, anchor: &str, bold: bool, value: &str) {
-    let weight = if bold { 700 } else { 400 };
+#[derive(Clone, Copy)]
+struct TextStyle {
+    size: u32,
+    anchor: &'static str,
+    bold: bool,
+    fill: &'static str,
+}
+
+fn text(svg: &mut String, x: u32, y: u32, style: TextStyle, value: &str) {
+    let weight = if style.bold { 700 } else { 400 };
     let _ = write!(
         svg,
-        r#"<text x="{x}" y="{y}" font-size="{size}" text-anchor="{anchor}" font-weight="{weight}">{}</text>"#,
+        r#"<text x="{x}" y="{y}" font-size="{}" text-anchor="{}" font-weight="{weight}" fill="{}">{}</text>"#,
+        style.size,
+        style.anchor,
+        style.fill,
         xml(value)
     );
 }
@@ -213,19 +300,7 @@ impl Receipt {
 
     pub fn png_pages(&self, en: bool) -> Result<Vec<Vec<u8>>, String> {
         let rows = self.lines(en);
-        let (default_font, font_stack) = if cfg!(target_os = "windows") {
-            (
-                "Microsoft YaHei",
-                "Microsoft YaHei, Noto Sans CJK SC, sans-serif",
-            )
-        } else if cfg!(target_os = "macos") {
-            (
-                "PingFang SC",
-                "PingFang SC, Hiragino Sans GB, Noto Sans CJK SC, sans-serif",
-            )
-        } else {
-            ("Noto Sans CJK SC", "Noto Sans CJK SC, sans-serif")
-        };
+        let (default_font, font_stack, _) = receipt_font_config();
         let options = usvg::Options {
             font_family: default_font.into(),
             fontdb: FONTS.clone(),
@@ -255,30 +330,37 @@ impl Receipt {
     fn page_svg(&self, en: bool, font: &str, rows: &[&Line], page: usize, pages: usize) -> String {
         let l = |zh, eng| if en { eng } else { zh };
         let t = &self.totals;
+        let center = |size, bold, fill| TextStyle {
+            size,
+            anchor: "middle",
+            bold,
+            fill,
+        };
         let mut body = String::new();
-        let mut y = 58;
-        text(&mut body, 360, y, 18, "middle", true, "LITTLE-GATE");
-        y += 58;
+        let mut y = 64;
+        let _ = write!(
+            body,
+            r#"<text x="360" y="{y}" font-size="15" text-anchor="middle" font-weight="600" letter-spacing="2.4" fill="{INK_MUTED}">LITTLE GATE</text>"#
+        );
+        y += 52;
         text(
             &mut body,
             360,
             y,
-            38,
-            "middle",
-            true,
+            center(36, true, INK_PRIMARY),
             if self.from == self.to {
                 l("每日 Token 小票", "Daily token receipt")
             } else {
-                l("区间 Token 小票", "Token receipt")
+                l("Token 小票", "Token receipt")
             },
         );
-        y += 42;
+        y += 40;
         let dates = if self.from == self.to {
             self.from.clone()
         } else {
             format!("{} — {}", self.from, self.to)
         };
-        text(&mut body, 360, y, 20, "middle", false, &dates);
+        text(&mut body, 360, y, center(20, false, INK_PRIMARY), &dates);
         let issued = chrono::DateTime::from_timestamp_millis(self.issued_at_ms)
             .zip(self.timezone.parse::<chrono_tz::Tz>().ok())
             .map(|(time, zone)| {
@@ -287,51 +369,51 @@ impl Receipt {
                     .to_string()
             })
             .unwrap_or_default();
-        y += 32;
+        y += 30;
         text(
             &mut body,
             360,
             y,
-            16,
-            "middle",
-            false,
+            center(15, false, INK_MUTED),
             &format!("{} {} · {}", l("开具", "Issued"), issued, self.timezone),
         );
         let rule = |body: &mut String, y| {
             let _ = write!(
                 body,
-                r##"<path d="M40 {y}h640" fill="none" stroke="#abaaa4" stroke-dasharray="7 6"/>"##
+                r#"<path d="M40 {y}h640" fill="none" stroke="{RULE_COLOR}" stroke-dasharray="6 5"/>"#
             );
         };
-        y += 24;
+        y += 26;
         rule(&mut body, y);
         y += 34;
         text(
             &mut body,
             360,
             y,
-            18,
-            "middle",
-            false,
+            center(16, false, INK_MUTED),
             l("TOKEN 总量", "TOTAL TOKENS"),
         );
-        y += 62;
-        text(&mut body, 360, y, 48, "middle", true, &t.quantity(number));
-        y += 36;
+        y += 60;
         text(
             &mut body,
             360,
             y,
-            22,
-            "middle",
-            true,
+            center(48, true, INK_PRIMARY),
+            &t.quantity(number),
+        );
+        y += 44;
+        text(
+            &mut body,
+            360,
+            y,
+            center(21, true, INK_PRIMARY),
             &format!(
                 "{}   {}",
                 l("等量 API 费用", "API-equivalent cost"),
                 t.amount()
             ),
         );
-        y += 24;
+        y += 28;
         rule(&mut body, y);
         let input = t.input + t.cache_read + t.cache_write;
         let hit = if input > 0 {
@@ -346,6 +428,18 @@ impl Receipt {
             } else {
                 "—".into()
             }
+        };
+        let fact_label = TextStyle {
+            size: 18,
+            anchor: "start",
+            bold: false,
+            fill: INK_MUTED,
+        };
+        let fact_value = TextStyle {
+            size: 18,
+            anchor: "end",
+            bold: false,
+            fill: INK_PRIMARY,
         };
         for (label, value) in [
             (
@@ -363,25 +457,35 @@ impl Receipt {
             (l("缓存命中率", "Cache hit rate"), hit),
         ] {
             y += 34;
-            text(&mut body, 42, y, 19, "start", false, label);
-            text(&mut body, 678, y, 19, "end", false, &value);
+            text(&mut body, 42, y, fact_label, label);
+            text(&mut body, 678, y, fact_value, &value);
         }
-        y += 20;
+        y += 22;
         rule(&mut body, y);
-        y += 35;
+        y += 34;
+        let col_head_left = TextStyle {
+            size: 16,
+            anchor: "start",
+            bold: false,
+            fill: INK_MUTED,
+        };
+        let col_head_right = TextStyle {
+            size: 16,
+            anchor: "end",
+            bold: false,
+            fill: INK_MUTED,
+        };
         text(
             &mut body,
             42,
             y,
-            18,
-            "start",
-            false,
+            col_head_left,
             l("渠道 / 模型", "Provider / model"),
         );
-        text(&mut body, 507, y, 18, "end", false, "Token");
-        text(&mut body, 678, y, 18, "end", false, "USD");
+        text(&mut body, 520, y, col_head_right, "Token");
+        text(&mut body, 678, y, col_head_right, "USD");
         for row in rows {
-            y += 36;
+            y += 35;
             let mut label = String::new();
             let mut width = 0;
             for c in row.label.chars() {
@@ -392,17 +496,28 @@ impl Receipt {
                 }
                 label.push(c);
             }
+            let row_ink = if row.provider { INK_PRIMARY } else { INK_MUTED };
+            let row_left = TextStyle {
+                size: 18,
+                anchor: "start",
+                bold: row.provider,
+                fill: row_ink,
+            };
+            let row_right = TextStyle {
+                size: 18,
+                anchor: "end",
+                bold: row.provider,
+                fill: row_ink,
+            };
             text(
                 &mut body,
                 if row.provider { 42 } else { 58 },
                 y,
-                18,
-                "start",
-                row.provider,
+                row_left,
                 &label,
             );
-            text(&mut body, 507, y, 18, "end", row.provider, &row.tokens);
-            text(&mut body, 678, y, 18, "end", row.provider, &row.cost);
+            text(&mut body, 520, y, row_right, &row.tokens);
+            text(&mut body, 678, y, row_right, &row.cost);
         }
         if rows.is_empty() {
             y += 40;
@@ -410,25 +525,21 @@ impl Receipt {
                 &mut body,
                 360,
                 y,
-                18,
-                "middle",
-                false,
+                center(18, false, INK_MUTED),
                 l(
                     "区间内没有保留的请求",
                     "No retained requests in this period",
                 ),
             );
         }
-        y += 24;
+        y += 26;
         rule(&mut body, y);
         y += 32;
         text(
             &mut body,
             360,
             y,
-            15,
-            "middle",
-            false,
+            center(15, false, INK_MUTED),
             &format!(
                 "{} {}   ·   {} {}",
                 l("缺用量", "Missing usage"),
@@ -442,9 +553,7 @@ impl Receipt {
             &mut body,
             360,
             y,
-            15,
-            "middle",
-            false,
+            center(15, false, INK_MUTED),
             l(
                 "按 API 价格折算 · * 仅含已计价请求",
                 "Estimated at API rates · * priced requests only",
@@ -456,9 +565,7 @@ impl Receipt {
                 &mut body,
                 360,
                 y,
-                15,
-                "middle",
-                false,
+                center(15, false, INK_MUTED),
                 l("区间超过明细保留期", "Period exceeds retention"),
             );
         }
@@ -467,19 +574,21 @@ impl Receipt {
             &mut body,
             360,
             y,
-            16,
-            "middle",
-            false,
+            center(15, false, INK_MUTED),
             &format!("{page} / {pages}"),
         );
-        let h = y + 34;
-        let mut edge = format!("M0 0 H{WIDTH} V{}", h - 8);
+        let h = y + 36;
+        let mut edge = String::from("M0 8");
+        for _ in 0..45 {
+            edge.push_str("l8 -8 8 8");
+        }
+        let _ = write!(edge, "V{}", h - 8);
         for _ in 0..45 {
             edge.push_str("l-8 8 -8 -8");
         }
         edge.push('Z');
         format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{h}"><path d="{edge}" fill="#faf6ee"/><g font-family="{font}" fill="#272422">{body}</g></svg>"##
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{h}"><path d="{edge}" fill="{PAPER_COLOR}"/><g font-family="{font}" fill="{INK_PRIMARY}">{body}</g></svg>"#
         )
     }
 }
@@ -491,12 +600,12 @@ mod tests {
     #[test]
     fn token_detail_units_use_decimal_magnitudes() {
         for (n, expected) in [
-            (0, "0 token"),
-            (999, "999 token"),
-            (1_000, "1K token"),
-            (229_212, "229.21K token"),
-            (4_645_709, "4.65M token"),
-            (1_235_000_000, "1.24B token"),
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1K"),
+            (229_212, "229.21K"),
+            (4_645_709, "4.65M"),
+            (1_235_000_000, "1.24B"),
         ] {
             assert_eq!(compact_tokens(n), expected);
         }
@@ -593,5 +702,23 @@ mod tests {
         let pages = receipt.png_pages(false).expect("render receipt PNG");
         assert_eq!(pages.len(), 1);
         assert!(pages[0].starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn multi_day_receipt_title_omits_range_prefix() {
+        let receipt = Receipt {
+            from: "2026-12-04".into(),
+            to: "2026-12-06".into(),
+            timezone: "Asia/Shanghai".into(),
+            issued_at_ms: 1_796_486_400_000,
+            outside_retention: false,
+            totals: ReceiptTotals::default(),
+            providers: Vec::new(),
+        };
+        let zh = receipt.page_svg(false, "sans-serif", &[], 1, 1);
+        assert!(zh.contains(">Token 小票<"));
+        assert!(!zh.contains("区间 Token 小票"));
+        let en = receipt.page_svg(true, "sans-serif", &[], 1, 1);
+        assert!(en.contains(">Token receipt<"));
     }
 }

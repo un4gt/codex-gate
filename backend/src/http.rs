@@ -99,14 +99,14 @@ pub fn anthropic_error(
 pub async fn read_body_limited(
     req: Request<Incoming>,
     max_bytes: usize,
-) -> Result<(hyper::http::request::Parts, Bytes), HttpResponse> {
+) -> Result<(hyper::http::request::Parts, Bytes), Box<HttpResponse>> {
     let (parts, body) = req.into_parts();
     let limited = Limited::new(body, max_bytes);
     let collected = limited.collect().await.map_err(|e| {
-        json_error(
+        Box::new(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("request body too large: {e}"),
-        )
+        ))
     })?;
     Ok((parts, collected.to_bytes()))
 }
@@ -114,10 +114,14 @@ pub async fn read_body_limited(
 pub async fn read_json_limited<T: DeserializeOwned>(
     req: Request<Incoming>,
     max_bytes: usize,
-) -> Result<(hyper::http::request::Parts, T, Bytes), HttpResponse> {
+) -> Result<(hyper::http::request::Parts, T, Bytes), Box<HttpResponse>> {
     let (parts, bytes) = read_body_limited(req, max_bytes).await?;
-    let parsed = serde_json::from_slice::<T>(&bytes)
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("invalid json: {e}")))?;
+    let parsed = serde_json::from_slice::<T>(&bytes).map_err(|e| {
+        Box::new(json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid json: {e}"),
+        ))
+    })?;
     Ok((parts, parsed, bytes))
 }
 

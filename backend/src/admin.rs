@@ -419,7 +419,7 @@ async fn patch_console_preferences(req: Request<Incoming>, state: SharedState) -
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if patch.log_visible_columns.is_none()
         && patch.log_column_widths.is_none()
@@ -458,7 +458,7 @@ async fn patch_console_preferences(req: Request<Incoming>, state: SharedState) -
         if let Err(response) =
             store_console_column_widths(&state, LOG_COLUMN_WIDTHS_PREFERENCE, &widths).await
         {
-            return response;
+            return *response;
         }
     }
 
@@ -469,7 +469,7 @@ async fn patch_console_preferences(req: Request<Incoming>, state: SharedState) -
         if let Err(response) =
             store_console_column_widths(&state, MODEL_COLUMN_WIDTHS_PREFERENCE, &widths).await
         {
-            return response;
+            return *response;
         }
     }
 
@@ -531,14 +531,19 @@ async fn store_console_column_widths(
     state: &SharedState,
     preference_key: &str,
     widths: &HashMap<String, u16>,
-) -> Result<(), HttpResponse> {
+) -> Result<(), Box<HttpResponse>> {
     let value_json = serde_json::to_string(widths)
-        .map_err(|error| http::json_error(StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| Box::new(http::json_error(StatusCode::BAD_REQUEST, error.to_string())))?;
     state
         .db
         .upsert_console_preference(preference_key, &value_json, util::now_ms())
         .await
-        .map_err(|error| http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+        .map_err(|error| {
+            Box::new(http::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            ))
+        })
 }
 
 fn normalize_log_visible_columns(columns: &[String]) -> Result<Vec<String>, &'static str> {
@@ -659,9 +664,9 @@ async fn fetch_upstream_model_ids(
     base_url: &str,
     key_secret: &str,
     provider: &UpstreamProvider,
-) -> Result<Vec<String>, HttpResponse> {
+) -> Result<Vec<String>, Box<HttpResponse>> {
     let uri = upstream_url::build_upstream_uri(base_url, "/models")
-        .map_err(|error| http::json_error(StatusCode::BAD_REQUEST, error))?;
+        .map_err(|error| Box::new(http::json_error(StatusCode::BAD_REQUEST, error)))?;
     let is_anthropic = provider.provider_type == "anthropic";
     let mut builder = Request::builder().method(Method::GET).uri(uri);
     if is_anthropic {
@@ -669,9 +674,12 @@ async fn fetch_upstream_model_ids(
     } else {
         builder = builder.header("Authorization", format!("Bearer {key_secret}"));
     }
-    let mut upstream_req = builder
-        .body(Full::new(Bytes::new()))
-        .map_err(|error| http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let mut upstream_req = builder.body(Full::new(Bytes::new())).map_err(|error| {
+        Box::new(http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        ))
+    })?;
     if is_anthropic {
         crate::anthropic::apply_upstream_auth(upstream_req.headers_mut(), key_secret);
     }
@@ -683,10 +691,10 @@ async fn fetch_upstream_model_ids(
             &RequestOverrideContext::new(),
         )
         .map_err(|error| {
-            http::json_error(
+            Box::new(http::json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to apply provider request header overrides: {error}"),
-            )
+            ))
         })?;
 
     let response = match tokio_time::timeout(
@@ -697,27 +705,33 @@ async fn fetch_upstream_model_ids(
     {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
-            return Err(http::json_error(StatusCode::BAD_GATEWAY, error.to_string()));
+            return Err(Box::new(http::json_error(
+                StatusCode::BAD_GATEWAY,
+                error.to_string(),
+            )));
         }
         Err(_) => {
-            return Err(http::json_error(
+            return Err(Box::new(http::json_error(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("timeout after {:?}", state.config.upstream_request_timeout),
-            ));
+            )));
         }
     };
 
     if response.status() != StatusCode::OK {
-        return Err(passthrough_upstream_response(response));
+        return Err(Box::new(passthrough_upstream_response(response)));
     }
     let body_bytes = Limited::new(response.into_body(), ADMIN_UPSTREAM_MODELS_BODY_MAX_BYTES)
         .collect()
         .await
-        .map_err(|error| http::json_error(StatusCode::BAD_GATEWAY, error.to_string()))?
+        .map_err(|error| Box::new(http::json_error(StatusCode::BAD_GATEWAY, error.to_string())))?
         .to_bytes();
 
     let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|error| {
-        http::json_error(StatusCode::BAD_GATEWAY, format!("invalid json: {error}"))
+        Box::new(http::json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("invalid json: {error}"),
+        ))
     })?;
     let mut models = [parsed.get("data"), parsed.get("models")]
         .into_iter()
@@ -733,10 +747,10 @@ async fn fetch_upstream_model_ids(
     models.dedup();
 
     if models.is_empty() {
-        return Err(http::json_error(
+        return Err(Box::new(http::json_error(
             StatusCode::BAD_GATEWAY,
             "empty model list",
-        ));
+        )));
     }
     Ok(models)
 }
@@ -870,7 +884,7 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
     let models =
         match fetch_upstream_model_ids(&state, &endpoint.base_url, &key.secret, provider).await {
             Ok(models) => models,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
 
     if let Err(e) = state
@@ -902,7 +916,7 @@ async fn patch_provider_model(req: Request<Incoming>, state: SharedState) -> Htt
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let enable_chat = patch.responses_via_chat_enabled == Some(true)
@@ -1075,7 +1089,7 @@ async fn sync_key_models(req: Request<Incoming>, state: SharedState) -> HttpResp
     let models =
         match fetch_upstream_model_ids(&state, &endpoint.base_url, &key.secret, provider).await {
             Ok(models) => models,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
 
     if let Err(e) = state
@@ -1112,7 +1126,7 @@ async fn add_key_models(req: Request<Incoming>, state: SharedState) -> HttpRespo
         match http::read_json_limited::<AddKeyModelsReq>(req, state.config.max_request_bytes).await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
 
     let mut models = body
@@ -1165,7 +1179,7 @@ async fn patch_key_model(req: Request<Incoming>, state: SharedState) -> HttpResp
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     if let Err(e) = state
@@ -1237,7 +1251,7 @@ async fn create_model_alias(req: Request<Incoming>, state: SharedState) -> HttpR
             .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     let name = body.name.trim();
     if name.is_empty() {
@@ -1277,7 +1291,7 @@ async fn patch_model_alias(req: Request<Incoming>, state: SharedState) -> HttpRe
             .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     let aliases = match state.db.list_model_aliases().await {
         Ok(v) => v,
@@ -1358,7 +1372,7 @@ async fn create_model_alias_target(req: Request<Incoming>, state: SharedState) -
             .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     if body.upstream_model.trim().is_empty() {
         return http::json_error(StatusCode::BAD_REQUEST, "upstream_model is empty");
@@ -1405,7 +1419,7 @@ async fn patch_model_alias_target(req: Request<Incoming>, state: SharedState) ->
             .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     let targets = match state.db.list_model_alias_targets(None).await {
         Ok(v) => v,
@@ -1484,7 +1498,7 @@ async fn patch_runtime_setting(req: Request<Incoming>, state: SharedState) -> Ht
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let key = body.key.trim();
@@ -1592,7 +1606,7 @@ async fn patch_gateway_model(req: Request<Incoming>, state: SharedState) -> Http
             .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
 
     if patch.model_name.trim().is_empty() {
@@ -1672,7 +1686,7 @@ async fn create_provider_group(req: Request<Incoming>, state: SharedState) -> Ht
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (name, normalized_name) = match normalize_provider_group_name(&body.name) {
         Ok(value) => value,
@@ -1711,7 +1725,7 @@ async fn update_provider_group(req: Request<Incoming>, state: SharedState) -> Ht
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (name, normalized_name) = match normalize_provider_group_name(&body.name) {
         Ok(value) => value,
@@ -1815,7 +1829,7 @@ async fn create_api_key(req: Request<Incoming>, state: SharedState) -> HttpRespo
         match http::read_json_limited::<CreateApiKeyReq>(req, state.config.max_request_bytes).await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
 
     if body.name.trim().is_empty() {
@@ -1837,7 +1851,7 @@ async fn create_api_key(req: Request<Incoming>, state: SharedState) -> HttpRespo
     if let Some(ids) = body.allowed_provider_ids.as_deref()
         && let Err(e) = validate_allowed_upstreams(&state, ids).await
     {
-        return e;
+        return *e;
     }
     let enabled = body.enabled.unwrap_or(true);
     let log_enabled = body.log_enabled.unwrap_or(false);
@@ -1954,7 +1968,7 @@ async fn update_api_key(req: Request<Incoming>, state: SharedState) -> HttpRespo
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let Some(current) = (match state.db.find_api_key_by_id(id).await {
@@ -1982,7 +1996,7 @@ async fn update_api_key(req: Request<Incoming>, state: SharedState) -> HttpRespo
     if let Some(ids) = patch.allowed_provider_ids.as_deref()
         && let Err(e) = validate_allowed_upstreams(&state, ids).await
     {
-        return e;
+        return *e;
     }
     let new_name = patch.name.as_deref().unwrap_or(&current.name);
     if new_name.trim().is_empty() {
@@ -2300,7 +2314,7 @@ async fn create_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
             .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     if modern
         && (body.priority.is_some()
@@ -2574,7 +2588,7 @@ async fn update_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if modern && (patch.priority.is_some() || patch.weight.is_some() || patch.groups.is_some()) {
         return http::json_error(
@@ -2743,7 +2757,7 @@ async fn update_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
         )
         .await
     {
-        return e;
+        return *e;
     }
     if patch.request_timeout_ms.is_some() || patch.endpoint_failover.is_some() {
         let options = match state.db.request_options().await {
@@ -2877,7 +2891,7 @@ async fn reorder_provider_children(req: Request<Incoming>, state: SharedState) -
     let (_, body, _) =
         match http::read_json_limited::<Order>(req, state.config.max_request_bytes).await {
             Ok(value) => value,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
     match state
         .db
@@ -2943,7 +2957,7 @@ async fn create_provider_endpoint(req: Request<Incoming>, state: SharedState) ->
             .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     if body.name.trim().is_empty() || body.base_url.trim().is_empty() {
         return http::json_error(StatusCode::BAD_REQUEST, "name/base_url is empty");
@@ -3000,7 +3014,7 @@ async fn update_endpoint(req: Request<Incoming>, state: SharedState) -> HttpResp
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     // Find endpoint by scanning list (admin path, OK).
@@ -3206,7 +3220,7 @@ async fn start_codex_oauth_session(req: Request<Incoming>, state: SharedState) -
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let providers = match state.db.list_upstream_providers().await {
         Ok(providers) => providers,
@@ -3286,7 +3300,7 @@ async fn submit_codex_oauth_callback(req: Request<Incoming>, state: SharedState)
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     match state
         .codex_oauth
@@ -3422,7 +3436,7 @@ async fn create_provider_key(req: Request<Incoming>, state: SharedState) -> Http
     let (_, body, _raw) =
         match http::read_json_limited::<CreateKeyReq>(req, state.config.max_request_bytes).await {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     if body.name.trim().is_empty() || body.secret.trim().is_empty() {
         return http::json_error(StatusCode::BAD_REQUEST, "name/secret is empty");
@@ -3462,7 +3476,7 @@ async fn update_key(req: Request<Incoming>, state: SharedState) -> HttpResponse 
     let (_, patch, _raw) =
         match http::read_json_limited::<PatchKeyReq>(req, state.config.max_request_bytes).await {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
 
     let keys = match state.db.list_upstream_keys(&state.config.master_key).await {
@@ -3572,7 +3586,7 @@ async fn upsert_route(req: Request<Incoming>, state: SharedState) -> HttpRespons
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     if let Err(e) = state
@@ -3751,7 +3765,7 @@ async fn create_price(req: Request<Incoming>, state: SharedState) -> HttpRespons
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if body.model_name.trim().is_empty() {
         return http::json_error(StatusCode::BAD_REQUEST, "model_name is empty");
@@ -3809,7 +3823,7 @@ async fn update_price(req: Request<Incoming>, state: SharedState) -> HttpRespons
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let json_str = match validate_complete_price_data(&body.price_data) {
         Ok(value) => value,
@@ -4046,25 +4060,33 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
     } else {
         MILLIS_PER_HOUR
     };
-    let (buckets, pricing_groups) = match tokio::join!(
+    let breakdown_timeout = std::time::Duration::from_secs(2);
+    let (buckets_res, pricing_groups_res, breakdown_res, snapshot_res) = tokio::join!(
         state.db.aggregate_stats_series(from_ms, to_ms, interval_ms),
-        state.db.aggregate_pricing_usage_groups(from_ms, to_ms)
-    ) {
+        state.db.aggregate_pricing_usage_groups(from_ms, to_ms),
+        tokio_time::timeout(
+            breakdown_timeout,
+            state
+                .db
+                .aggregate_stats_usage_breakdown(from_ms, to_ms, false),
+        ),
+        state
+            .caches
+            .upstream
+            .get(&state.db, &state.config.master_key),
+    );
+    let (buckets, pricing_groups) = match (buckets_res, pricing_groups_res) {
         (Ok(agg), Ok(groups)) => (agg, groups),
         (Err(error), _) | (_, Err(error)) => {
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
     };
+    let snapshot = match snapshot_res {
+        Ok(snapshot) => snapshot,
+        Err(error) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
     let (agg, points) = stats_series_points(from_ms, to_ms, interval_ms, buckets);
-    let breakdown_timeout = std::time::Duration::from_secs(2);
-    let usage_breakdown = match tokio_time::timeout(
-        breakdown_timeout,
-        state
-            .db
-            .aggregate_stats_usage_breakdown(from_ms, to_ms, false),
-    )
-    .await
-    {
+    let usage_breakdown = match breakdown_res {
         Ok(Ok(rows)) => rows,
         Ok(Err(error)) => {
             log::warn!("Failed to aggregate usage breakdown: {error}");
@@ -4164,31 +4186,20 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
         0.0
     };
 
-    let providers = match state.db.list_upstream_providers().await {
-        Ok(v) => v,
-        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let endpoints = match state.db.list_upstream_endpoints().await {
-        Ok(v) => v,
-        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let keys = match state.db.list_upstream_keys_meta().await {
-        Ok(v) => v,
-        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let providers_enabled = providers.iter().filter(|p| p.enabled).count();
-    let endpoints_enabled = endpoints.iter().filter(|e| e.enabled).count();
-    let keys_enabled = keys.iter().filter(|k| k.enabled).count();
+    let providers_enabled = snapshot.providers.iter().filter(|p| p.enabled).count();
+    let endpoints_enabled = snapshot
+        .endpoints_by_provider
+        .values()
+        .flatten()
+        .filter(|e| e.enabled)
+        .count();
+    let keys_enabled = snapshot
+        .keys_by_provider
+        .values()
+        .flatten()
+        .filter(|k| k.enabled)
+        .count();
 
-    let snapshot = match state
-        .caches
-        .upstream
-        .get(&state.db, &state.config.master_key)
-        .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
-    };
     let mut endpoints_available = 0;
     let mut keys_available = 0;
     for provider in &snapshot.providers {
@@ -4220,10 +4231,8 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
         }
     }
 
-    let (healthy, warning, error) = match crate::routing_availability::health_counts(&state).await {
-        Ok(counts) => counts,
-        Err(error) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
-    };
+    let (healthy, warning, error) =
+        crate::routing_availability::health_counts_for_snapshot(&state, &snapshot);
     let server_status = state.system_status.snapshot();
 
     let payload = serde_json::json!({
@@ -4727,19 +4736,23 @@ fn generate_api_key_plaintext() -> String {
     format!("cg_{}", raw)
 }
 
-async fn validate_allowed_upstreams(state: &SharedState, ids: &[i64]) -> Result<(), HttpResponse> {
-    let providers = state
-        .db
-        .list_upstream_providers()
-        .await
-        .map_err(|e| http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+async fn validate_allowed_upstreams(
+    state: &SharedState,
+    ids: &[i64],
+) -> Result<(), Box<HttpResponse>> {
+    let providers = state.db.list_upstream_providers().await.map_err(|e| {
+        Box::new(http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        ))
+    })?;
     if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
         || ids.iter().any(|id| !providers.iter().any(|p| p.id == *id))
     {
-        return Err(http::json_error(
+        return Err(Box::new(http::json_error(
             StatusCode::BAD_REQUEST,
             "allowed_provider_ids must contain unique existing upstream IDs",
-        ));
+        )));
     }
     Ok(())
 }
@@ -4749,17 +4762,27 @@ async fn sync_legacy_provider_route(
     priority: i32,
     weight: i32,
     legacy_weighted: bool,
-) -> Result<(), HttpResponse> {
+) -> Result<(), Box<HttpResponse>> {
     state
         .db
         .update_default_route_target(id, priority, weight, legacy_weighted)
         .await
-        .map_err(|e| http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| {
+            Box::new(http::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            ))
+        })?;
     state
         .db
         .refresh_compat_authorizations()
         .await
-        .map_err(|e| http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| {
+            Box::new(http::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            ))
+        })?;
     state.caches.api_keys.invalidate_all();
     Ok(())
 }
