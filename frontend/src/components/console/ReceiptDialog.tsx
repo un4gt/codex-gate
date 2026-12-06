@@ -3,6 +3,7 @@ import Decimal from 'decimal.js-light';
 import { Accordion, AccordionSummary, AccordionDetails, Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Divider,
   GlobalStyles, LinearProgress, Stack, Table, TableBody, TableCell, TableContainer,
   TableHead, TableRow, TextField, Typography } from '@mui/material';
+import DownloadOutlined from '@mui/icons-material/DownloadOutlined';
 import ExpandMoreOutlined from '@mui/icons-material/ExpandMoreOutlined';
 import PrintOutlined from '@mui/icons-material/PrintOutlined';
 import { loadStatsReceipt } from '@/lib/api';
@@ -19,7 +20,7 @@ function tokenCount(row: ReceiptTotals) {
 }
 
 function compactTokens(n: number) {
-  return `${formatCompactInteger(n).toUpperCase()} token`;
+  return formatCompactInteger(n).toUpperCase();
 }
 
 function amount(row: ReceiptTotals) {
@@ -56,8 +57,8 @@ function ReceiptPaper({ receipt }: { receipt: StatsReceipt }) {
     '@media print': { mask: 'none', backgroundImage: 'none', maxWidth: 'none' },
   }}>
     <Stack spacing={0.75} sx={{ textAlign: 'center', alignItems: 'center' }}>
-      <Typography variant="overline">little-gate</Typography>
-      <Typography variant="h1" component="h2">{t(receipt.from === receipt.to ? '每日 Token 小票' : '区间 Token 小票')}</Typography>
+      <Typography variant="overline">LITTLE GATE</Typography>
+      <Typography variant="h1" component="h2">{t(receipt.from === receipt.to ? '每日 Token 小票' : 'Token 小票')}</Typography>
       <Typography>{receipt.from}{receipt.from !== receipt.to && ` — ${receipt.to}`}</Typography>
       <Typography variant="caption" color="text.secondary">{t('开具于北京时间 {{time}}', { time: issued })}</Typography>
     </Stack>
@@ -114,7 +115,17 @@ export function ReceiptDialog({ settings, onClose }: { settings: ConnectionSetti
   const load = useCallback((connection: ConnectionSettings) => loadStatsReceipt(connection, range.from, range.to, locale), [range, locale]);
   const { data, error, loading } = useRemoteResource(settings, load);
   const receipt = !error && !loading && data?.receipt.from === range.from && data.receipt.to === range.to ? data.receipt : null;
+  const displayData = !error ? data : null;
+  const displayReceipt = displayData?.receipt ?? null;
   const dirty = from !== range.from || to !== range.to;
+  const canExport = Boolean(receipt) && !dirty;
+  const singlePageDownload =
+    receipt && data && data.pages.length === 1
+      ? {
+          href: `data:image/png;base64,${data.pages[0]}`,
+          filename: `little-gate-${receipt.from}-${receipt.to}-1.png`,
+        }
+      : null;
   return <Dialog open onClose={onClose} aria-labelledby="receipt-title" sx={{
     '@media print': {
       position: 'static', '& .MuiBackdrop-root': { display: 'none' },
@@ -124,35 +135,83 @@ export function ReceiptDialog({ settings, onClose }: { settings: ConnectionSetti
     },
   }}>
     <GlobalStyles styles={{ '@media print': { '#root': { display: 'none' }, body: { overflow: 'visible !important' } } }} />
-    <DialogTitle id="receipt-title" sx={{ displayPrint: 'none' }}>{t('每日小票')}</DialogTitle>
-    <DialogContent>
+    <DialogTitle id="receipt-title" sx={{ displayPrint: 'none', py: 1.75 }}>{t('每日小票')}</DialogTitle>
+    <DialogContent dividers sx={{ py: 2 }}>
       <Box component="form" onSubmit={event => { event.preventDefault(); setRange({ from, to }); }}
-        sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1, mb: 2, displayPrint: 'none' }}>
+        sx={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'stretch',
+          gap: 1,
+          mb: 2,
+          displayPrint: 'none',
+          '& .MuiInputBase-root': { height: 36 },
+        }}>
         <TextField type="date" label={t('开始日期')} value={from} onChange={event => setFrom(event.target.value)} required
-          slotProps={{ htmlInput: { max: today }, inputLabel: { shrink: true } }} sx={{ flex: '1 1 135px' }} />
+          slotProps={{ htmlInput: { max: today }, inputLabel: { shrink: true } }} sx={{ flex: '1 1 140px' }} />
         <TextField type="date" label={t('结束日期')} value={to} onChange={event => setTo(event.target.value)} required
-          slotProps={{ htmlInput: { min: from, max: today }, inputLabel: { shrink: true } }} sx={{ flex: '1 1 135px' }} />
-        <Button type="submit">{t('生成小票')}</Button>
+          slotProps={{ htmlInput: { min: from, max: today }, inputLabel: { shrink: true } }} sx={{ flex: '1 1 140px' }} />
+        <Button type="submit" sx={{ minHeight: 36, px: 2, flex: { xs: '1 1 100%', sm: '0 0 auto' } }}>
+          {t('生成小票')}
+        </Button>
       </Box>
-      {loading && <LinearProgress aria-label={t('正在生成小票')} />}
+      <Box sx={{ minHeight: 4, mb: loading ? 1.5 : 0, displayPrint: 'none' }}>
+        {loading && <LinearProgress aria-label={t('正在生成小票')} />}
+      </Box>
       {error && <Alert severity="error">{error}</Alert>}
-      {receipt && data && <Stack spacing={2}>
-        {data.pages.map((png, index) => {
+      {!displayData && loading && (
+        <Box sx={{ minHeight: 260, display: 'grid', placeItems: 'center', color: 'text.secondary', fontSize: 12.5 }}>
+          {t('正在生成小票')}
+        </Box>
+      )}
+      {displayReceipt && displayData && <Stack
+        spacing={1.5}
+        sx={{
+          opacity: loading ? 0.55 : 1,
+          transition: 'opacity 150ms ease',
+        }}
+      >
+        {displayData.pages.map((png, index) => {
           const image = "data:image/png;base64," + png;
-          return <Stack key={index} spacing={1} sx={{ alignItems: 'center', bgcolor: 'background.default', p: 1, '@media print': { breakInside: 'avoid', p: 0 } }}>
-            <Box component="img" src={image} alt={t('小票第 {{page}} 页', { page: index + 1 })} sx={{ display: 'block', width: '100%', maxWidth: 520, '@media print': { maxHeight: '250mm', objectFit: 'contain' } }} />
-            <Button component="a" variant="outlined" href={image} download={`little-gate-${receipt.from}-${receipt.to}-${index + 1}.png`} sx={{ displayPrint: 'none' }}>{t('下载 PNG')}</Button>
+          return <Stack key={index} spacing={1} sx={{ alignItems: 'center', bgcolor: 'background.default', borderRadius: 2, p: 1.5, '@media print': { breakInside: 'avoid', p: 0, bgcolor: 'transparent' } }}>
+            <Box component="img" src={image} alt={t('小票第 {{page}} 页', { page: index + 1 })} sx={{ display: 'block', width: '100%', maxWidth: 480, borderRadius: 1, '@media print': { maxHeight: '250mm', objectFit: 'contain' } }} />
+            {displayData.pages.length > 1 ? (
+              <Button
+                component="a"
+                variant="outlined"
+                size="small"
+                disabled={!canExport}
+                startIcon={<DownloadOutlined />}
+                href={canExport ? image : undefined}
+                download={canExport ? `little-gate-${displayReceipt.from}-${displayReceipt.to}-${index + 1}.png` : undefined}
+                sx={{ displayPrint: 'none' }}
+              >
+                {t('下载 PNG')} ({index + 1})
+              </Button>
+            ) : null}
           </Stack>;
         })}
         <Accordion sx={{ displayPrint: 'none' }}>
           <AccordionSummary expandIcon={<ExpandMoreOutlined />}>{t('查看小票文字明细')}</AccordionSummary>
-          <AccordionDetails><ReceiptPaper receipt={receipt} /></AccordionDetails>
+          <AccordionDetails><ReceiptPaper receipt={displayReceipt} /></AccordionDetails>
         </Accordion>
       </Stack>}
     </DialogContent>
-    <DialogActions sx={{ displayPrint: 'none' }}>
+    <DialogActions sx={{ displayPrint: 'none', px: 3, py: 1.5 }}>
       <Button variant="text" onClick={onClose}>{t('关闭')}</Button>
-      <Button disabled={!receipt || dirty} startIcon={<PrintOutlined />} onClick={() => window.print()}>{t('打印小票')}</Button>
+      {singlePageDownload ? (
+        <Button
+          component="a"
+          variant="outlined"
+          disabled={!canExport}
+          startIcon={<DownloadOutlined />}
+          href={canExport ? singlePageDownload.href : undefined}
+          download={canExport ? singlePageDownload.filename : undefined}
+        >
+          {t('下载 PNG')}
+        </Button>
+      ) : null}
+      <Button disabled={!canExport} startIcon={<PrintOutlined />} onClick={() => window.print()}>{t('打印小票')}</Button>
     </DialogActions>
   </Dialog>;
 }

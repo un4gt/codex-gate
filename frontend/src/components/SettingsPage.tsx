@@ -1,4 +1,10 @@
+import DarkModeOutlined from "@mui/icons-material/DarkModeOutlined";
 import ExpandMoreOutlined from "@mui/icons-material/ExpandMoreOutlined";
+import LightModeOutlined from "@mui/icons-material/LightModeOutlined";
+import SettingsBrightnessOutlined from "@mui/icons-material/SettingsBrightnessOutlined";
+import Stack from "@mui/material/Stack";
+import { useColorScheme } from "@mui/material/styles";
+import { LocaleSwitch } from "@/components/LocaleSwitch";
 import Accordion from "@mui/material/Accordion";
 import AccordionDetails from "@mui/material/AccordionDetails";
 import AccordionSummary from "@mui/material/AccordionSummary";
@@ -54,6 +60,8 @@ function readString(formData: FormData, key: string) {
 export function SettingsPage(props: SettingsPageProps) {
   const { t } = useI18n();
   const [openSection, setOpenSection] = useState<SectionKey | null>("basic");
+  const { mode, setMode } = useColorScheme();
+  const currentMode = mode ?? "system";
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState<{
     key: string;
@@ -232,6 +240,93 @@ export function SettingsPage(props: SettingsPageProps) {
   );
   return (
     <Box sx={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+      <Card>
+        <Box
+          sx={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 2,
+            px: 2.25,
+            py: 1.75,
+          }}
+        >
+          <Typography component="div" sx={{ fontSize: 14, fontWeight: 600 }}>
+            {t("界面偏好")}
+          </Typography>
+          <Stack
+            direction="row"
+            sx={{ alignItems: "center", flexWrap: "wrap", gap: 2 }}
+          >
+            <Stack direction="row" sx={{ alignItems: "center", gap: 1 }}>
+              <Typography variant="caption" color="text.secondary">
+                {t("外观")}
+              </Typography>
+              <Box
+                role="group"
+                aria-label={t("外观")}
+                sx={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 0.25,
+                  p: 0.375,
+                  borderRadius: 1.5,
+                  border: "1px solid",
+                  borderColor: "divider",
+                  bgcolor: "background.default",
+                }}
+              >
+                {(
+                  [
+                    ["system", "跟随系统", SettingsBrightnessOutlined],
+                    ["light", "浅色", LightModeOutlined],
+                    ["dark", "深色", DarkModeOutlined],
+                  ] as const
+                ).map(([value, label, Icon]) => {
+                  const active = currentMode === value;
+                  return (
+                    <Button
+                      key={value}
+                      type="button"
+                      size="small"
+                      variant="text"
+                      aria-pressed={active}
+                      onClick={() => setMode(value)}
+                      sx={{
+                        minHeight: 26,
+                        minWidth: 0,
+                        px: 1,
+                        py: 0.25,
+                        fontSize: 12,
+                        fontWeight: active ? 600 : 400,
+                        borderRadius: 1,
+                        bgcolor: active ? "background.paper" : "transparent",
+                        color: active ? "text.primary" : "text.secondary",
+                        boxShadow: active ? 1 : "none",
+                        "& .MuiSvgIcon-root": { fontSize: 15 },
+                        "&:hover": {
+                          bgcolor: active ? "background.paper" : "action.hover",
+                          color: "text.primary",
+                        },
+                      }}
+                    >
+                      <Icon fontSize="small" />
+                      {t(label)}
+                    </Button>
+                  );
+                })}
+              </Box>
+            </Stack>
+            <Stack direction="row" sx={{ alignItems: "center", gap: 1 }}>
+              <Typography variant="caption" color="text.secondary">
+                {t("语言")}
+              </Typography>
+              <LocaleSwitch />
+            </Stack>
+          </Stack>
+        </Box>
+      </Card>
       <Card>
         <Box
           sx={{

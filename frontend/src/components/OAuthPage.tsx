@@ -207,20 +207,15 @@ export function OAuthPage(props: OAuthPageProps) {
           </Box>
         </Box>
       ) : selected ? (
-        <Box sx={{ display: "grid", gap: "1rem" }}>
+        <Box sx={{ display: "grid", gap: "0.75rem" }}>
           <Box
             sx={{
               display: "flex",
               flexDirection: "column",
-              gap: "0.75rem",
-              borderBottomStyle: "solid",
-              borderBottomWidth: "1px",
-              borderColor:
-                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-              paddingBottom: "0.75rem",
+              gap: "0.5rem",
               "@media (width >= 64rem)": {
                 flexDirection: "row",
-                alignItems: "flex-end",
+                alignItems: "center",
                 justifyContent: "space-between",
               },
             }}
@@ -239,8 +234,8 @@ export function OAuthPage(props: OAuthPageProps) {
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
-                  fontSize: "1rem",
-                  lineHeight: "calc(1.5 / 1)",
+                  fontSize: "0.9375rem",
+                  lineHeight: 1.4,
                   fontWeight: "600",
                   color: "var(--mui-palette-text-primary)",
                 }}

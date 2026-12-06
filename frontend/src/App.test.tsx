@@ -378,7 +378,7 @@ describe("admin console smoke test", () => {
       if (url.pathname === "/api/v1/system/config") return jsonResponse({});
       if (url.pathname === "/api/v1/stats/overview") {
         const period = url.searchParams.get("period") as StatsPeriod;
-        if (period === "7h")
+        if (period === "24h")
           return new Promise<Response>((resolve) => pending.push(resolve));
         return jsonResponse(
           overviewFixture(period, period === "today" ? 321 : 987),
@@ -395,35 +395,34 @@ describe("admin console smoke test", () => {
     const periods = screen.getByRole("group", { name: "Statistics period" });
     await act(async () => {
       fireEvent.click(
-        within(periods).getByRole("button", { name: "Last 7 hours" }),
+        within(periods).getByRole("button", { name: "Last 24 hours" }),
       );
     });
     expect(pending.length).toBeGreaterThan(0);
     expect(screen.queryByText("321")).toBeNull();
-    expect(screen.queryByText("Normal")).toBeNull();
 
     await act(async () => {
       fireEvent.click(
-        within(periods).getByRole("button", { name: "Last 24 hours" }),
+        within(periods).getByRole("button", { name: "Last 7 days" }),
       );
     });
     expect(screen.getByText("987")).toBeTruthy();
     await act(async () => {
       pending.forEach((resolve) =>
-        resolve(jsonResponse(overviewFixture("7h", 456))),
+        resolve(jsonResponse(overviewFixture("24h", 456))),
       );
     });
     expect(screen.getByText("987")).toBeTruthy();
     expect(screen.queryByText("456")).toBeNull();
     expect(
       within(periods)
-        .getByRole("button", { name: "Last 24 hours" })
+        .getByRole("button", { name: "Last 7 days" })
         .getAttribute("aria-pressed"),
     ).toBe("true");
     expect(consoleError).not.toHaveBeenCalled();
   });
 
-  it("switches the combined traffic chart without refetching or losing missing-usage feedback", async () => {
+  it("renders twin trend charts and switches usage breakdown without refetching or losing missing-usage feedback", async () => {
     window.sessionStorage.setItem("little_gate_admin_token", "test-token");
     window.history.replaceState({}, "", "/overview");
     const overview = overviewFixture("today", 3);
@@ -451,16 +450,20 @@ describe("admin console smoke test", () => {
     await act(async () => {
       renderWithTheme(<Root />);
     });
-    const controls = screen.getByRole("group", { name: "Traffic Trend" });
+    expect(screen.getByText("Request trend")).toBeTruthy();
+    expect(screen.getByText("Token usage trend")).toBeTruthy();
+    const controls = screen.getByRole("group", { name: "Usage breakdown view" });
     const requestsBefore = fetchRequest.mock.calls.length;
-    for (const name of ["Requests", "Usage", "All"]) {
+    for (const name of ["By Provider", "By Model"]) {
       await act(async () => {
         fireEvent.click(within(controls).getByRole("button", { name }));
       });
       expect(
         within(controls).getByRole("button", { name }).getAttribute("aria-pressed"),
       ).toBe("true");
-      expect(screen.getByRole("alert").textContent).toContain("1");
+      expect(
+        screen.getAllByRole("status").some((el) => el.textContent?.includes("1")),
+      ).toBe(true);
       expect(screen.queryByText("Trend data unavailable")).toBeNull();
     }
     expect(fetchRequest.mock.calls.length).toBe(requestsBefore);
@@ -2880,5 +2883,243 @@ describe("admin console smoke test", () => {
     expect(
       within(table).getByRole("button", { name: /req-usage/ }),
     ).toBeTruthy();
+  });
+
+  it("preserves raw usage counts, exact cost copy, and response_done TTFT notice in log details", async () => {
+    const copied: string[] = [];
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied.push(text);
+        },
+      },
+    });
+    try {
+      fetchRequest.mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/api/v1/console-preferences")) {
+          return jsonResponse({
+            log_visible_columns: ["time", "model", "total_tokens"],
+            log_column_widths: {},
+            model_column_widths: {},
+          });
+        }
+        if (url.includes("/api/v1/logs")) {
+          return jsonResponse([
+            {
+              id: "req-detail-copy",
+              time_ms: 1_700_000_000_000,
+              api_key_id: 1,
+              provider_id: 7,
+              endpoint_id: 71,
+              upstream_key_id: 72,
+              model: "model-a",
+              http_status: 200,
+              duration_ms: 900,
+              t_first_token_ms: 850,
+              ttft_source: "response_done",
+              api_format: "responses",
+              upstream_api_format: "responses",
+              span_kind: "request",
+              transport: "http",
+              usage_observed: true,
+              input_tokens: 123_456,
+              output_tokens: 456,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              reasoning_output_tokens: 0,
+              pricing: {
+                price_version_id: 9,
+                tier_index: 0,
+                card: {
+                  schema_version: 2,
+                  unit: "usd_per_million_tokens",
+                  base: {
+                    input: "1.25",
+                    output: "10",
+                    cache_read: "0.1",
+                    cache_write: "0.2",
+                  },
+                  tiers: [],
+                },
+              },
+            },
+          ]);
+        }
+        return jsonResponse([]);
+      });
+
+      renderWithTheme(
+        <LogsPage
+          settings={{
+            apiBase: "http://127.0.0.1:8080",
+            adminToken: "test-token",
+          }}
+          providers={[providerWorkspaceWithConnection()]}
+          apiKeys={[]}
+          refreshKey={0}
+          onMessage={() => undefined}
+        />,
+      );
+
+      const table = await screen.findByRole("table", { name: "Request Logs" });
+      fireEvent.click(
+        within(table).getByRole("button", { name: /req-detail-copy/ }),
+      );
+
+      const drawer = await screen.findByRole("presentation");
+      expect(
+        within(drawer).getByText(
+          "Output was observed only in the final response; this is an upper bound on TTFT, not an exact first-token time.",
+        ),
+      ).toBeTruthy();
+
+      const inputDisplay = within(drawer).getByTitle("123456");
+      expect(inputDisplay.textContent).toBe("123.46k");
+
+      const expectedCost = "0.15888";
+      const costDisplay = within(drawer).getByTitle(`$${expectedCost}`);
+      expect(costDisplay.textContent).toBe("$0.1589");
+
+      await act(async () => {
+        fireEvent.click(
+          within(drawer).getByRole("button", { name: "Copy Input Tokens" }),
+        );
+        fireEvent.click(
+          within(drawer).getByRole("button", { name: "Copy Total Tokens" }),
+        );
+        fireEvent.click(
+          within(drawer).getByRole("button", { name: "Copy Usage" }),
+        );
+      });
+
+      expect(copied).toEqual(["123456", "123912", expectedCost]);
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it("keeps the auto-expanded service URL field open while editing after a connection error or empty URL", async () => {
+    // Case 1: failed connection (404 -> issue === "apiBase") -> Edit Connection -> type first character
+    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    fetchRequest.mockResolvedValue(jsonResponse({ error: "not found" }, 404));
+
+    renderWithTheme(<Root />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Edit Connection" }),
+    );
+    const urlInput = await screen.findByLabelText("Service URL");
+    fireEvent.change(urlInput, {
+      target: { value: "http://127.0.0.1:9090" },
+    });
+    expect(
+      (screen.getByLabelText("Service URL") as HTMLInputElement).value,
+    ).toBe("http://127.0.0.1:9090");
+
+    cleanup();
+
+    // Case 2: saved empty apiBase -> typing first character keeps the field mounted
+    window.sessionStorage.clear();
+    window.localStorage.setItem("little_gate_api_base", "");
+    renderWithTheme(<Root />);
+    const emptyUrlInput = await screen.findByLabelText("Service URL");
+    fireEvent.change(emptyUrlInput, { target: { value: "h" } });
+    expect(
+      (screen.getByLabelText("Service URL") as HTMLInputElement).value,
+    ).toBe("h");
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("displays both partially unpriced and tiered pricing notices on the same model row", async () => {
+    fetchRequest.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/gateway-models")) return jsonResponse([]);
+      if (url.endsWith("/api/v1/prices")) {
+        return jsonResponse([
+          {
+            id: 21,
+            provider_id: 7,
+            model_name: "model-tiered",
+            price_data: {
+              schema_version: 2,
+              unit: "usd_per_million_tokens",
+              base: {
+                input: "3",
+                output: "15",
+                cache_read: "0.3",
+                cache_write: "3.75",
+              },
+              tiers: [
+                {
+                  over_total_input_tokens: 200_000,
+                  rates: {
+                    input: "6",
+                    output: "22.5",
+                    cache_read: "0.6",
+                    cache_write: "7.5",
+                  },
+                },
+              ],
+            },
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+        ]);
+      }
+      return jsonResponse([
+        {
+          id: 31,
+          provider_id: 7,
+          provider_name: "Provider A",
+          provider_type: "openai_compatible",
+          upstream_model: "model-tiered",
+          alias: null,
+          enabled: true,
+          available: true,
+          responses_via_chat_enabled: false,
+          messages_via_chat_enabled: false,
+          native_api_formats: ["responses"],
+          created_at_ms: 1,
+          updated_at_ms: 1,
+        },
+        {
+          id: 32,
+          provider_id: 8,
+          provider_name: "Provider B",
+          provider_type: "openai_compatible",
+          upstream_model: "model-tiered",
+          alias: null,
+          enabled: true,
+          available: true,
+          responses_via_chat_enabled: false,
+          messages_via_chat_enabled: false,
+          native_api_formats: ["responses"],
+          created_at_ms: 1,
+          updated_at_ms: 1,
+        },
+      ]);
+    });
+
+    renderWithTheme(
+      <ModelsPage
+        settings={{
+          apiBase: "http://127.0.0.1:8080",
+          adminToken: "test-token",
+        }}
+        providers={[providerWorkspace()]}
+        onMessage={() => undefined}
+      />,
+    );
+
+    expect(await screen.findByText("model-tiered")).toBeTruthy();
+    expect(screen.getByText("Partially Unpriced")).toBeTruthy();
+    expect(screen.getByText("Tiered Pricing")).toBeTruthy();
+    expect(consoleError).not.toHaveBeenCalled();
   });
 });

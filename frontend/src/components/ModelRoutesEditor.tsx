@@ -51,13 +51,17 @@ export default function ModelRoutesEditor({
     };
   }, [settings]);
   return (
-    <Stack spacing={1}>
-      <Typography variant="subtitle2">{t("模型路由")}</Typography>
-      <Typography variant="body2" color="text.secondary">
-        {t(
-          "未单独配置的模型使用默认路由。访问授权、模型库存和协议能力仍会筛选目标。",
-        )}
-      </Typography>
+    <Stack spacing={1.25}>
+      <Box>
+        <Typography component="h2" variant="h2">
+          {t("模型路由")}
+        </Typography>
+        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.25 }}>
+          {t(
+            "未单独配置的模型使用默认路由。访问授权、模型库存和协议能力仍会筛选目标。",
+          )}
+        </Typography>
+      </Box>
       {error ? <Alert severity="error">{error}</Alert> : null}
       {policies.map((p) => (
         <Policy
@@ -72,12 +76,20 @@ export default function ModelRoutesEditor({
           providers={providers}
         />
       ))}
-      <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
+      <Box
+        sx={{
+          display: "flex",
+          gap: 1,
+          alignItems: "center",
+          flexWrap: "wrap",
+        }}
+      >
         <TextField
           size="small"
           label={t("真实模型名 / 别名")}
           value={model}
           onChange={(e) => setModel(e.target.value)}
+          sx={{ flex: "1 1 240px", maxWidth: 320 }}
         />
         <Button
           disabled={
@@ -257,24 +269,27 @@ function Policy({
               />
             </AccordionDetails>
           </Accordion>
-          {initial.model_name !== "*" ? (
-            <Button
-              disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                setError("");
-                void resetModelRoutePolicy(settings, initial.model_name)
-                  .then(onReset)
-                  .catch((e) => setError(String(e)))
-                  .finally(() => setBusy(false));
-              }}
-            >
-              {t("恢复默认路由")}
+          <Stack direction="row" sx={{ justifyContent: "flex-end", gap: 1, flexWrap: "wrap" }}>
+            {initial.model_name !== "*" ? (
+              <Button
+                variant="outlined"
+                disabled={busy}
+                onClick={() => {
+                  setBusy(true);
+                  setError("");
+                  void resetModelRoutePolicy(settings, initial.model_name)
+                    .then(onReset)
+                    .catch((e) => setError(String(e)))
+                    .finally(() => setBusy(false));
+                }}
+              >
+                {t("恢复默认路由")}
+              </Button>
+            ) : null}
+            <Button loading={Boolean(busy)} type="submit" disabled={busy}>
+              {t("保存路由")}
             </Button>
-          ) : null}
-          <Button loading={Boolean(busy)} type="submit" disabled={busy}>
-            {t("保存路由")}
-          </Button>
+          </Stack>
         </Stack>
       </AccordionDetails>
     </Accordion>

@@ -3,6 +3,7 @@ import {
   cacheHitRate,
   formatCacheHitRate,
   formatTtft,
+  isEstimatedTtft,
   outputTokensPerSecond,
 } from "./logMetrics";
 
@@ -34,7 +35,12 @@ describe("log throughput and timing semantics", () => {
     expect(formatTtft({ t_first_token_ms: null })).toBe("—");
     expect(formatTtft({ t_first_token_ms: 0, ttft_source: "delta" })).not.toBe("—");
     expect(formatTtft({ t_first_token_ms: 1500, ttft_source: "delta" })).not.toContain("≈");
+    expect(isEstimatedTtft({ t_first_token_ms: null, ttft_source: "response_done" })).toBe(false);
+    expect(isEstimatedTtft({ t_first_token_ms: -1, ttft_source: "response_done" })).toBe(false);
+    expect(isEstimatedTtft({ t_first_token_ms: 1500, ttft_source: "delta" })).toBe(false);
+    expect(isEstimatedTtft({ t_first_token_ms: 1500, ttft_source: "final_response" })).toBe(false);
     for (const source of ["output_done", "response_done"]) {
+      expect(isEstimatedTtft({ t_first_token_ms: 0, ttft_source: source })).toBe(true);
       expect(formatTtft({ t_first_token_ms: 1500, ttft_source: source })).toContain("≈");
     }
   });

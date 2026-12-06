@@ -1,3 +1,4 @@
+import { usePageHeaderSlot } from "@/App";
 import Plus from "@mui/icons-material/AddOutlined";
 import Check from "@mui/icons-material/CheckOutlined";
 import CloseOutlined from "@mui/icons-material/CloseOutlined";
@@ -57,6 +58,7 @@ import TableRow from "@mui/material/TableRow";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
+import { createPortal } from "react-dom";
 
 import {
 createNotificationChannel,
@@ -1092,6 +1094,7 @@ function operatorLabel(operator: NotificationAlertOperator) {
 
 export function NotificationsPage(props: NotificationsPageProps) {
   const { t } = useI18n();
+  const headerSlot = usePageHeaderSlot();
   const [summary, setSummary] = useState<NotificationSummary>(EMPTY_SUMMARY);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [rules, setRules] = useState<NotificationRule[]>([]);
@@ -1445,35 +1448,37 @@ export function NotificationsPage(props: NotificationsPageProps) {
     );
   }
 
+  const refreshAction = (
+    <Button
+      type="button"
+      variant="outlined"
+      onClick={() => void refreshAll()}
+      disabled={busy !== null}
+    >
+      <RefreshCw
+        sx={{
+          marginRight: "0.375rem",
+          width: "0.875rem",
+          height: "0.875rem",
+        }}
+      />
+      {t("刷新")}
+    </Button>
+  );
+
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-      <Stack
-        component="header"
-        direction="row"
-        sx={{ justifyContent: "flex-end", flexWrap: "wrap", gap: 1.5 }}
-      >
-        {
-          <Box
-            sx={{ display: "flex", width: "100%", justifyContent: "flex-end" }}
-          >
-            <Button
-              type="button"
-              variant="outlined"
-              onClick={() => void refreshAll()}
-              disabled={busy !== null}
-            >
-              <RefreshCw
-                sx={{
-                  marginRight: "0.375rem",
-                  width: "0.875rem",
-                  height: "0.875rem",
-                }}
-              />
-              {t("刷新")}
-            </Button>
-          </Box>
-        }
-      </Stack>
+    <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}>
+      {headerSlot ? (
+        createPortal(refreshAction, headerSlot)
+      ) : (
+        <Stack
+          component="header"
+          direction="row"
+          sx={{ justifyContent: "flex-end", flexWrap: "wrap", gap: 1.5 }}
+        >
+          {refreshAction}
+        </Stack>
+      )}
 
       <Box aria-live="polite">
         {error ? (
@@ -1546,177 +1551,63 @@ export function NotificationsPage(props: NotificationsPageProps) {
       <Box
         sx={{
           display: "grid",
-          gap: "1rem",
-          "@media (width >= 40rem)": {
-            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-          },
-          "@media (width >= 80rem)": {
-            gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+          gap: 1.5,
+          gridTemplateColumns: {
+            xs: "repeat(2, minmax(0, 1fr))",
+            md: "repeat(4, minmax(0, 1fr))",
           },
         }}
       >
-        <Card sx={{}}>
-          {/* 主题里 CardContent 的 paddingTop 为 0（默认上方有卡片头），这里单独使用需补回上内距 */}
-          <CardContent
+        {(
+          [
+            [t("启用通道"), summary.enabled_channels, false],
+            [t("启用规则"), summary.enabled_rules, false],
+            [t("正在告警"), summary.firing_alerts, summary.firing_alerts > 0],
+            [
+              t("24 小时失败投递"),
+              summary.failed_deliveries_24h,
+              summary.failed_deliveries_24h > 0,
+            ],
+          ] as const
+        ).map(([label, val, warn]) => (
+          <Card
+            key={label}
             sx={{
-              display: "flex",
-              height: "100%",
-              flexDirection: "column",
-              justifyContent: "center",
-              paddingTop: "1rem",
+              borderRadius: 2,
+              ...(warn
+                ? {
+                    borderColor:
+                      "color-mix(in srgb, var(--mui-palette-warning-main) 35%, var(--mui-palette-divider))",
+                  }
+                : {}),
             }}
           >
             <Box
               sx={{
-                fontSize: "0.75rem",
-                fontWeight: "600",
-                textTransform: "uppercase",
-                letterSpacing: "0.08em",
-                color: "var(--mui-palette-text-secondary)",
+                px: 2,
+                py: 1.5,
+                display: "flex",
+                flexDirection: "column",
+                gap: 0.375,
               }}
             >
-              {t("启用通道")}
+              <Typography variant="caption" color="text.secondary">
+                {label}
+              </Typography>
+              <Typography
+                component="div"
+                sx={{
+                  fontSize: 20,
+                  lineHeight: 1.25,
+                  fontWeight: 700,
+                  letterSpacing: "-0.02em",
+                }}
+              >
+                {val}
+              </Typography>
             </Box>
-            <Box
-              sx={{
-                marginTop: "0.375rem",
-                fontSize: "1.25rem",
-                lineHeight: "calc(1.75 / 1.25)",
-                fontWeight: "600",
-                letterSpacing: "-0.025em",
-                color: "var(--mui-palette-text-primary)",
-              }}
-            >
-              {summary.enabled_channels}
-            </Box>
-          </CardContent>
-        </Card>
-        <Card sx={{}}>
-          {/* 主题里 CardContent 的 paddingTop 为 0（默认上方有卡片头），这里单独使用需补回上内距 */}
-          <CardContent
-            sx={{
-              display: "flex",
-              height: "100%",
-              flexDirection: "column",
-              justifyContent: "center",
-              paddingTop: "1rem",
-            }}
-          >
-            <Box
-              sx={{
-                fontSize: "0.75rem",
-                fontWeight: "600",
-                textTransform: "uppercase",
-                letterSpacing: "0.08em",
-                color: "var(--mui-palette-text-secondary)",
-              }}
-            >
-              {t("启用规则")}
-            </Box>
-            <Box
-              sx={{
-                marginTop: "0.375rem",
-                fontSize: "1.25rem",
-                lineHeight: "calc(1.75 / 1.25)",
-                fontWeight: "600",
-                letterSpacing: "-0.025em",
-                color: "var(--mui-palette-text-primary)",
-              }}
-            >
-              {summary.enabled_rules}
-            </Box>
-          </CardContent>
-        </Card>
-        <Card
-          sx={
-            summary.firing_alerts > 0
-              ? {
-                  borderColor:
-                    "color-mix(in srgb, var(--mui-palette-warning-main) 35%, var(--mui-palette-divider))",
-                }
-              : {}
-          }
-        >
-          {/* 主题里 CardContent 的 paddingTop 为 0（默认上方有卡片头），这里单独使用需补回上内距 */}
-          <CardContent
-            sx={{
-              display: "flex",
-              height: "100%",
-              flexDirection: "column",
-              justifyContent: "center",
-              paddingTop: "1rem",
-            }}
-          >
-            <Box
-              sx={{
-                fontSize: "0.75rem",
-                fontWeight: "600",
-                textTransform: "uppercase",
-                letterSpacing: "0.08em",
-                color: "var(--mui-palette-text-secondary)",
-              }}
-            >
-              {t("正在告警")}
-            </Box>
-            <Box
-              sx={{
-                marginTop: "0.375rem",
-                fontSize: "1.25rem",
-                lineHeight: "calc(1.75 / 1.25)",
-                fontWeight: "600",
-                letterSpacing: "-0.025em",
-                color: "var(--mui-palette-text-primary)",
-              }}
-            >
-              {summary.firing_alerts}
-            </Box>
-          </CardContent>
-        </Card>
-        <Card
-          sx={
-            summary.failed_deliveries_24h > 0
-              ? {
-                  borderColor:
-                    "color-mix(in srgb, var(--mui-palette-warning-main) 35%, var(--mui-palette-divider))",
-                }
-              : {}
-          }
-        >
-          {/* 主题里 CardContent 的 paddingTop 为 0（默认上方有卡片头），这里单独使用需补回上内距 */}
-          <CardContent
-            sx={{
-              display: "flex",
-              height: "100%",
-              flexDirection: "column",
-              justifyContent: "center",
-              paddingTop: "1rem",
-            }}
-          >
-            <Box
-              sx={{
-                fontSize: "0.75rem",
-                fontWeight: "600",
-                textTransform: "uppercase",
-                letterSpacing: "0.08em",
-                color: "var(--mui-palette-text-secondary)",
-              }}
-            >
-              {t("24 小时失败投递")}
-            </Box>
-            <Box
-              sx={{
-                marginTop: "0.375rem",
-                fontSize: "1.25rem",
-                lineHeight: "calc(1.75 / 1.25)",
-                fontWeight: "600",
-                letterSpacing: "-0.025em",
-                color: "var(--mui-palette-text-primary)",
-              }}
-            >
-              {summary.failed_deliveries_24h}
-            </Box>
-          </CardContent>
-        </Card>
+          </Card>
+        ))}
       </Box>
 
       <Card>
@@ -2407,7 +2298,15 @@ export function NotificationsPage(props: NotificationsPageProps) {
               ruleDraft.content,
             );
             setSchedulePreview(response.occurrences_ms.map((ms,i) => {
-              const local = new Date(ms).toLocaleString(getLocale() === "zh" ? "zh-CN" : "en-US", { timeZone: response.timezone });
+              const local = new Intl.DateTimeFormat("sv-SE", {
+                timeZone: response.timezone,
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false,
+              }).format(new Date(ms));
               const day = response.receipt_dates?.[i];
               return day ? t("{{time}} 发送 · 统计 {{day}}", { time: local, day }) : local;
             }));
@@ -2492,7 +2391,11 @@ function RuleCards(props: {
                 sx={{
                   marginTop: "0.25rem",
                   fontSize: "0.75rem",
-                  lineHeight: "calc(1 / 0.75)",
+                  lineHeight: 1.4,
+                  fontFamily:
+                    rule.kind === "scheduled_report"
+                      ? "ui-monospace, SFMono-Regular, Consolas, monospace"
+                      : undefined,
                   color: "var(--mui-palette-text-secondary)",
                 }}
                 component="p"
@@ -2701,7 +2604,7 @@ function ChannelDialog(props: {
           <DialogTitle id="channel-dialog-title">
             {t(draft.id === null ? "添加通知通道" : "编辑通知通道")}
           </DialogTitle>
-          <DialogContent sx={{ display: "grid", gap: 2.5 }}>
+          <DialogContent dividers sx={{ display: "grid", gap: 2.5 }}>
             <Box
               sx={{
                 display: "grid",
@@ -2740,7 +2643,7 @@ function ChannelDialog(props: {
                   onChange={(event) => update("enabled", event.target.checked)}
                 />
               }
-              label={t("创建后立即启用")}
+              label={t(draft.id ? "启用通道" : "创建后立即启用")}
             />
             {draft.kind === "smtp" ? (
               <>
@@ -3237,7 +3140,7 @@ function RuleDialog(props: {
                 : "编辑通知规则",
             )}
           </DialogTitle>
-          <DialogContent sx={{ display: "grid", gap: 2.5 }}>
+          <DialogContent dividers sx={{ display: "grid", gap: 2.5 }}>
             {props.channels.length === 0 ? (
               <Alert severity="warning">
                 {t("请先创建至少一个通知通道。")}
@@ -3315,7 +3218,7 @@ function RuleDialog(props: {
                   onChange={(event) => update("enabled", event.target.checked)}
                 />
               }
-              label={t("创建后立即启用")}
+              label={t(draft.id ? "启用规则" : "创建后立即启用")}
             />
             {draft.kind === "scheduled_report" ? (
               <>
@@ -3328,9 +3231,27 @@ function RuleDialog(props: {
                     },
                   }}
                 >
-                  <TextField select label={t("报表内容")} value={draft.content}
-                    onChange={event => update("content", event.target.value === "daily_receipt" ? "daily_receipt" : "overview")}
-                    helperText={draft.content === "daily_receipt" ? t("按规则时区发送上一个自然日的小票，同一天只自动发送一次。") : undefined}>
+                  <TextField
+                    select
+                    label={t("报表内容")}
+                    value={draft.content}
+                    sx={{ "@media (width >= 48rem)": { gridColumn: "1 / -1" } }}
+                    onChange={(event) =>
+                      update(
+                        "content",
+                        event.target.value === "daily_receipt"
+                          ? "daily_receipt"
+                          : "overview",
+                      )
+                    }
+                    helperText={
+                      draft.content === "daily_receipt"
+                        ? t(
+                            "按规则时区发送上一个自然日的小票，同一天只自动发送一次。",
+                          )
+                        : undefined
+                    }
+                  >
                     <MenuItem value="overview">{t("常规汇总")}</MenuItem>
                     <MenuItem value="daily_receipt">{t("每日小票")}</MenuItem>
                   </TextField>
@@ -3339,9 +3260,14 @@ function RuleDialog(props: {
                       label={t("Cron（5 段）")}
                       value={draft.cron}
                       onChange={(event) => update("cron", event.target.value)}
-                      sx={{}}
                       slotProps={{
-                        htmlInput: { ...{ "aria-label": t("Cron（5 段）") } },
+                        htmlInput: {
+                          style: {
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Consolas, monospace",
+                          },
+                          "aria-label": t("Cron（5 段）"),
+                        },
                       }}
                     />
                     <FormHelperText>
@@ -3363,29 +3289,30 @@ function RuleDialog(props: {
                 </Box>
                 <Box
                   sx={{
-                    display: "grid",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "flex-start",
                     gap: "1rem",
-                    "@media (width >= 48rem)": {
-                      gridTemplateColumns: "180px minmax(0,1fr)",
-                    },
                   }}
                 >
-                  {draft.content === "overview" && <FormControl>
-                    <TextField
-                      label={t("邮件 Top N")}
-                      value={draft.topN}
-                      onChange={(event) => update("topN", event.target.value)}
-                      inputMode="numeric"
-                      slotProps={{
-                        htmlInput: { ...{ "aria-label": t("邮件 Top N") } },
-                      }}
-                    />
-                    <FormHelperText>{t("范围 5–100")}</FormHelperText>
-                  </FormControl>}
+                  {draft.content === "overview" && (
+                    <FormControl sx={{ width: { xs: "100%", sm: 180 } }}>
+                      <TextField
+                        label={t("邮件 Top N")}
+                        value={draft.topN}
+                        onChange={(event) => update("topN", event.target.value)}
+                        inputMode="numeric"
+                        slotProps={{
+                          htmlInput: { ...{ "aria-label": t("邮件 Top N") } },
+                        }}
+                      />
+                      <FormHelperText>{t("范围 5–100")}</FormHelperText>
+                    </FormControl>
+                  )}
                   <Button
                     type="button"
                     variant="outlined"
-                    sx={{ alignSelf: "start" }}
+                    sx={{ minHeight: 36 }}
                     onClick={() => void props.onPreview()}
                   >
                     <CalendarClock
@@ -3401,9 +3328,11 @@ function RuleDialog(props: {
                     <Box
                       sx={{
                         display: "grid",
-                        gridColumn: "1 / -1",
+                        flex: "1 1 100%",
                         gap: 0.5,
                         typography: "caption",
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Consolas, monospace",
                         color: "text.secondary",
                       }}
                       aria-live="polite"

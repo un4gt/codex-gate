@@ -73,21 +73,16 @@ export function ModelIdentity({
       <Typography
         component="span"
         variant="body2"
-        sx={[
-          {
-            display: "block",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          },
-          {
-            display: "block",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            fontFamily: name === id ? "monospace" : undefined,
-          },
-        ]}
+        sx={{
+          display: "block",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+          fontSize: 13,
+          fontWeight: 500,
+          lineHeight: 1.35,
+          color: "inherit",
+        }}
         title={name}
       >
         {name}
@@ -102,7 +97,8 @@ export function ModelIdentity({
             overflow: "hidden",
             textOverflow: "ellipsis",
             whiteSpace: "nowrap",
-            fontFamily: "monospace",
+            fontFamily: "ui-monospace, SFMono-Regular, Consolas, monospace",
+            fontSize: 11,
           }}
           title={id}
         >
@@ -112,7 +108,18 @@ export function ModelIdentity({
     </Box>
   );
   return (
-    <Box sx={{ display: "flex", alignItems: "center", gap: 1, minWidth: 0 }}>
+    <Box
+      sx={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 1,
+        maxWidth: "100%",
+        minWidth: 0,
+        "&:hover [data-copy-id='true'], &:focus-within [data-copy-id='true']": {
+          opacity: 1,
+        },
+      }}
+    >
       {brand ? (
         <Box
           component="span"
@@ -120,8 +127,8 @@ export function ModelIdentity({
           aria-label={display?.brand || brand}
           sx={{
             display: "block",
-            width: 24,
-            height: 24,
+            width: 18,
+            height: 18,
             flexShrink: 0,
             bgcolor: "text.primary",
             mask: `url(/brands/${brand}.svg) center / contain no-repeat`,
@@ -131,28 +138,33 @@ export function ModelIdentity({
         <Cpu
           fontSize="small"
           aria-label={t("通用模型")}
-          style={{ flexShrink: 0 }}
+          sx={{ fontSize: 18, color: "text.secondary", flexShrink: 0 }}
         />
       )}
       {onOpen ? (
         <Button
           variant="text"
+          color="inherit"
           onClick={onOpen}
           title={id}
           sx={{
             minWidth: 0,
-            minHeight: 32,
+            minHeight: 28,
             height: "auto",
-            flex: 1,
             justifyContent: "flex-start",
             px: 0,
-            textTransform: "none",
+            py: 0.25,
+            color: "text.primary",
+            "&:hover": {
+              bgcolor: "transparent",
+              color: "primary.main",
+            },
           }}
         >
           {label}
         </Button>
       ) : (
-        <Box sx={{ minWidth: 0, flex: 1 }}>{label}</Box>
+        <Box sx={{ minWidth: 0, color: "text.primary" }}>{label}</Box>
       )}
       <Tooltip
         title={t(
@@ -161,9 +173,17 @@ export function ModelIdentity({
       >
         <IconButton
           size="small"
+          data-copy-id="true"
           aria-label={t("复制模型 ID {{id}}", { id })}
           onClick={() => void copy()}
           onBlur={() => setCopied(false)}
+          sx={{
+            p: 0.375,
+            color: copied ? "success.main" : "text.secondary",
+            opacity: copied ? 1 : 0.45,
+            transition: "opacity 120ms ease, color 120ms ease",
+            "& .MuiSvgIcon-root": { fontSize: 14 },
+          }}
         >
           {copied ? <Check fontSize="small" /> : <Copy fontSize="small" />}
         </IconButton>

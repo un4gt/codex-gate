@@ -15,6 +15,8 @@ import { Link,Navigate,useLocation } from "react-router";
 import { ModelIdentity } from "./console/ModelIdentity";
 import { TableSkeleton } from "./console/TableSkeleton";
 
+import { usePageHeaderSlot } from "@/App";
+import { formatDisplayedRows } from "@/lib/format";
 import {
 deleteProviderModel,
 loadConsolePreferences,
@@ -52,7 +54,9 @@ import Chip from "@mui/material/Chip";
 import CircularProgress from "@mui/material/CircularProgress";
 import FormControl from "@mui/material/FormControl";
 import FormControlLabel from "@mui/material/FormControlLabel";
+import InputAdornment from "@mui/material/InputAdornment";
 import MenuItem from "@mui/material/MenuItem";
+import Paper from "@mui/material/Paper";
 import Select from "@mui/material/Select";
 import Tab from "@mui/material/Tab";
 import Table from "@mui/material/Table";
@@ -65,12 +69,9 @@ import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
+import { createPortal } from "react-dom";
 import { ModelAliasesPage } from "./ModelAliasesPage";
-import {
-PriceCardDetails,
-PriceEditorDrawer,
-formatUnitCost,
-} from "./PriceEditor";
+import { PriceCardDetails, PriceEditorDrawer } from "./PriceEditor";
 import { PricesPage } from "./PricesPage";
 
 interface ModelsPageProps {
@@ -82,6 +83,7 @@ interface ModelsPageProps {
 
 export function ModelsPage(props: ModelsPageProps) {
   const { t } = useI18n();
+  const headerSlot = usePageHeaderSlot();
   const { pathname } = useLocation();
   const { params } = useListQuery();
   const inventory = useRemoteResource(
@@ -151,8 +153,20 @@ export function ModelsPage(props: ModelsPageProps) {
     )
   )
     return <Navigate to={`/models${providerQuery}`} replace />;
+  const refreshButton = (
+    <Button
+      variant="outlined"
+      disabled={refreshing}
+      onClick={() => void refresh()}
+      sx={{ flexShrink: 0 }}
+    >
+      <RefreshCw fontSize="small" />
+      {t("刷新")}
+    </Button>
+  );
   return (
-    <Box sx={{ display: "grid", gap: 2, minWidth: 0 }}>
+    <Box sx={{ display: "grid", gap: 1.5, minWidth: 0 }}>
+      {headerSlot ? createPortal(refreshButton, headerSlot) : null}
       <Box
         sx={{
           display: "flex",
@@ -169,7 +183,7 @@ export function ModelsPage(props: ModelsPageProps) {
           variant="scrollable"
           scrollButtons="auto"
           aria-label={t("模型中心")}
-          sx={{ minWidth: 0 }}
+          sx={{ minWidth: 0, minHeight: 38, "& .MuiTab-root": { minHeight: 38, py: 0.75 } }}
         >
           <Tab
             value="inventory"
@@ -190,15 +204,7 @@ export function ModelsPage(props: ModelsPageProps) {
             to={`/models/prices${providerQuery}`}
           />
         </Tabs>
-        <Button
-          variant="outlined"
-          disabled={refreshing}
-          onClick={() => void refresh()}
-          sx={{ flexShrink: 0 }}
-        >
-          <RefreshCw fontSize="small" />
-          {t("刷新")}
-        </Button>
+        {!headerSlot ? refreshButton : null}
       </Box>
       {tab === "prices" ? (
         <PricesPage
@@ -243,13 +249,13 @@ interface InventoryProps extends ModelsPageProps {
 }
 
 const MODEL_COLUMNS = [
-  { id: "model", label: "模型" },
-  { id: "provider_count", label: "上游 / 可用" },
-  { id: "native_endpoint", label: "原生端点" },
-  { id: "enabled", label: "上游启用" },
-  { id: "price", label: "价格 输入 / 输出" },
-  { id: "global", label: "全局" },
-  { id: "actions", label: "" },
+  { id: "model", label: "模型", align: "left" as const },
+  { id: "provider_count", label: "上游 / 可用", align: "left" as const },
+  { id: "native_endpoint", label: "原生端点", align: "left" as const },
+  { id: "enabled", label: "上游启用", align: "center" as const },
+  { id: "price", label: "价格 ($/1M)", align: "right" as const },
+  { id: "global", label: "全局", align: "center" as const },
+  { id: "actions", label: "", align: "right" as const },
 ] as const;
 
 function ModelInventory(props: InventoryProps) {
@@ -407,10 +413,11 @@ function ModelInventory(props: InventoryProps) {
             sx={{
               display: "grid",
               gridTemplateColumns:
-                "repeat(auto-fit, minmax(min(100%, 180px), 1fr))",
-              gap: 2,
+                "repeat(auto-fit, minmax(min(100%, 168px), 1fr))",
+              gap: 1.25,
               flex: 1,
               minWidth: 0,
+              "& .MuiInputBase-root": { height: 34, bgcolor: "background.paper" },
             }}
           >
             {
@@ -419,9 +426,14 @@ function ModelInventory(props: InventoryProps) {
                   value={search}
                   placeholder={t("搜索模型、别名或上游")}
                   onChange={(event) => filter("q", event.target.value, true)}
-                  label={t("搜索模型、别名或上游")}
                   slotProps={{
-                    input: { startAdornment: <Search fontSize="small" /> },
+                    input: {
+                      startAdornment: (
+                        <InputAdornment position="start">
+                          <Search fontSize="small" />
+                        </InputAdornment>
+                      ),
+                    },
                     htmlInput: {
                       ...{ "aria-label": t("搜索模型、别名或上游") },
                     },
@@ -512,13 +524,13 @@ function ModelInventory(props: InventoryProps) {
           </Alert>
         ) : null,
       )}
-      <Typography variant="body2" color="text.secondary">
+      <Typography variant="caption" color="text.secondary">
         {t("{{count}} 个模型 · 基础价格 / 百万 token", {
           count: filtered.length,
         })}
       </Typography>
       {providerId ? (
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="caption" color="text.secondary">
           {t("启用开关仅影响 {{provider}}，全局状态可在模型详情中管理。", {
             provider: providerNames.get(providerId) ?? providerId,
           })}
@@ -532,190 +544,236 @@ function ModelInventory(props: InventoryProps) {
           containerSx={{ maxHeight: "70dvh" }}
           columns={MODEL_COLUMNS.map((column) => ({
             label: t(column.label),
-            align: column.id === "actions" ? "right" : undefined,
+            align: column.align === "right" ? "right" : undefined,
             skeletonWidth: column.id === "actions" ? 48 : undefined,
           }))}
         />
       ) : null}
       {filtered.length ? (
-        <TableContainer
-          data-testid="model-inventory-table-container"
-          sx={{ maxHeight: "70dvh" }}
-        >
-          <Table
-            stickyHeader
-            size="small"
-            aria-label={t("模型库存")}
-            sx={{ minWidth: 760, "& .MuiTableCell-root": { py: 0.75, px: 1.25 } }}
+        <Paper variant="outlined" sx={{ borderRadius: 2, overflow: "hidden" }}>
+          <TableContainer
+            data-testid="model-inventory-table-container"
+            sx={{ maxHeight: "70dvh", borderRadius: 0 }}
           >
-            <TableHead>
-              <TableRow>
-                {MODEL_COLUMNS.map((column) => (
-                  <TableCell
-                    key={column.id}
-                    data-column-id={column.id}
-                    sx={{ whiteSpace: "nowrap" }}
-                  >
-                    {t(column.label)}
-                  </TableCell>
-                ))}
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {paginate(filtered, page, pageSize).items.map((model) => {
-                const providerModel = providerId
-                  ? model.inventories.find(
-                      (item) => String(item.provider_id) === providerId,
-                    )
-                  : null;
-                return (
-                  <TableRow key={model.name} hover>
-                    <TableCell>
-                      <ModelIdentity
-                        id={model.name}
-                        display={model.inventories[0]?.display}
-                        onOpen={() => update({ model: model.name })}
-                      />
+            <Table
+              stickyHeader
+              size="small"
+              aria-label={t("模型库存")}
+              sx={{
+                minWidth: 760,
+                "& .MuiTableCell-root": { py: 0.875, px: 1.5 },
+              }}
+            >
+              <TableHead>
+                <TableRow>
+                  {MODEL_COLUMNS.map((column) => (
+                    <TableCell
+                      key={column.id}
+                      data-column-id={column.id}
+                      align={column.align}
+                      sx={{ whiteSpace: "nowrap" }}
+                    >
+                      {t(column.label)}
                     </TableCell>
-                    <TableCell data-column-id="provider_count">
-                      <AvailabilitySummary
-                        total={model.inventories.length}
-                        available={model.inventories.filter((item) => item.available).length}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <Stack direction="row" sx={{ gap: 0.5, flexWrap: "wrap" }}>
-                        {Array.from(
-                          new Set(
-                            model.inventories.flatMap(
-                              (item) => item.native_api_formats,
-                            ),
-                          ),
-                        ).map((format) => (
-                          <Chip
-                            key={format}
-                            variant="filled"
-                            label={
-                              format === "responses"
-                                ? "Responses"
-                                : format === "messages"
-                                  ? "Messages"
-                                  : "Chat"
-                            }
-                            sx={{
-                              height: 18,
-                              borderRadius: "4px",
-                              fontSize: 10.5,
-                              fontFamily: "ui-monospace, SFMono-Regular, Consolas, monospace",
-                              bgcolor: "action.selected",
-                              color: "text.secondary",
-                              "& .MuiChip-label": { px: 0.75 },
-                            }}
-                          />
-                        ))}
-                      </Stack>
-                    </TableCell>
-                    <TableCell>
-                      {providerModel ? (
-                        <Checkbox
-                          checked={providerModel.enabled}
-                          disabled={busy}
-                          slotProps={{
-                            input: {
-                              "aria-label": t(
-                                "切换 {{provider}} 的 {{model}} 启用状态",
-                                {
-                                  provider: providerModel.provider_name,
-                                  model: providerModel.upstream_model,
-                                },
-                              ),
-                            },
-                          }}
-                          onChange={(_, enabled) =>
-                            toggleProvider(providerModel, enabled)
-                          }
+                  ))}
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {paginate(filtered, page, pageSize).items.map((model) => {
+                  const providerModel = providerId
+                    ? model.inventories.find(
+                        (item) => String(item.provider_id) === providerId,
+                      )
+                    : null;
+                  return (
+                    <TableRow key={model.name} hover>
+                      <TableCell sx={{ maxWidth: 360 }}>
+                        <ModelIdentity
+                          id={model.name}
+                          display={model.inventories[0]?.display}
+                          onOpen={() => update({ model: model.name })}
                         />
-                      ) : (
-                        <>
-                          {
-                            model.inventories.filter((item) => item.enabled)
+                      </TableCell>
+                      <TableCell data-column-id="provider_count">
+                        <AvailabilitySummary
+                          total={model.inventories.length}
+                          available={
+                            model.inventories.filter((item) => item.available)
                               .length
-                          }{" "}
-                          / {model.inventories.length}
-                        </>
-                      )}
-                    </TableCell>
-                    <TableCell sx={{ fontSize: 12 }}>
-                      <Stack direction="row" sx={{ alignItems: "baseline", gap: 0.75, whiteSpace: "nowrap" }}>
-                        <RateSummary
-                          model={model}
-                          prices={pricesKnown ? priceItems : null}
-                          kind="input"
-                        />
-                        <Box component="span" sx={{ color: "text.disabled" }}>/</Box>
-                        <RateSummary
-                          model={model}
-                          prices={pricesKnown ? priceItems : null}
-                          kind="output"
-                        />
-                      </Stack>
-                    </TableCell>
-                    <TableCell>
-                      {providerId ? (
-                        <Typography
-                          variant="body2"
-                          color={
-                            policiesKnown && disabled.has(model.name)
-                              ? "warning.main"
-                              : "text.secondary"
                           }
-                        >
-                          {policiesKnown
-                            ? t(disabled.has(model.name) ? "已禁用" : "已启用")
-                            : "—"}
-                        </Typography>
-                      ) : (
-                        <Tooltip title={t("作用于所有上游的同名真实模型。")}>
-                          <Box component="span">
-                            <Checkbox
-                              checked={
-                                policiesKnown && !disabled.has(model.name)
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Stack direction="row" sx={{ gap: 0.5, flexWrap: "wrap" }}>
+                          {Array.from(
+                            new Set(
+                              model.inventories.flatMap(
+                                (item) => item.native_api_formats,
+                              ),
+                            ),
+                          ).map((format) => (
+                            <Chip
+                              key={format}
+                              variant="filled"
+                              label={
+                                format === "responses"
+                                  ? "Responses"
+                                  : format === "messages"
+                                    ? "Messages"
+                                    : "Chat"
                               }
-                              indeterminate={!policiesKnown}
-                              disabled={busy || !policiesKnown}
-                              slotProps={{
-                                input: {
-                                  "aria-label": t("切换 {{model}} 的全局状态", {
-                                    model: model.name,
-                                  }),
-                                },
+                              sx={{
+                                height: 18,
+                                borderRadius: "4px",
+                                fontSize: 10.5,
+                                fontFamily:
+                                  "ui-monospace, SFMono-Regular, Consolas, monospace",
+                                bgcolor: "action.selected",
+                                color: "text.secondary",
+                                "& .MuiChip-label": { px: 0.75 },
                               }}
-                              onChange={(_, enabled) =>
-                                toggleGlobal(model.name, enabled)
-                              }
                             />
-                          </Box>
-                        </Tooltip>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <Button
-                        variant="text"
-                        size="small"
-                        sx={{ minWidth: 0, px: 1, fontSize: 12 }}
-                        onClick={() => update({ model: model.name })}
-                      >
-                        {t("详情")}
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </TableContainer>
+                          ))}
+                        </Stack>
+                      </TableCell>
+                      <TableCell align="center">
+                        {providerModel ? (
+                          <Checkbox
+                            size="small"
+                            checked={providerModel.enabled}
+                            disabled={busy}
+                            slotProps={{
+                              input: {
+                                "aria-label": t(
+                                  "切换 {{provider}} 的 {{model}} 启用状态",
+                                  {
+                                    provider: providerModel.provider_name,
+                                    model: providerModel.upstream_model,
+                                  },
+                                ),
+                              },
+                            }}
+                            onChange={(_, enabled) =>
+                              toggleProvider(providerModel, enabled)
+                            }
+                          />
+                        ) : (
+                          <Typography
+                            component="span"
+                            variant="body2"
+                            color="text.secondary"
+                            sx={{ fontVariantNumeric: "tabular-nums" }}
+                          >
+                            {
+                              model.inventories.filter((item) => item.enabled)
+                                .length
+                            }{" "}
+                            / {model.inventories.length}
+                          </Typography>
+                        )}
+                      </TableCell>
+                      <TableCell align="right" sx={{ whiteSpace: "nowrap" }}>
+                        <CompactRatePair
+                          model={model}
+                          prices={pricesKnown ? priceItems : null}
+                        />
+                      </TableCell>
+                      <TableCell align="center">
+                        {providerId ? (
+                          <Typography
+                            variant="body2"
+                            color={
+                              policiesKnown && disabled.has(model.name)
+                                ? "warning.main"
+                                : "text.secondary"
+                            }
+                          >
+                            {policiesKnown
+                              ? t(
+                                  disabled.has(model.name)
+                                    ? "已禁用"
+                                    : "已启用",
+                                )
+                              : "—"}
+                          </Typography>
+                        ) : (
+                          <Tooltip title={t("作用于所有上游的同名真实模型。")}>
+                            <Box component="span">
+                              <Checkbox
+                                size="small"
+                                checked={
+                                  policiesKnown && !disabled.has(model.name)
+                                }
+                                indeterminate={!policiesKnown}
+                                disabled={busy || !policiesKnown}
+                                slotProps={{
+                                  input: {
+                                    "aria-label": t(
+                                      "切换 {{model}} 的全局状态",
+                                      {
+                                        model: model.name,
+                                      },
+                                    ),
+                                  },
+                                }}
+                                onChange={(_, enabled) =>
+                                  toggleGlobal(model.name, enabled)
+                                }
+                              />
+                            </Box>
+                          </Tooltip>
+                        )}
+                      </TableCell>
+                      <TableCell align="right">
+                        <Button
+                          variant="text"
+                          size="small"
+                          sx={{ minWidth: 0, px: 1, fontSize: 12 }}
+                          onClick={() => update({ model: model.name })}
+                        >
+                          {t("详情")}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </TableContainer>
+          <TablePagination
+            getItemAriaLabel={(type) =>
+              t(
+                type === "next"
+                  ? "下一页"
+                  : type === "previous"
+                    ? "上一页"
+                    : type === "first"
+                      ? "首页"
+                      : "末页",
+              )
+            }
+            component="div"
+            count={filtered.length}
+            page={Math.min(
+              page - 1,
+              Math.max(0, Math.ceil(filtered.length / pageSize) - 1),
+            )}
+            rowsPerPage={pageSize}
+            rowsPerPageOptions={[25, 50, 100]}
+            onPageChange={(_, next) => update({ page: String(next + 1) })}
+            onRowsPerPageChange={(event) =>
+              update({ page_size: event.target.value, page: null })
+            }
+            labelRowsPerPage={t("每页")}
+            labelDisplayedRows={formatDisplayedRows}
+            sx={{ borderTop: 1, borderColor: "divider" }}
+          />
+        </Paper>
       ) : !props.inventory.loading && !props.inventory.error ? (
-        <Box sx={{ py: 6, px: 2, textAlign: "center" }}>
+        <Paper
+          variant="outlined"
+          sx={{ py: 6, px: 2, textAlign: "center", borderRadius: 2 }}
+        >
           <Typography variant="subtitle1">{t("未找到模型")}</Typography>
           <Typography color="text.secondary" sx={{ mt: 1 }}>
             {t("尝试放宽筛选条件，或前往上游页同步模型。")}
@@ -727,34 +785,8 @@ function ModelInventory(props: InventoryProps) {
               </Button>
             }
           </Box>
-        </Box>
+        </Paper>
       ) : null}
-      <TablePagination
-        getItemAriaLabel={(type) =>
-          t(
-            type === "next"
-              ? "下一页"
-              : type === "previous"
-                ? "上一页"
-                : type === "first"
-                  ? "首页"
-                  : "末页",
-          )
-        }
-        component="div"
-        count={filtered.length}
-        page={Math.min(
-          page - 1,
-          Math.max(0, Math.ceil(filtered.length / pageSize) - 1),
-        )}
-        rowsPerPage={pageSize}
-        rowsPerPageOptions={[25, 50, 100]}
-        onPageChange={(_, next) => update({ page: String(next + 1) })}
-        onRowsPerPageChange={(event) =>
-          update({ page_size: event.target.value, page: null })
-        }
-        labelRowsPerPage={t("每页")}
-      />
       <Drawer
         anchor="right"
         open={params.has("model") && !params.has("price_id")}
@@ -1196,44 +1228,89 @@ function ModelNameForm({
   );
 }
 
-function RateSummary({
+function formatCompactRateValue(value: string | null): string {
+  if (value === null) return "—";
+  if (value === "0" || /^0\.0+$/.test(value)) return "$0";
+  return `$${value}`;
+}
+
+function CompactRatePair({
   model,
   prices,
-  kind,
 }: {
   model: ModelSummary;
   prices: ModelPrice[] | null;
-  kind: "input" | "output";
 }) {
   const { t } = useI18n();
-  if (!prices)
+  if (!prices) {
     return (
       <Typography variant="caption" color="text.secondary">
         —
       </Typography>
     );
-  const rate = summarizeRate(model.inventories, prices, kind);
+  }
+  const inputRate = summarizeRate(model.inventories, prices, "input");
+  const outputRate = summarizeRate(model.inventories, prices, "output");
   const tiered = model.inventories.some(
     (item) =>
       (effectivePrice(prices, item.provider_id, item.upstream_model)?.price_data
         .tiers.length ?? 0) > 0,
   );
-  return (
-    <Box sx={{ fontVariantNumeric: "tabular-nums", overflowWrap: "anywhere" }}>
-      <Typography variant="body2">
-        {rate.missing === "all"
-          ? t("未定价")
-          : rate.multiple
-            ? t("多价格")
-            : formatUnitCost(rate.value)}
+  if (inputRate.missing === "all" && outputRate.missing === "all") {
+    return (
+      <Typography variant="body2" color="text.secondary" sx={{ fontSize: 12.5 }}>
+        {t("未定价")}
       </Typography>
-      {rate.missing === "some" ? (
-        <Typography variant="caption" color="warning.main">
+    );
+  }
+  const formatSide = (rate: ReturnType<typeof summarizeRate>) =>
+    rate.missing === "all"
+      ? t("未定价")
+      : rate.multiple
+        ? t("多价格")
+        : formatCompactRateValue(rate.value);
+  const partial = inputRate.missing === "some" || outputRate.missing === "some";
+  return (
+    <Box sx={{ fontVariantNumeric: "tabular-nums" }}>
+      <Typography
+        component="span"
+        variant="body2"
+        sx={{ fontSize: 12.5, fontWeight: 500 }}
+      >
+        {formatSide(inputRate)}
+      </Typography>
+      <Typography
+        component="span"
+        variant="body2"
+        color="text.disabled"
+        sx={{ mx: 0.5, fontSize: 12 }}
+      >
+        /
+      </Typography>
+      <Typography
+        component="span"
+        variant="body2"
+        sx={{ fontSize: 12.5, fontWeight: 500 }}
+      >
+        {formatSide(outputRate)}
+      </Typography>
+      {partial ? (
+        <Typography
+          variant="caption"
+          color="warning.main"
+          component="div"
+          sx={{ fontSize: 11 }}
+        >
           {t("部分未定价")}
         </Typography>
       ) : null}
       {tiered ? (
-        <Typography variant="caption" color="text.secondary" component="div">
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          component="div"
+          sx={{ fontSize: 11 }}
+        >
           {t("含阶梯价格")}
         </Typography>
       ) : null}

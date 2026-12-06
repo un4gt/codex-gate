@@ -98,7 +98,19 @@ export const theme = createTheme({
       styleOverrides: {
         root: {
           fontSize: 13,
+          "& > .MuiSvgIcon-root:first-of-type": {
+            marginRight: 8,
+            color: "var(--mui-palette-text-secondary)",
+            flexShrink: 0,
+          },
           "@media (pointer: coarse)": { minHeight: 44 },
+        },
+      },
+    },
+    MuiInputAdornment: {
+      styleOverrides: {
+        positionStart: {
+          color: "var(--mui-palette-text-secondary)",
         },
       },
     },

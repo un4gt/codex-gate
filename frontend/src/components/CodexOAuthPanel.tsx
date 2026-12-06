@@ -1156,12 +1156,7 @@ function CodexAccountRow(props: {
               display: "grid",
               columnGap: "1rem",
               rowGap: "0.625rem",
-              "@media (width >= 40rem)": {
-                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-              },
-              "@media (width >= 64rem)": {
-                gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
-              },
+              gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))",
             }}
           >
             <Box sx={{ minWidth: "0" }}>

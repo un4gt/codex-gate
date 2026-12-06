@@ -10,6 +10,7 @@ import DialogContent from "@mui/material/DialogContent";
 import DialogTitle from "@mui/material/DialogTitle";
 import Drawer from "@mui/material/Drawer";
 import IconButton from "@mui/material/IconButton";
+import InputAdornment from "@mui/material/InputAdornment";
 import Stack from "@mui/material/Stack";
 import TablePagination from "@mui/material/TablePagination";
 import {
@@ -29,6 +30,7 @@ import {
   updateModelAlias,
   updateModelAliasTarget,
 } from "@/lib/api";
+import { formatDisplayedRows } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { TableSkeleton } from "./console/TableSkeleton";
 import type {
@@ -45,6 +47,7 @@ import Checkbox from "@mui/material/Checkbox";
 import CircularProgress from "@mui/material/CircularProgress";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import MenuItem from "@mui/material/MenuItem";
+import Paper from "@mui/material/Paper";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
@@ -95,6 +98,9 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
         />
       </Suspense>
       <Stack spacing={1}>
+        <Typography component="h2" variant="h2">
+          {t("路由别名")}
+        </Typography>
         <Box
           sx={{
             display: "flex",
@@ -117,11 +123,16 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
               <TextField
                 value={search}
                 placeholder={t("搜索路由别名")}
-                label={t("搜索路由别名")}
                 onChange={(event) => filter("q", event.target.value, true)}
                 sx={{ flex: "1 1 220px", maxWidth: 320 }}
                 slotProps={{
-                  input: { startAdornment: <Search fontSize="small" /> },
+                  input: {
+                    startAdornment: (
+                      <InputAdornment position="start">
+                        <Search fontSize="small" />
+                      </InputAdornment>
+                    ),
+                  },
                   htmlInput: { ...{ "aria-label": t("搜索路由别名") } },
                 }}
               />
@@ -180,165 +191,169 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
         />
       ) : null}
       {filtered.length > 0 ? (
-        <TableContainer>
-          <Table
-            size="small"
-            aria-label={t("路由别名")}
-            sx={{
-              minWidth: 640,
-              tableLayout: "fixed",
-              "& td, & th": { py: 0.75 },
-            }}
-          >
-            <TableHead>
-              <TableRow>
-                {(
-                  [
-                    ["别名", 220],
-                    ["目标", undefined],
-                    ["模式", 92],
-                    ["状态", 80],
-                    ["操作", 64],
-                  ] as const
-                ).map(([label, width]) => (
-                  <TableCell
-                    key={label}
-                    align={label === "操作" ? "right" : undefined}
-                    sx={{ width }}
-                  >
-                    {t(label)}
-                  </TableCell>
-                ))}
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {paginate(filtered, page, pageSize).items.map((alias) => {
-                const targets = [...alias.targets].sort(
-                  (a, b) => a.priority - b.priority,
-                );
-                const activeTargets = targets.filter((target) => target.enabled);
-                return (
-                  <TableRow key={alias.id} hover>
+        <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+          <TableContainer>
+            <Table
+              size="small"
+              aria-label={t("路由别名")}
+              sx={{
+                minWidth: 640,
+                tableLayout: "fixed",
+                "& td, & th": { py: 0.75 },
+              }}
+            >
+              <TableHead>
+                <TableRow>
+                  {(
+                    [
+                      ["别名", 220],
+                      ["目标", undefined],
+                      ["模式", 92],
+                      ["状态", 80],
+                      ["操作", 64],
+                    ] as const
+                  ).map(([label, width]) => (
                     <TableCell
-                      sx={{
-                        fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                        fontSize: 12.5,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                      title={alias.name}
+                      key={label}
+                      align={label === "操作" ? "right" : undefined}
+                      sx={{ width }}
                     >
-                      {alias.name}
+                      {t(label)}
                     </TableCell>
-                    <TableCell sx={{ overflow: "hidden" }}>
-                      {targets.length === 0 ? (
-                        <Typography variant="caption" color="text.secondary">
-                          {t("暂无目标")}
-                        </Typography>
-                      ) : (
-                        <Box
-                          sx={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 0.5,
-                            minWidth: 0,
-                            flexWrap: "nowrap",
-                            overflow: "hidden",
-                          }}
-                        >
-                          {targets.slice(0, 2).map((target) => {
-                            const label = `${providerNames.get(target.provider_id) ?? `#${target.provider_id}`} · ${target.upstream_model}`;
-                            return (
-                              <Chip
-                                key={target.id}
-                                label={label}
-                                title={label}
-                                sx={{
-                                  height: 22,
-                                  fontSize: 11.5,
-                                  maxWidth: 220,
-                                  opacity: target.enabled ? 1 : 0.55,
-                                }}
-                              />
-                            );
-                          })}
-                          {targets.length > 2 ? (
+                  ))}
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {paginate(filtered, page, pageSize).items.map((alias) => {
+                  const targets = [...alias.targets].sort(
+                    (a, b) => a.priority - b.priority,
+                  );
+                  const activeTargets = targets.filter((target) => target.enabled);
+                  return (
+                    <TableRow key={alias.id} hover>
+                      <TableCell
+                        sx={{
+                          fontSize: 13,
+                          fontWeight: 500,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={alias.name}
+                      >
+                        {alias.name}
+                      </TableCell>
+                      <TableCell sx={{ overflow: "hidden" }}>
+                        {targets.length === 0 ? (
+                          <Typography variant="caption" color="text.secondary">
+                            {t("暂无目标")}
+                          </Typography>
+                        ) : (
+                          <Box
+                            sx={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 0.5,
+                              minWidth: 0,
+                              flexWrap: "nowrap",
+                              overflow: "hidden",
+                            }}
+                          >
+                            {targets.slice(0, 2).map((target) => {
+                              const label = `${providerNames.get(target.provider_id) ?? `#${target.provider_id}`} · ${target.upstream_model}`;
+                              return (
+                                <Chip
+                                  key={target.id}
+                                  label={label}
+                                  title={label}
+                                  sx={{
+                                    height: 22,
+                                    fontSize: 12,
+                                    maxWidth: 260,
+                                    opacity: target.enabled ? 1 : 0.55,
+                                  }}
+                                />
+                              );
+                            })}
+                            {targets.length > 2 ? (
+                              <Typography
+                                variant="caption"
+                                color="text.secondary"
+                                sx={{ whiteSpace: "nowrap" }}
+                              >
+                                +{targets.length - 2}
+                              </Typography>
+                            ) : null}
                             <Typography
                               variant="caption"
                               color="text.secondary"
-                              sx={{ whiteSpace: "nowrap" }}
+                              sx={{ ml: "auto", pl: 1, whiteSpace: "nowrap" }}
                             >
-                              +{targets.length - 2}
+                              {activeTargets.length}/{targets.length}
                             </Typography>
-                          ) : null}
-                          <Typography
-                            variant="caption"
-                            color="text.secondary"
-                            sx={{ ml: "auto", pl: 1, whiteSpace: "nowrap" }}
-                          >
-                            {activeTargets.length}/{targets.length}
-                          </Typography>
-                        </Box>
-                      )}
-                    </TableCell>
-                    <TableCell sx={{ whiteSpace: "nowrap", fontSize: 12 }}>
-                      {t(alias.mode === "ordered" ? "按顺序" : "按权重")}
-                    </TableCell>
-                    <TableCell>
-                      <Chip
-                        label={t(alias.enabled ? "启用" : "停用")}
-                        color={alias.enabled ? "success" : "default"}
-                        sx={{ height: 20, fontSize: 11 }}
-                      />
-                    </TableCell>
-                    <TableCell align="right">
-                      <IconButton
-                        aria-label={t("编辑")}
-                        title={t("编辑")}
-                        disabled={!!props.error}
-                        onClick={() => update({ alias_id: String(alias.id) })}
-                      >
-                        <Pencil fontSize="small" />
-                      </IconButton>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </TableContainer>
+                          </Box>
+                        )}
+                      </TableCell>
+                      <TableCell sx={{ whiteSpace: "nowrap", fontSize: 13 }}>
+                        {t(alias.mode === "ordered" ? "按顺序" : "按权重")}
+                      </TableCell>
+                      <TableCell>
+                        <Chip
+                          label={t(alias.enabled ? "启用" : "停用")}
+                          color={alias.enabled ? "success" : "default"}
+                          sx={{ height: 20, fontSize: 11 }}
+                        />
+                      </TableCell>
+                      <TableCell align="right">
+                        <IconButton
+                          aria-label={t("编辑")}
+                          title={t("编辑")}
+                          disabled={!!props.error}
+                          onClick={() => update({ alias_id: String(alias.id) })}
+                        >
+                          <Pencil fontSize="small" />
+                        </IconButton>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </TableContainer>
+          <TablePagination
+            getItemAriaLabel={(type) =>
+              t(
+                type === "next"
+                  ? "下一页"
+                  : type === "previous"
+                    ? "上一页"
+                    : type === "first"
+                      ? "首页"
+                      : "末页",
+              )
+            }
+            component="div"
+            count={filtered.length}
+            page={Math.min(
+              page - 1,
+              Math.max(0, Math.ceil(filtered.length / pageSize) - 1),
+            )}
+            rowsPerPage={pageSize}
+            rowsPerPageOptions={[25, 50, 100]}
+            onPageChange={(_, next) => update({ page: String(next + 1) })}
+            onRowsPerPageChange={(event) =>
+              update({ page_size: event.target.value, page: null })
+            }
+            labelRowsPerPage={t("每页")}
+            labelDisplayedRows={formatDisplayedRows}
+            sx={{ borderTop: 1, borderColor: "divider" }}
+          />
+        </Paper>
       ) : !props.loading && !props.error ? (
         <Box sx={{ py: 6, px: 2, textAlign: "center" }}>
           <Typography variant="subtitle1">{t("暂无模型配置")}</Typography>
         </Box>
       ) : null}
-      <TablePagination
-        getItemAriaLabel={(type) =>
-          t(
-            type === "next"
-              ? "下一页"
-              : type === "previous"
-                ? "上一页"
-                : type === "first"
-                  ? "首页"
-                  : "末页",
-          )
-        }
-        component="div"
-        count={filtered.length}
-        page={Math.min(
-          page - 1,
-          Math.max(0, Math.ceil(filtered.length / pageSize) - 1),
-        )}
-        rowsPerPage={pageSize}
-        rowsPerPageOptions={[25, 50, 100]}
-        onPageChange={(_, next) => update({ page: String(next + 1) })}
-        onRowsPerPageChange={(event) =>
-          update({ page_size: event.target.value, page: null })
-        }
-        labelRowsPerPage={t("每页")}
-      />
       {editor ? (
         props.loading && editor !== "new" && !selected ? (
           <Drawer

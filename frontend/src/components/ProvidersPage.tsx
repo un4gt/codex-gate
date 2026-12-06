@@ -1,3 +1,4 @@
+import { usePageHeaderSlot } from "@/App";
 import CloseOutlined from "@mui/icons-material/CloseOutlined";
 import Accordion from "@mui/material/Accordion";
 import AccordionDetails from "@mui/material/AccordionDetails";
@@ -31,6 +32,7 @@ import TableRow from "@mui/material/TableRow";
 import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
+import { createPortal } from "react-dom";
 import {
 lazy,
 Suspense,
@@ -114,6 +116,7 @@ export function ProvidersPage(
   props: Props & { onToggleEnabled: (id: number, enabled: boolean) => Promise<void> },
 ) {
   const { t } = useI18n();
+  const headerSlot = usePageHeaderSlot();
   const [params, setParams] = useSearchParams();
   const id = Number(params.get("provider_id")) || null;
   const tab = ["connection", "advanced", "runtime"].includes(
@@ -166,45 +169,58 @@ export function ProvidersPage(
       next.delete("tab");
       return next;
     }, options);
-  return (
-    <Stack spacing={2}>
-      <Stack
-        component="header"
-        direction="row"
-        sx={{ justifyContent: "flex-end", flexWrap: "wrap", gap: 1.5 }}
+  const headerActions = (
+    <Stack direction="row" sx={{ alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+      <Button
+        variant="outlined"
+        onClick={() => void props.onRefresh()}
+        disabled={props.loading}
       >
-        {
-          <>
-            <Button
-              variant="text"
-              onClick={() => void props.onRefresh()}
-              disabled={props.loading}
-            >
-              <RefreshCw fontSize="small" />
-              {t("刷新")}
-            </Button>
-            <Button variant="contained" onClick={() => setCreate(true)}>
-              <Plus fontSize="small" />
-              {t("新增上游")}
-            </Button>
-          </>
-        }
-      </Stack>
-      <TableContainer component={Paper} variant="outlined">
-        <Table aria-label={t("上游列表")} sx={{ minWidth: 720 }}>
+        <RefreshCw fontSize="small" />
+        {t("刷新")}
+      </Button>
+      <Button variant="contained" onClick={() => setCreate(true)}>
+        <Plus fontSize="small" />
+        {t("新增上游")}
+      </Button>
+    </Stack>
+  );
+  return (
+    <Stack spacing={1.5}>
+      {headerSlot ? (
+        createPortal(headerActions, headerSlot)
+      ) : (
+        <Stack
+          component="header"
+          direction="row"
+          sx={{ justifyContent: "flex-end", flexWrap: "wrap", gap: 1.5 }}
+        >
+          {headerActions}
+        </Stack>
+      )}
+      <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 2 }}>
+        <Table
+          size="small"
+          aria-label={t("上游列表")}
+          sx={{ minWidth: 720, "& .MuiTableCell-root": { py: 1, px: 1.75 } }}
+        >
           <TableHead>
             <TableRow>
-              {[
-                "名称",
-                "协议",
-                "地址数",
-                "凭据数",
-                "模型数",
-                "总用量",
-                "状态",
-                "管理",
-              ].map((label) => (
-                <TableCell key={label}>{t(label)}</TableCell>
+              {(
+                [
+                  ["名称", "left"],
+                  ["协议", "left"],
+                  ["地址数", "right"],
+                  ["凭据数", "right"],
+                  ["模型数", "right"],
+                  ["总用量", "right"],
+                  ["状态", "center"],
+                  ["管理", "right"],
+                ] as const
+              ).map(([label, align]) => (
+                <TableCell key={label} align={align}>
+                  {t(label)}
+                </TableCell>
               ))}
             </TableRow>
           </TableHead>
@@ -229,7 +245,7 @@ export function ProvidersPage(
               <TableRow key={p.id} hover>
                 <TableCell
                   sx={{
-                    fontWeight: 600,
+                    fontWeight: 500,
                     maxWidth: 320,
                     overflowWrap: "anywhere",
                   }}
@@ -252,10 +268,18 @@ export function ProvidersPage(
                     }}
                   />
                 </TableCell>
-                <TableCell align="right">{p.endpoint_count ?? 0}</TableCell>
-                <TableCell align="right">{p.key_count ?? 0}</TableCell>
-                <TableCell align="right">{p.model_count ?? 0}</TableCell>
+                <TableCell align="right" sx={{ color: "text.secondary" }}>
+                  {p.endpoint_count ?? 0}
+                </TableCell>
+                <TableCell align="right" sx={{ color: "text.secondary" }}>
+                  {p.key_count ?? 0}
+                </TableCell>
+                <TableCell align="right" sx={{ color: "text.secondary" }}>
+                  {p.model_count ?? 0}
+                </TableCell>
                 <TableCell
+                  align="right"
+                  sx={{ fontWeight: 500 }}
                   title={
                     p.usage
                       ? `${t("请求")}: ${p.usage.request_count} · ${t("输入")}: ${p.usage.input_tokens} · ${t("输出")}: ${p.usage.output_tokens} · ${t("缓存读")}: ${p.usage.cache_read_input_tokens}`
@@ -264,7 +288,7 @@ export function ProvidersPage(
                 >
                   {p.usage ? formatCompactInteger(p.usage.total_tokens) : "—"}
                 </TableCell>
-                <TableCell>
+                <TableCell align="center">
                   <Switch
                     size="small"
                     checked={pendingEnabled[p.id] ?? p.enabled}
@@ -285,8 +309,13 @@ export function ProvidersPage(
                     onChange={(event) => void toggleEnabled(p.id, event.target.checked)}
                   />
                 </TableCell>
-                <TableCell>
-                  <Button variant="text" onClick={() => open(p.id)}>
+                <TableCell align="right">
+                  <Button
+                    variant="text"
+                    size="small"
+                    sx={{ minWidth: 0, px: 1, fontSize: 12 }}
+                    onClick={() => open(p.id)}
+                  >
                     {t("管理")}
                   </Button>
                 </TableCell>

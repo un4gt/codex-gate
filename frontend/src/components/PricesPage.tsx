@@ -9,7 +9,7 @@ import { PriceSyncPanel } from "./PriceSyncPanel";
 import { ModelIdentity } from "./console/ModelIdentity";
 
 import { deletePrice } from "@/lib/api";
-import { formatDateTime } from "@/lib/format";
+import { formatDateTime, formatDisplayedRows } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { TableSkeleton } from "./console/TableSkeleton";
 import type {
@@ -28,7 +28,9 @@ import DialogContent from "@mui/material/DialogContent";
 import DialogContentText from "@mui/material/DialogContentText";
 import DialogTitle from "@mui/material/DialogTitle";
 import IconButton from "@mui/material/IconButton";
+import InputAdornment from "@mui/material/InputAdornment";
 import MenuItem from "@mui/material/MenuItem";
+import Paper from "@mui/material/Paper";
 import Select from "@mui/material/Select";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
@@ -52,6 +54,14 @@ interface PricesPageProps {
   error?: string | null;
   onRefresh: (message?: string) => Promise<void>;
   onMessage: (message: string) => void;
+}
+
+function formatCompactPriceRate(value: string | null | undefined): string {
+  if (value == null || value.trim() === "") return "—";
+  const normalized = value.includes(".")
+    ? value.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "")
+    : value;
+  return `$${normalized}`;
 }
 
 export function PricesPage(props: PricesPageProps) {
@@ -154,11 +164,16 @@ export function PricesPage(props: PricesPageProps) {
                 <TextField
                   value={search}
                   placeholder={t("搜索模型价格")}
-                  label={t("搜索模型价格")}
                   sx={{ flex: "1 1 220px", maxWidth: 320 }}
                   onChange={(event) => filter("q", event.target.value, true)}
                   slotProps={{
-                    input: { startAdornment: <Search fontSize="small" /> },
+                    input: {
+                      startAdornment: (
+                        <InputAdornment position="start">
+                          <Search fontSize="small" />
+                        </InputAdornment>
+                      ),
+                    },
                     htmlInput: { ...{ "aria-label": t("搜索模型价格") } },
                   }}
                 />
@@ -241,132 +256,139 @@ export function PricesPage(props: PricesPageProps) {
           minWidth={900}
           columns={[
             { label: t("模型") },
-            { label: t("范围"), width: 140 },
-            { label: t("价格 输入 / 输出"), width: 150 },
-            { label: t("缓存 读 / 写"), width: 140 },
+            { label: t("范围"), width: 132 },
+            { label: t("输入 / 输出 ($/1M)"), width: 150 },
+            { label: t("缓存读 / 写 ($/1M)"), width: 150 },
             { label: t("层级"), width: 76 },
-            { label: t("更新时间"), width: 128 },
+            { label: t("更新时间"), width: 120 },
             { label: t("操作"), width: 72, align: "right", skeletonWidth: 42 },
           ]}
         />
       ) : null}
       {visible.length > 0 ? (
-        <TableContainer>
-          <Table
-            size="small"
-            aria-label={t("当前可用价格项")}
-            sx={[
-              { tableLayout: "fixed" },
-              {
-                minWidth: 900,
-                "& td": { overflow: "hidden", py: 0.75 },
-                "& .MuiTableCell-head": { py: 0.75 },
-              },
-            ]}
-          >
-            <TableHead>
-              <TableRow>
-                {(
-                  [
-                    ["模型", undefined],
-                    ["范围", 140],
-                    ["价格 输入 / 输出", 150],
-                    ["缓存 读 / 写", 140],
-                    ["层级", 76],
-                    ["更新时间", 128],
-                    ["操作", 72],
-                  ] as const
-                ).map(([label, width]) => (
-                  <TableCell
-                    key={label}
-                    align={label === "操作" ? "right" : undefined}
-                    sx={{ whiteSpace: "nowrap", width }}
-                  >
-                    {t(label)}
-                  </TableCell>
-                ))}
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {visible.map((item) => (
-                <TableRow key={item.id} hover>
-                  <TableCell sx={{ whiteSpace: "nowrap", minWidth: 200 }}>
-                    <ModelIdentity
-                      id={item.model_name}
-                      display={item.display}
-                    />
-                    <Typography
-                      component="div"
-                      variant="caption"
-                      color="text.secondary"
-                      sx={{ lineHeight: 1.3 }}
-                    >
-                      {t(item.source === "cloud" ? "云端报价" : "手工价格")}
-                      {item.source === "cloud" && item.display?.quote_provider
-                        ? ` · ${item.display.quote_provider}`
-                        : ""}
-                    </Typography>
-                    {item.display?.adaptation &&
-                    item.display.adaptation !== "supported" ? (
-                      <Typography
-                        component="div"
-                        variant="caption"
-                        color="warning.main"
-                        sx={{ whiteSpace: "normal" }}
-                      >
-                        {t("含未适配计费维度")}
-                      </Typography>
-                    ) : null}
-                    {item.display?.present === false ? (
-                      <Typography
-                        component="div"
-                        variant="caption"
-                        color="warning.main"
-                      >
-                        {t("源中已缺失，保留最后报价")}
-                      </Typography>
-                    ) : null}
-                  </TableCell>
-                  <TableCell>
-                    <Chip
-                      size="small"
-                      variant="outlined"
-                      sx={{ maxWidth: "100%", height: 22, fontSize: 12 }}
-                      label={
-                        item.provider_id === null
-                          ? t("全局默认")
-                          : scopeNames.get(item.provider_id)
-                      }
-                      title={
-                        item.provider_id === null
-                          ? t("全局默认")
-                          : scopeNames.get(item.provider_id)
-                      }
-                    />
-                  </TableCell>
+        <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+          <TableContainer>
+            <Table
+              size="small"
+              aria-label={t("当前可用价格项")}
+              sx={[
+                { tableLayout: "fixed" },
+                {
+                  minWidth: 900,
+                  "& td": { overflow: "hidden", py: 0.75 },
+                  "& .MuiTableCell-head": { py: 0.75 },
+                },
+              ]}
+            >
+              <TableHead>
+                <TableRow>
                   {(
                     [
-                      ["input", "output"],
-                      ["cache_read", "cache_write"],
+                      ["模型", undefined],
+                      ["范围", 132],
+                      ["输入 / 输出 ($/1M)", 150],
+                      ["缓存读 / 写 ($/1M)", 150],
+                      ["层级", 76],
+                      ["更新时间", 120],
+                      ["操作", 72],
                     ] as const
-                  ).map(([first, second]) => (
+                  ).map(([label, width]) => (
                     <TableCell
-                      key={first}
-                      sx={{
-                        whiteSpace: "nowrap",
-                        fontVariantNumeric: "tabular-nums",
-                      }}
+                      key={label}
+                      align={label === "操作" ? "right" : undefined}
+                      sx={{ whiteSpace: "nowrap", width }}
                     >
-                      {formatUnitCost(item.price_data.base[first])}
-                      <Box
-                        component="span"
-                        sx={{ color: "text.disabled", mx: 0.5 }}
-                      >
-                        /
-                      </Box>
-                      {formatUnitCost(item.price_data.base[second])}
+                      {t(label)}
                     </TableCell>
                   ))}
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {visible.map((item) => (
+                  <TableRow key={item.id} hover>
+                    <TableCell sx={{ whiteSpace: "nowrap", minWidth: 200 }}>
+                      <ModelIdentity
+                        id={item.model_name}
+                        display={item.display}
+                      />
+                      <Typography
+                        component="div"
+                        variant="caption"
+                        color="text.secondary"
+                        sx={{ lineHeight: 1.3 }}
+                      >
+                        {t(item.source === "cloud" ? "云端报价" : "手工价格")}
+                        {item.source === "cloud" && item.display?.quote_provider
+                          ? ` · ${item.display.quote_provider}`
+                          : ""}
+                      </Typography>
+                      {item.display?.adaptation &&
+                      item.display.adaptation !== "supported" ? (
+                        <Typography
+                          component="div"
+                          variant="caption"
+                          color="warning.main"
+                          sx={{ whiteSpace: "normal" }}
+                        >
+                          {t("含未适配计费维度")}
+                        </Typography>
+                      ) : null}
+                      {item.display?.present === false ? (
+                        <Typography
+                          component="div"
+                          variant="caption"
+                          color="warning.main"
+                        >
+                          {t("源中已缺失，保留最后报价")}
+                        </Typography>
+                      ) : null}
+                    </TableCell>
+                    <TableCell>
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        sx={{ maxWidth: "100%", height: 22, fontSize: 12 }}
+                        label={
+                          item.provider_id === null
+                            ? t("全局默认")
+                            : scopeNames.get(item.provider_id)
+                        }
+                        title={
+                          item.provider_id === null
+                            ? t("全局默认")
+                            : scopeNames.get(item.provider_id)
+                        }
+                      />
+                    </TableCell>
+                    {(
+                      [
+                        ["input", "output"],
+                        ["cache_read", "cache_write"],
+                      ] as const
+                    ).map(([first, second]) => {
+                      const firstRate = item.price_data.base[first];
+                      const secondRate = item.price_data.base[second];
+                      return (
+                        <TableCell
+                          key={first}
+                          title={`${formatUnitCost(firstRate)} / ${formatUnitCost(secondRate)}`}
+                          sx={{
+                            whiteSpace: "nowrap",
+                            textOverflow: "ellipsis",
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          {formatCompactPriceRate(firstRate)}
+                          <Box
+                            component="span"
+                            sx={{ color: "text.disabled", mx: 0.5 }}
+                          >
+                            /
+                          </Box>
+                          {formatCompactPriceRate(secondRate)}
+                        </TableCell>
+                      );
+                    })}
                   <TableCell sx={{ whiteSpace: "nowrap" }}>
                     {item.price_data.tiers.length ? (
                       <Chip
@@ -422,37 +444,40 @@ export function PricesPage(props: PricesPageProps) {
             </TableBody>
           </Table>
         </TableContainer>
+        <TablePagination
+          getItemAriaLabel={(type) =>
+            t(
+              type === "next"
+                ? "下一页"
+                : type === "previous"
+                  ? "上一页"
+                  : type === "first"
+                    ? "首页"
+                    : "末页",
+            )
+          }
+          component="div"
+          count={filtered.length}
+          page={Math.min(
+            page - 1,
+            Math.max(0, Math.ceil(filtered.length / pageSize) - 1),
+          )}
+          rowsPerPage={pageSize}
+          rowsPerPageOptions={[25, 50, 100]}
+          onPageChange={(_, next) => update({ page: String(next + 1) })}
+          onRowsPerPageChange={(event) =>
+            update({ page_size: event.target.value, page: null })
+          }
+          labelRowsPerPage={t("每页")}
+          labelDisplayedRows={formatDisplayedRows}
+          sx={{ borderTop: 1, borderColor: "divider" }}
+        />
+      </Paper>
       ) : !props.loading && !props.error ? (
         <Box sx={{ py: 6, px: 2, textAlign: "center" }}>
           <Typography variant="subtitle1">{t("当前还没有价格项。")}</Typography>
         </Box>
       ) : null}
-      <TablePagination
-        getItemAriaLabel={(type) =>
-          t(
-            type === "next"
-              ? "下一页"
-              : type === "previous"
-                ? "上一页"
-                : type === "first"
-                  ? "首页"
-                  : "末页",
-          )
-        }
-        component="div"
-        count={filtered.length}
-        page={Math.min(
-          page - 1,
-          Math.max(0, Math.ceil(filtered.length / pageSize) - 1),
-        )}
-        rowsPerPage={pageSize}
-        rowsPerPageOptions={[25, 50, 100]}
-        onPageChange={(_, next) => update({ page: String(next + 1) })}
-        onRowsPerPageChange={(event) =>
-          update({ page_size: event.target.value, page: null })
-        }
-        labelRowsPerPage={t("每页")}
-      />
       <PriceEditorDrawer {...props} />
       <Dialog
         open={!!deleteTarget}

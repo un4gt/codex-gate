@@ -163,3 +163,18 @@ export function quotaTextColor(remaining: number) {
       ? "warning.main"
       : "error.main";
 }
+
+export function formatDisplayedRows({
+  from,
+  to,
+  count,
+}: {
+  from: number;
+  to: number;
+  count: number;
+}): string {
+  if (count === -1) {
+    return t("第 {{from}}–{{to}} 条", { from, to });
+  }
+  return t("第 {{from}}–{{to}} 条，共 {{count}} 条", { from, to, count });
+}

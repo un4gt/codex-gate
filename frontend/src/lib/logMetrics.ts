@@ -49,11 +49,18 @@ export function formatCacheHitRate(row: Parameters<typeof cacheHitRate>[0]): str
   return rate == null ? "—" : `${rate.toFixed(1)}%`;
 }
 
+export function isEstimatedTtft(
+  row: Pick<RequestLogRow, "t_first_token_ms" | "ttft_source">,
+): boolean {
+  const ms = row.t_first_token_ms;
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return false;
+  return row.ttft_source === "output_done" || row.ttft_source === "response_done";
+}
+
 export function formatTtft(row: Pick<RequestLogRow, "t_first_token_ms" | "ttft_source">): string {
   const ms = row.t_first_token_ms;
   if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
-  const estimated = row.ttft_source === "output_done" || row.ttft_source === "response_done";
-  return `${estimated ? "≈ " : ""}${formatMs(ms)}`;
+  return `${isEstimatedTtft(row) ? "≈ " : ""}${formatMs(ms)}`;
 }
 
 export function ttftHelp(row: Pick<RequestLogRow, "t_first_token_ms" | "ttft_source">): string {

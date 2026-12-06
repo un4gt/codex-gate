@@ -1,3 +1,4 @@
+import { usePageHeaderSlot } from "@/App";
 import Plus from "@mui/icons-material/AddOutlined";
 import CloseOutlined from "@mui/icons-material/CloseOutlined";
 import Copy from "@mui/icons-material/ContentCopyOutlined";
@@ -13,7 +14,8 @@ import Drawer from "@mui/material/Drawer";
 import Grid from "@mui/material/Grid";
 import IconButton from "@mui/material/IconButton";
 import Stack from "@mui/material/Stack";
-import { useId, useState,type FormEvent } from "react";
+import Decimal from "decimal.js-light";
+import { useId, useState, type FormEvent } from "react";
 
 import { useI18n } from "@/lib/i18n";
 import Alert from "@mui/material/Alert";
@@ -36,6 +38,7 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
+import { createPortal } from "react-dom";
 import { createApiKey,deleteApiKey,updateApiKey } from "../lib/api";
 import {
 formatCompactInteger,
@@ -75,8 +78,23 @@ function formatMillions(tokens: number) {
 
 function observedTokens(usage?: ApiKeyLifetimeUsage) {
   return usage && (usage.observed_requests > 0 || usage.total_tokens > 0)
-    ? formatMillions(usage.total_tokens)
+    ? formatCompactInteger(usage.total_tokens)
     : "—";
+}
+
+function formatApiKeyCost(raw?: string | null) {
+  if (raw == null || raw.trim() === "") return "—";
+  try {
+    const value = new Decimal(raw);
+    if (value.isZero()) return "$0.00";
+    if (value.isPositive() && value.lessThan("0.01")) return "< $0.01";
+    return `$${Number(value.toFixed(2)).toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  } catch {
+    return `$${raw}`;
+  }
 }
 
 function readUsageLimit(formData: FormData): ApiKeyUsageLimit | null | undefined {
@@ -152,6 +170,7 @@ function keyStatus(item: ApiKeyWorkspace) {
 export function ApiKeysPage(props: ApiKeysPageProps) {
   const formId = useId();
   const { t } = useI18n();
+  const headerSlot = usePageHeaderSlot();
   const [removeItem, setRemoveItem] = useState<ApiKeyWorkspace | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -333,40 +352,47 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
       hint: "开启请求元数据",
     },
   ];
+  const headerActions = (
+    <Stack direction="row" sx={{ alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+      <Button type="button" variant="outlined" onClick={() => void props.onRefresh()}>
+        {t("刷新")}
+      </Button>
+      <Button type="button" onClick={openCreateDrawer}>
+        <Plus />
+        {t("创建访问密钥")}
+      </Button>
+    </Stack>
+  );
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-      <Stack
-        component="header"
-        direction="row"
-        sx={{ justifyContent: "flex-end", flexWrap: "wrap", gap: 1.5 }}
-      >
-        <Button type="button" variant="outlined" onClick={() => void props.onRefresh()}>
-          {t("刷新")}
-        </Button>
-        {
-          <Button type="button" onClick={openCreateDrawer}>
-            <Plus />
-            {t("创建访问密钥")}
-          </Button>
-        }
-      </Stack>
+    <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}>
+      {headerSlot ? (
+        createPortal(headerActions, headerSlot)
+      ) : (
+        <Stack
+          component="header"
+          direction="row"
+          sx={{ justifyContent: "flex-end", flexWrap: "wrap", gap: 1.5 }}
+        >
+          {headerActions}
+        </Stack>
+      )}
 
       <Grid container spacing={1.5} aria-label={undefined} aria-busy={false}>
         {stats().map((item) => (
-          <Grid key={item.label} size={{ xs: 6, xl: 3 }}>
-            <Card sx={{ height: 84 }}>
-              <Box sx={{ px: 2, py: 1, display: "flex", flexDirection: "column", height: "100%" }}>
-                <Typography color="text.secondary" sx={{ fontSize: 12 }}>
+          <Grid key={item.label} size={{ xs: 6, md: 3 }}>
+            <Card sx={{ borderRadius: 2 }}>
+              <Box sx={{ px: 2, py: 1.5, display: "flex", flexDirection: "column", gap: 0.375 }}>
+                <Typography variant="caption" color="text.secondary">
                   {t(item.label)}
                 </Typography>
-                <Typography component="div" sx={{ mt: 0.25, fontSize: 20, lineHeight: 1.2, fontWeight: 600, letterSpacing: "-0.02em" }}>
+                <Typography component="div" sx={{ fontSize: 20, lineHeight: 1.25, fontWeight: 700, letterSpacing: "-0.02em" }}>
                   {item.value}
                 </Typography>
                 {item.hint ? (
                   <Typography
                     variant="caption"
                     color="text.secondary"
-                    sx={{ mt: "auto", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                    sx={{ fontSize: 11.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                   >
                     {t(item.hint)}
                   </Typography>
@@ -480,19 +506,31 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                             label={t(status.label)}
                           />
                         </TableCell>
-                        <TableCell align="right" sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
+                        <TableCell
+                          align="right"
+                          title={
+                            usage && (usage.observed_requests > 0 || usage.total_tokens > 0)
+                              ? formatMillions(usage.total_tokens)
+                              : undefined
+                          }
+                          sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}
+                        >
                           {observedTokens(usage)}
                           {limit?.kind === "tokens" && (
                             <Typography component="div" variant="caption" color="text.secondary">
-                              {t("上限 {{value}}", { value: formatMillions(limit.value) })}
+                              {t("上限 {{value}}", { value: formatCompactInteger(limit.value) })}
                             </Typography>
                           )}
                         </TableCell>
-                        <TableCell align="right" sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
-                          {usage?.cost_usd != null ? `$${usage.cost_usd}` : "—"}
+                        <TableCell
+                          align="right"
+                          title={usage?.cost_usd != null ? `$${usage.cost_usd}` : undefined}
+                          sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {formatApiKeyCost(usage?.cost_usd)}
                           {limit?.kind === "cost_usd" && (
                             <Typography component="div" variant="caption" color="text.secondary">
-                              {t("上限 {{value}}", { value: `$${limit.value}` })}
+                              {t("上限 {{value}}", { value: formatApiKeyCost(limit.value) })}
                             </Typography>
                           )}
                         </TableCell>
@@ -881,16 +919,30 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                     <Stack direction={{ xs: "column", sm: "row" }} spacing={{ xs: 1, sm: 3 }}>
                       <Box>
                         <Typography variant="caption" color="text.secondary">{t("累计用量")}</Typography>
-                        <Typography variant="subtitle1" sx={{ fontVariantNumeric: "tabular-nums" }}>{observedTokens(usage)}</Typography>
+                        <Typography
+                          variant="subtitle1"
+                          title={
+                            usage && (usage.observed_requests > 0 || usage.total_tokens > 0)
+                              ? formatMillions(usage.total_tokens)
+                              : undefined
+                          }
+                          sx={{ fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {observedTokens(usage)}
+                        </Typography>
                       </Box>
                       <Box>
                         <Typography variant="caption" color="text.secondary">{t("累计费用")}</Typography>
-                        <Typography variant="subtitle1" sx={{ fontVariantNumeric: "tabular-nums" }}>
-                          {usage?.cost_usd != null ? `$${usage.cost_usd}` : "—"}
+                        <Typography
+                          variant="subtitle1"
+                          title={usage?.cost_usd != null ? `$${usage.cost_usd}` : undefined}
+                          sx={{ fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {formatApiKeyCost(usage?.cost_usd)}
                         </Typography>
                         {usage && usage.total_tokens > 0 && (
                           <Typography variant="caption" color="text.secondary">
-                            {t("已计价用量 {{value}}", { value: formatMillions(usage.priced_tokens) })}
+                            {t("已计价用量 {{value}}", { value: formatCompactInteger(usage.priced_tokens) })}
                           </Typography>
                         )}
                       </Box>

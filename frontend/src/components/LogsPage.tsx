@@ -4,12 +4,14 @@ import {
   formatCacheHitRate,
   formatOutputRate,
   formatTtft,
+  isEstimatedTtft,
   ttftHelp,
   OUTPUT_RATE_HELP,
 } from "@/lib/logMetrics";
 import ChevronRight from "@mui/icons-material/ChevronRightOutlined";
 import CloseOutlined from "@mui/icons-material/CloseOutlined";
 import Copy from "@mui/icons-material/ContentCopyOutlined";
+import HelpOutlineOutlined from "@mui/icons-material/HelpOutlineOutlined";
 import {
 default as ChevronDown,
 default as ExpandMoreOutlined,
@@ -37,9 +39,11 @@ import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Checkbox from "@mui/material/Checkbox";
+import Divider from "@mui/material/Divider";
 import ListItemText from "@mui/material/ListItemText";
 import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
+import Paper from "@mui/material/Paper";
 import Select from "@mui/material/Select";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
@@ -1298,7 +1302,10 @@ export function LogsPage(props: LogsPageProps) {
         labelRowsPerPage={t("每页")}
         labelDisplayedRows={() =>
           rows.length
-            ? `${page * pageSize + 1}–${page * pageSize + rows.length}`
+            ? t("第 {{from}}–{{to}} 条", {
+                from: page * pageSize + 1,
+                to: page * pageSize + rows.length,
+              })
             : t("暂无日志")
         }
         onPageChange={(_, next) => setPage(next)}
@@ -1334,20 +1341,40 @@ export function LogsPage(props: LogsPageProps) {
             display: "flex",
             alignItems: "flex-start",
             gap: 2,
-            p: 3,
+            px: 3,
+            py: 2.25,
             borderBottom: 1,
             borderColor: "divider",
           }}
         >
           <Box sx={{ flex: 1, minWidth: 0 }}>
-            <Typography
-              component="h2"
-              variant="h2"
-              sx={{ overflowWrap: "anywhere" }}
-            >
-              {t(selected?.id ?? "日志详情")}
-            </Typography>
-            <Typography color="text.secondary" sx={{ mt: 1 }}>
+            <Stack direction="row" sx={{ alignItems: "center", gap: 0.5, minWidth: 0 }}>
+              <Typography
+                component="h2"
+                variant="h2"
+                sx={{
+                  overflowWrap: "anywhere",
+                  fontFamily: "ui-monospace, SFMono-Regular, Consolas, monospace",
+                  fontSize: 13.5,
+                  fontWeight: 600,
+                }}
+              >
+                {t(selected?.id ?? "日志详情")}
+              </Typography>
+              {selected ? (
+                <Tooltip title={t("复制 {{label}}", { label: t("请求 ID") })}>
+                  <IconButton
+                    size="small"
+                    aria-label={t("复制 {{label}}", { label: t("请求 ID") })}
+                    onClick={() => void copyField(selected.id, "请求 ID")}
+                    sx={{ p: 0.375, color: "text.secondary", "& .MuiSvgIcon-root": { fontSize: 14 } }}
+                  >
+                    <Copy fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              ) : null}
+            </Stack>
+            <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: "block", fontSize: 12 }}>
               {selected
                 ? `${formatDateTime(selected!.time_ms)} · ${formatModelName(selected!.model)}`
                 : undefined}
@@ -1358,7 +1385,13 @@ export function LogsPage(props: LogsPageProps) {
           </IconButton>
         </Box>
         <Box
-          sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: { xs: 2, sm: 3 } }}
+          sx={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: "auto",
+            overflowX: "hidden",
+            p: { xs: 2, sm: 2.5 },
+          }}
         >
           {selected
             ? ((rowSignal) => {
@@ -1379,1941 +1412,426 @@ export function LogsPage(props: LogsPageProps) {
                     : null;
                 const routeCandidates = row.routing_trace?.candidates ?? [];
                 const routeRejections = row.routing_trace?.rejections ?? [];
+                const statusToneMap = {
+                  normal: "success",
+                  warning: "warning",
+                  error: "error",
+                  disabled: "default",
+                  draft: "default",
+                  archived: "default",
+                } as const;
+                const approximateTtft = isEstimatedTtft(row);
+                const detailFields: Array<{
+                  label: string;
+                  value: string;
+                  copyValue?: string;
+                  copyLabel?: string;
+                  help?: string;
+                  mono?: boolean;
+                }> = [
+                  {
+                    label: t("时间"),
+                    value: formatDateTime(row.time_ms),
+                  },
+                  {
+                    label: t("模型"),
+                    value: formatModelName(row.model),
+                    copyValue: formatModelName(row.model),
+                    copyLabel: "模型",
+                  },
+                  {
+                    label: t("上游"),
+                    value: row.provider_id
+                      ? (providerNameMap.get(row.provider_id) ??
+                        `#${row.provider_id}`)
+                      : "—",
+                  },
+                  {
+                    label: t("目标"),
+                    value: row.endpoint_id
+                      ? (endpointNameMap.get(row.endpoint_id) ??
+                        `#${row.endpoint_id}`)
+                      : "—",
+                  },
+                  {
+                    label: t("密钥"),
+                    value:
+                      apiKeyNameMap.get(row.api_key_id) ?? `#${row.api_key_id}`,
+                  },
+                  {
+                    label: t("请求路径"),
+                    value: formatRequestPath(
+                      row.api_format,
+                      row.upstream_api_format,
+                    ),
+                    copyValue: formatRequestPath(
+                      row.api_format,
+                      row.upstream_api_format,
+                    ),
+                    copyLabel: "请求路径",
+                    mono: true,
+                  },
+                  {
+                    label: t("客户端端点"),
+                    value: formatRequestType(row.api_format),
+                    mono: true,
+                  },
+                  {
+                    label: t("上游端点"),
+                    value: formatUpstreamEndpoint(row.upstream_api_format),
+                    mono: true,
+                  },
+                  {
+                    label: t("传输"),
+                    value: transportLabel(row),
+                  },
+                  {
+                    label: t("日志类型"),
+                    value: row.span_kind,
+                    mono: true,
+                  },
+                  {
+                    label: t("服务档位"),
+                    value: formatServiceTier(row.service_tier),
+                  },
+                  {
+                    label: t("上游返回档位"),
+                    value: row.service_tier ?? t("未确认"),
+                  },
+                  {
+                    label: t("客户端请求档位"),
+                    value: row.requested_service_tier ?? "—",
+                  },
+                  {
+                    label: t("上游请求档位"),
+                    value: row.upstream_service_tier ?? "—",
+                  },
+                  {
+                    label: t("客户端思考级别"),
+                    value: row.requested_reasoning_effort ?? "—",
+                  },
+                  {
+                    label: t("上游思考级别"),
+                    value: row.upstream_reasoning_effort ?? "—",
+                    help: t("记录发送给上游的思考级别；未指定时不推断模型默认值。"),
+                  },
+                  {
+                    label: t("平均输出速度"),
+                    value: formatOutputRate(row),
+                    help: t(OUTPUT_RATE_HELP),
+                  },
+                  {
+                    label: t("请求 ID"),
+                    value: row.id,
+                    copyValue: row.id,
+                    copyLabel: "请求 ID",
+                    mono: true,
+                  },
+                  ...(row.ws_session_id
+                    ? [
+                        {
+                          label: t("WS 会话"),
+                          value: row.ws_session_id,
+                          copyValue: row.ws_session_id,
+                          copyLabel: "WS 会话",
+                          mono: true,
+                        },
+                      ]
+                    : []),
+                  ...(row.parent_id
+                    ? [
+                        {
+                          label: t("父日志"),
+                          value: row.parent_id,
+                          copyValue: row.parent_id,
+                          copyLabel: "父日志",
+                          mono: true,
+                        },
+                      ]
+                    : []),
+                  ...(row.error_type
+                    ? [
+                        {
+                          label: t("错误类型"),
+                          value: row.error_type,
+                          copyValue: row.error_type,
+                          copyLabel: "错误类型",
+                          mono: true,
+                        },
+                      ]
+                    : []),
+                ];
                 return (
-                  <Box sx={{ display: "grid", gap: "1rem" }}>
-                    <Box
-                      sx={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "1rem",
-                        "@media (width >= 48rem)": { flexDirection: "row" },
-                        borderTopStyle: "solid",
-                        borderTopWidth: "1px",
-                        borderColor:
-                          "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                        paddingTop: "1.25rem",
-                        marginTop: "0.25rem",
-                        paddingBottom: "1rem",
-                      }}
+                  <Box
+                    sx={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 2,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Paper
+                      variant="outlined"
+                      sx={{ px: 2.25, py: 1.75, borderRadius: 2, minWidth: 0 }}
                     >
                       <Box
                         sx={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.25rem",
-                          paddingRight: "1rem",
-                          borderRightStyle: "solid",
-                          borderRightWidth: "1px",
-                          borderColor:
-                            "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                          "&:last-child": {
-                            borderRightStyle: "solid",
-                            borderRightWidth: "0px",
+                          display: "grid",
+                          gridTemplateColumns: {
+                            xs: "repeat(2, minmax(0, 1fr))",
+                            sm: "repeat(5, minmax(0, 1fr))",
                           },
+                          gap: 1.5,
+                          minWidth: 0,
                         }}
                       >
-                        <Box
-                          sx={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                          }}
-                        >
-                          <Box
-                            sx={{
-                              fontSize: "0.75rem",
-                              textTransform: "uppercase",
-                              letterSpacing: "0.1em",
-                              color: "var(--mui-palette-text-secondary)",
-                            }}
-                            component="span"
+                        <Box sx={{ minWidth: 0 }}>
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ display: "block", mb: 0.5 }}
                           >
                             {t("状态")}
-                          </Box>
+                          </Typography>
+                          <Chip
+                            size="small"
+                            color={statusToneMap[status.tone]}
+                            label={t(status.label)}
+                          />
                         </Box>
-                        {
-                          <Box sx={{ marginTop: "0.375rem" }}>
-                            {
-                              <Chip
-                                color={
-                                  (
-                                    {
-                                      normal: "success",
-                                      warning: "warning",
-                                      error: "error",
-                                      disabled: "default",
-                                      draft: "default",
-                                      archived: "default",
-                                    } as const
-                                  )[status.tone]
-                                }
-                                label={t(status.label)}
-                              />
-                            }
-                          </Box>
-                        }
-                      </Box>
-                      <Box
-                        sx={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.25rem",
-                          paddingRight: "1rem",
-                          borderRightStyle: "solid",
-                          borderRightWidth: "1px",
-                          borderColor:
-                            "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                          "&:last-child": {
-                            borderRightStyle: "solid",
-                            borderRightWidth: "0px",
-                          },
-                        }}
-                      >
-                        <Box
-                          sx={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                          }}
-                        >
-                          <Box
-                            sx={{
-                              fontSize: "0.75rem",
-                              textTransform: "uppercase",
-                              letterSpacing: "0.1em",
-                              color: "var(--mui-palette-text-secondary)",
-                            }}
-                            component="span"
+                        <Box sx={{ minWidth: 0 }}>
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ display: "block", mb: 0.5 }}
                           >
                             {t("首字节")}
-                          </Box>
-                        </Box>
-                        {
-                          <Box
+                          </Typography>
+                          <Typography
                             sx={{
-                              marginTop: "0.375rem",
-                              fontSize: "1.125rem",
-                              lineHeight: "calc(1.75 / 1.125)",
-                              fontWeight: "500",
-                              letterSpacing: "-0.025em",
-                              color: "var(--mui-palette-text-primary)",
+                              fontSize: 15,
+                              fontWeight: 600,
+                              lineHeight: 1.3,
+                              fontVariantNumeric: "tabular-nums",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
                             }}
                           >
                             {formatMaybeMs(row.t_first_byte_ms)}
-                          </Box>
-                        }
-                      </Box>
-                      <Box
-                        sx={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.25rem",
-                          paddingRight: "1rem",
-                          borderRightStyle: "solid",
-                          borderRightWidth: "1px",
-                          borderColor:
-                            "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                          "&:last-child": {
-                            borderRightStyle: "solid",
-                            borderRightWidth: "0px",
-                          },
-                        }}
-                      >
-                        <Box
-                          sx={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                          }}
-                        >
-                          <Box
-                            sx={{
-                              fontSize: "0.75rem",
-                              textTransform: "uppercase",
-                              letterSpacing: "0.1em",
-                              color: "var(--mui-palette-text-secondary)",
-                            }}
-                            component="span"
-                          >
-                            {t("TTFT")}
-                          </Box>
+                          </Typography>
                         </Box>
-                        {
-                          <Box
+                        <Box sx={{ minWidth: 0 }}>
+                          <Stack
+                            direction="row"
+                            sx={{ alignItems: "center", gap: 0.375, mb: 0.5 }}
+                          >
+                            <Typography variant="caption" color="text.secondary">
+                              {t("TTFT")}
+                            </Typography>
+                            <Tooltip title={ttftHelp(row)}>
+                              <HelpOutlineOutlined
+                                sx={{ fontSize: 13, color: "text.disabled", cursor: "help" }}
+                              />
+                            </Tooltip>
+                          </Stack>
+                          <Typography
                             sx={{
-                              marginTop: "0.375rem",
-                              fontSize: "1.125rem",
-                              lineHeight: "calc(1.75 / 1.125)",
-                              fontWeight: "500",
-                              letterSpacing: "-0.025em",
-                              color: "var(--mui-palette-text-primary)",
+                              fontSize: 15,
+                              fontWeight: 600,
+                              lineHeight: 1.3,
+                              fontVariantNumeric: "tabular-nums",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
                             }}
                           >
                             {formatTtft(row)}
-                          </Box>
-                        }
-                      </Box>
-                      <Box
-                        sx={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.25rem",
-                          paddingRight: "1rem",
-                          borderRightStyle: "solid",
-                          borderRightWidth: "1px",
-                          borderColor:
-                            "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                          "&:last-child": {
-                            borderRightStyle: "solid",
-                            borderRightWidth: "0px",
-                          },
-                        }}
-                      >
-                        <Box
-                          sx={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                          }}
-                        >
-                          <Box
-                            sx={{
-                              fontSize: "0.75rem",
-                              textTransform: "uppercase",
-                              letterSpacing: "0.1em",
-                              color: "var(--mui-palette-text-secondary)",
-                            }}
-                            component="span"
+                          </Typography>
+                        </Box>
+                        <Box sx={{ minWidth: 0 }}>
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ display: "block", mb: 0.5 }}
                           >
                             {t("总耗时")}
-                          </Box>
-                        </Box>
-                        {
-                          <Box
+                          </Typography>
+                          <Typography
                             sx={{
-                              marginTop: "0.375rem",
-                              fontSize: "1.125rem",
-                              lineHeight: "calc(1.75 / 1.125)",
-                              fontWeight: "500",
-                              letterSpacing: "-0.025em",
-                              color: "var(--mui-palette-text-primary)",
+                              fontSize: 15,
+                              fontWeight: 600,
+                              lineHeight: 1.3,
+                              fontVariantNumeric: "tabular-nums",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
                             }}
                           >
                             {formatMaybeMs(primaryLatency(row))}
-                          </Box>
-                        }
-                      </Box>
-                      <Box
-                        sx={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.25rem",
-                          paddingRight: "1rem",
-                          borderRightStyle: "solid",
-                          borderRightWidth: "1px",
-                          borderColor:
-                            "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                          "&:last-child": {
-                            borderRightStyle: "solid",
-                            borderRightWidth: "0px",
-                          },
-                        }}
-                      >
-                        <Box
-                          sx={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                          }}
-                        >
-                          <Box
-                            sx={{
-                              fontSize: "0.75rem",
-                              textTransform: "uppercase",
-                              letterSpacing: "0.1em",
-                              color: "var(--mui-palette-text-secondary)",
-                            }}
-                            component="span"
+                          </Typography>
+                        </Box>
+                        <Box sx={{ minWidth: 0 }}>
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ display: "block", mb: 0.5 }}
                           >
                             {t("成本")}
-                          </Box>
-                        </Box>
-                        {(
-                          pricing.status === "unpriced" ? (
+                          </Typography>
+                          {pricing.status === "unpriced" ? (
                             <Chip
-                              color={
-                                (
-                                  {
-                                    normal: "success",
-                                    warning: "warning",
-                                    error: "error",
-                                    disabled: "default",
-                                    draft: "default",
-                                    archived: "default",
-                                  } as const
-                                )["warning"]
-                              }
+                              size="small"
+                              color="warning"
                               label={t("未定价")}
                             />
-                          ) : undefined
-                        ) ? (
-                          <Box sx={{ marginTop: "0.375rem" }}>
-                            {pricing.status === "unpriced" ? (
-                              <Chip
-                                color={
-                                  (
-                                    {
-                                      normal: "success",
-                                      warning: "warning",
-                                      error: "error",
-                                      disabled: "default",
-                                      draft: "default",
-                                      archived: "default",
-                                    } as const
-                                  )["warning"]
-                                }
-                                label={t("未定价")}
-                              />
-                            ) : undefined}
-                          </Box>
-                        ) : (
-                          <Box
-                            sx={{
-                              marginTop: "0.375rem",
-                              fontSize: "1.125rem",
-                              lineHeight: "calc(1.75 / 1.125)",
-                              fontWeight: "500",
-                              letterSpacing: "-0.025em",
-                              color: "var(--mui-palette-text-primary)",
-                            }}
-                          >
-                            {pricingValue}
-                          </Box>
-                        )}
+                          ) : (
+                            <Typography
+                              title={pricingValue}
+                              sx={{
+                                fontSize: 15,
+                                fontWeight: 600,
+                                lineHeight: 1.3,
+                                fontVariantNumeric: "tabular-nums",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {pricingValue}
+                            </Typography>
+                          )}
+                        </Box>
                       </Box>
-                    </Box>
+                      {approximateTtft ? (
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          sx={{ display: "block", mt: 1.25, fontSize: 11.5 }}
+                        >
+                          {ttftHelp(row)}
+                        </Typography>
+                      ) : null}
+                    </Paper>
 
-                    <Card
-                      sx={{
-                        overflow: "hidden",
-                        borderRadius: "8px",
-                        borderStyle: "solid",
-                        borderWidth: "1px",
-                        borderColor: "var(--mui-palette-divider)",
-                        backgroundColor: "var(--mui-palette-background-paper)",
-                        boxShadow: "none",
-                      }}
+                    <Paper
+                      variant="outlined"
+                      sx={{ px: 2.25, py: 2, borderRadius: 2 }}
                     >
+                      <Typography
+                        component="div"
+                        variant="subtitle1"
+                        sx={{ fontSize: 13.5, fontWeight: 600, mb: 1.5 }}
+                      >
+                        {t("请求信息")}
+                      </Typography>
+                      <Divider sx={{ mb: 1.75 }} />
                       <Box
                         sx={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.5rem",
-                          padding: "1rem",
-                          paddingBottom: "0.75rem",
-                        }}
-                      >
-                        <Typography
-                          sx={{
-                            fontSize: "0.875rem",
-                            lineHeight: "calc(1.25 / 0.875)",
-                            fontWeight: "600",
-                            letterSpacing: "0em",
-                            color: "var(--mui-palette-text-primary)",
-                          }}
-                          component="div"
-                        >
-                          {t("请求信息")}
-                        </Typography>
-                      </Box>
-                      <CardContent
-                        sx={{
                           display: "grid",
-                          gap: "0",
-                          borderTopStyle: "solid",
-                          borderTopWidth: "1px",
-                          borderColor:
-                            "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                          paddingTop: "0",
+                          gridTemplateColumns: {
+                            xs: "1fr",
+                            sm: "repeat(2, minmax(0, 1fr))",
+                          },
+                          columnGap: 3,
+                          rowGap: 1.75,
                         }}
                       >
-                        <Box
-                          sx={{
-                            display: "grid",
-                            "@media (width >= 48rem)": {
-                              gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                            },
-                          }}
-                        >
+                        {detailFields.map((field) => (
                           <Box
+                            key={field.label}
                             sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
+                              minWidth: 0,
+                              "&:hover [data-copy-field='true'], &:focus-within [data-copy-field='true']":
+                                { opacity: 1 },
                             }}
                           >
+                            <Stack
+                              direction="row"
+                              sx={{ alignItems: "center", gap: 0.5, mb: 0.25 }}
+                            >
+                              <Typography
+                                variant="caption"
+                                color="text.secondary"
+                                sx={{ fontSize: 11.5 }}
+                              >
+                                {field.label}
+                              </Typography>
+                              {field.help ? (
+                                <Tooltip title={field.help}>
+                                  <HelpOutlineOutlined
+                                    sx={{
+                                      fontSize: 13,
+                                      color: "text.disabled",
+                                      cursor: "help",
+                                    }}
+                                  />
+                                </Tooltip>
+                              ) : null}
+                            </Stack>
                             <Box
                               sx={{
-                                display: "flex",
+                                display: "inline-flex",
                                 alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
+                                gap: 0.5,
+                                maxWidth: "100%",
+                                minWidth: 0,
                               }}
                             >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
+                              <Typography
                                 component="span"
-                              >
-                                {t("时间")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatDateTime(row.time_ms)}
-                            >
-                              {formatDateTime(row.time_ms)}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
+                                variant="body2"
+                                title={field.value}
                                 sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
+                                  fontSize: 13,
+                                  fontWeight: 500,
+                                  color: "text.primary",
+                                  fontFamily: field.mono
+                                    ? "ui-monospace, SFMono-Regular, Consolas, monospace"
+                                    : undefined,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
                                 }}
-                                onClick={() =>
-                                  void copyField(String(row.time_ms), "时间")
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "时间",
-                                })}
                               >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
+                                {field.value}
+                              </Typography>
+                              {field.copyValue && field.copyLabel ? (
+                                <Tooltip
+                                  title={t("复制 {{label}}", {
+                                    label: t(field.copyLabel),
+                                  })}
+                                >
+                                  <IconButton
+                                    type="button"
+                                    size="small"
+                                    data-copy-field="true"
+                                    onClick={() =>
+                                      void copyField(
+                                        field.copyValue!,
+                                        field.copyLabel!,
+                                      )
+                                    }
+                                    aria-label={t("复制 {{label}}", {
+                                      label: field.copyLabel,
+                                    })}
+                                    sx={{
+                                      p: 0.25,
+                                      color: "text.secondary",
+                                      opacity: 0.5,
+                                      transition: "opacity 120ms ease",
+                                      "& .MuiSvgIcon-root": { fontSize: 13 },
+                                    }}
+                                  >
+                                    <Copy fontSize="small" aria-hidden="true" />
+                                  </IconButton>
+                                </Tooltip>
+                              ) : null}
+                            </Box>
                           </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("模型")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatModelName(row.model)}
-                            >
-                              {formatModelName(row.model)}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    formatModelName(row.model),
-                                    "模型",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "模型",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("服务档位")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatServiceTier(row.service_tier)}
-                            >
-                              {formatServiceTier(row.service_tier)}
-                            </Box>
-                            {null}
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("客户端请求档位")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.requested_service_tier ?? "—"}
-                            >
-                              {row.requested_service_tier ?? "—"}
-                            </Box>
-                            {null}
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("上游请求档位")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.upstream_service_tier ?? "—"}
-                            >
-                              {row.upstream_service_tier ?? "—"}
-                            </Box>
-                            {null}
-                          </Box>
-                          {[
-                            [t("客户端思考级别"), row.requested_reasoning_effort ?? "—"],
-                            [t("上游思考级别"), row.upstream_reasoning_effort ?? "—"],
-                            [t("平均输出速度"), formatOutputRate(row)],
-                          ].map(([label, value]) => (
-                            <Box key={label} sx={{ p: 1.5, borderBottom: 1, borderRight: 1, borderColor: "divider" }}>
-                              <Typography variant="caption" color="text.secondary">{label}</Typography>
-                              <Typography variant="body2">{value}</Typography>
-                            </Box>
-                          ))}
-                          <Box sx={{ p: 1.5, gridColumn: "1 / -1", borderBottom: 1, borderColor: "divider" }}>
-                            <Typography variant="caption" component="p" color="text.secondary">{ttftHelp(row)}</Typography>
-                            <Typography variant="caption" component="p" color="text.secondary">{t(OUTPUT_RATE_HELP)}</Typography>
-                            <Typography variant="caption" component="p" color="text.secondary">{t("记录发送给上游的思考级别；未指定时不推断模型默认值。")}</Typography>
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("上游返回档位")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.service_tier ?? t("未确认")}
-                            >
-                              {row.service_tier ?? t("未确认")}
-                            </Box>
-                            {null}
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("密钥")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={
-                                apiKeyNameMap.get(row.api_key_id) ??
-                                `#${row.api_key_id}`
-                              }
-                            >
-                              {apiKeyNameMap.get(row.api_key_id) ??
-                                `#${row.api_key_id}`}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(String(row.api_key_id), "密钥")
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "密钥",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("请求路径")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatRequestPath(
-                                row.api_format,
-                                row.upstream_api_format,
-                              )}
-                            >
-                              {formatRequestPath(
-                                row.api_format,
-                                row.upstream_api_format,
-                              )}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    formatRequestPath(
-                                      row.api_format,
-                                      row.upstream_api_format,
-                                    ),
-                                    "请求路径",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "请求路径",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("客户端端点")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatRequestType(row.api_format)}
-                            >
-                              {formatRequestType(row.api_format)}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    formatRequestType(row.api_format),
-                                    "客户端端点",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "客户端端点",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("上游端点")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatUpstreamEndpoint(
-                                row.upstream_api_format,
-                              )}
-                            >
-                              {formatUpstreamEndpoint(row.upstream_api_format)}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    formatUpstreamEndpoint(
-                                      row.upstream_api_format,
-                                    ),
-                                    "上游端点",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "上游端点",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("传输")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={transportLabel(row)}
-                            >
-                              {transportLabel(row)}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(row.transport, "传输")
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "传输",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("日志类型")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.span_kind}
-                            >
-                              {row.span_kind}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(row.span_kind, "日志类型")
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "日志类型",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("WS 会话")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.ws_session_id ?? "—"}
-                            >
-                              {row.ws_session_id ?? "—"}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    row.ws_session_id ?? "",
-                                    "WS 会话",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "WS 会话",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("请求 ID")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.id}
-                            >
-                              {row.id}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(row.id, "请求 ID")
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "请求 ID",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("父日志")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.parent_id ?? "—"}
-                            >
-                              {row.parent_id ?? "—"}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(row.parent_id ?? "", "父日志")
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "父日志",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("上游")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={
-                                row.provider_id
-                                  ? (providerNameMap.get(row.provider_id) ??
-                                    `#${row.provider_id}`)
-                                  : "—"
-                              }
-                            >
-                              {row.provider_id
-                                ? (providerNameMap.get(row.provider_id) ??
-                                  `#${row.provider_id}`)
-                                : "—"}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(row.provider_id ?? ""),
-                                    "上游",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "上游",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("目标")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={
-                                row.endpoint_id
-                                  ? (endpointNameMap.get(row.endpoint_id) ??
-                                    `#${row.endpoint_id}`)
-                                  : "—"
-                              }
-                            >
-                              {row.endpoint_id
-                                ? (endpointNameMap.get(row.endpoint_id) ??
-                                  `#${row.endpoint_id}`)
-                                : "—"}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(row.endpoint_id ?? ""),
-                                    "目标",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "目标",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("错误类型")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.error_type ?? "—"}
-                            >
-                              {row.error_type ?? "—"}
-                            </Box>
-                            {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    row.error_type ?? "",
-                                    "错误类型",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "错误类型",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                        </Box>
-                      </CardContent>
-                    </Card>
+                        ))}
+                      </Box>
+                    </Paper>
 
                     {row.routing_trace ? (
                       <Accordion disableGutters>
@@ -3911,1194 +2429,278 @@ export function LogsPage(props: LogsPageProps) {
                       </Accordion>
                     ) : null}
 
-                    <Card
-                      sx={{
-                        overflow: "hidden",
-                        borderRadius: "8px",
-                        borderStyle: "solid",
-                        borderWidth: "1px",
-                        borderColor: "var(--mui-palette-divider)",
-                        backgroundColor: "var(--mui-palette-background-paper)",
-                        boxShadow: "none",
-                      }}
+                    <Paper
+                      variant="outlined"
+                      sx={{ px: 2.25, py: 2, borderRadius: 2 }}
                     >
+                      <Typography
+                        component="div"
+                        variant="subtitle1"
+                        sx={{ fontSize: 13.5, fontWeight: 600, mb: 1.5 }}
+                      >
+                        {t("用量信息")}
+                      </Typography>
+                      <Divider sx={{ mb: 1.75 }} />
                       <Box
                         sx={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "0.5rem",
-                          padding: "1rem",
-                          paddingBottom: "0.75rem",
-                        }}
-                      >
-                        <Typography
-                          sx={{
-                            fontSize: "0.875rem",
-                            lineHeight: "calc(1.25 / 0.875)",
-                            fontWeight: "600",
-                            letterSpacing: "0em",
-                            color: "var(--mui-palette-text-primary)",
-                          }}
-                          component="div"
-                        >
-                          {t("用量信息")}
-                        </Typography>
-                      </Box>
-                      <CardContent
-                        sx={{
                           display: "grid",
-                          gap: "0",
-                          borderTopStyle: "solid",
-                          borderTopWidth: "1px",
-                          borderColor:
-                            "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                          paddingTop: "0",
+                          gridTemplateColumns: {
+                            xs: "repeat(2, minmax(0, 1fr))",
+                            sm: "repeat(3, minmax(0, 1fr))",
+                          },
+                          columnGap: 3,
+                          rowGap: 1.75,
                         }}
                       >
-                        <Box
-                          sx={{
-                            display: "grid",
-                            "@media (width >= 48rem)": {
-                              gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                        {(
+                          [
+                            {
+                              label: t("总用量"),
+                              value: row.usage_observed
+                                ? formatCompactInteger(totalTokens(row))
+                                : "—",
+                              rawValue: row.usage_observed
+                                ? String(totalTokens(row))
+                                : undefined,
+                              copyValue: row.usage_observed
+                                ? String(totalTokens(row))
+                                : undefined,
+                              copyLabel: "总用量",
                             },
-                          }}
-                        >
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("总用量")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatCompactInteger(totalTokens(row))}
-                            >
-                              {formatCompactInteger(totalTokens(row))}
-                            </Box>
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(totalTokens(row)),
-                                    "总用量",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "总用量",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("输入用量")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatCompactInteger(row.input_tokens)}
-                            >
-                              {formatCompactInteger(row.input_tokens)}
-                            </Box>
+                              label: t("输入用量"),
+                              value: row.usage_observed
+                                ? formatCompactInteger(row.input_tokens)
+                                : "—",
+                              rawValue: row.usage_observed
+                                ? String(row.input_tokens)
+                                : undefined,
+                              copyValue: row.usage_observed
+                                ? String(row.input_tokens)
+                                : undefined,
+                              copyLabel: "输入用量",
+                            },
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(row.input_tokens),
-                                    "输入用量",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "输入用量",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("输出用量")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatCompactInteger(row.output_tokens)}
-                            >
-                              {formatCompactInteger(row.output_tokens)}
-                            </Box>
+                              label: t("输出用量"),
+                              value: row.usage_observed
+                                ? formatCompactInteger(row.output_tokens)
+                                : "—",
+                              rawValue: row.usage_observed
+                                ? String(row.output_tokens)
+                                : undefined,
+                              copyValue: row.usage_observed
+                                ? String(row.output_tokens)
+                                : undefined,
+                              copyLabel: "输出用量",
+                            },
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(row.output_tokens),
-                                    "输出用量",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "输出用量",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("可见输出")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatCompactInteger(
-                                visibleOutputTokens(row),
-                              )}
-                            >
-                              {formatCompactInteger(visibleOutputTokens(row))}
-                            </Box>
+                              label: t("可见输出"),
+                              value: row.usage_observed
+                                ? formatCompactInteger(visibleOutputTokens(row))
+                                : "—",
+                              rawValue: row.usage_observed
+                                ? String(visibleOutputTokens(row))
+                                : undefined,
+                              copyValue: row.usage_observed
+                                ? String(visibleOutputTokens(row))
+                                : undefined,
+                              copyLabel: "可见输出",
+                            },
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(visibleOutputTokens(row)),
-                                    "可见输出",
+                              label: t("思考用量"),
+                              value: row.usage_observed
+                                ? formatCompactInteger(
+                                    row.reasoning_output_tokens,
                                   )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "可见输出",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("思考用量")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatCompactInteger(
-                                row.reasoning_output_tokens,
-                              )}
-                            >
-                              {formatCompactInteger(
-                                row.reasoning_output_tokens,
-                              )}
-                            </Box>
+                                : "—",
+                              rawValue: row.usage_observed
+                                ? String(row.reasoning_output_tokens)
+                                : undefined,
+                              copyValue: row.usage_observed
+                                ? String(row.reasoning_output_tokens)
+                                : undefined,
+                              copyLabel: "思考用量",
+                            },
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(row.reasoning_output_tokens),
-                                    "思考用量",
+                              label: t("缓存读取"),
+                              value: row.usage_observed
+                                ? formatCompactInteger(
+                                    row.cache_read_input_tokens,
                                   )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "思考用量",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("缓存读取")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatCompactInteger(
-                                row.cache_read_input_tokens,
-                              )}
-                            >
-                              {formatCompactInteger(
-                                row.cache_read_input_tokens,
-                              )}
-                            </Box>
+                                : "—",
+                              rawValue: row.usage_observed
+                                ? String(row.cache_read_input_tokens)
+                                : undefined,
+                              copyValue: row.usage_observed
+                                ? String(row.cache_read_input_tokens)
+                                : undefined,
+                              copyLabel: "缓存读取",
+                            },
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(row.cache_read_input_tokens),
-                                    "缓存读取",
+                              label: t("缓存写入"),
+                              value: row.usage_observed
+                                ? formatCompactInteger(
+                                    row.cache_creation_input_tokens,
                                   )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "缓存读取",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("缓存写入")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={formatCompactInteger(
-                                row.cache_creation_input_tokens,
-                              )}
-                            >
-                              {formatCompactInteger(
-                                row.cache_creation_input_tokens,
-                              )}
-                            </Box>
+                                : "—",
+                              rawValue: row.usage_observed
+                                ? String(row.cache_creation_input_tokens)
+                                : undefined,
+                              copyValue: row.usage_observed
+                                ? String(row.cache_creation_input_tokens)
+                                : undefined,
+                              copyLabel: "缓存写入",
+                            },
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    String(row.cache_creation_input_tokens),
-                                    "缓存写入",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "缓存写入",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("用量状态")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={
-                                row.usage_observed ? "已返回用量" : "未返回用量"
-                              }
-                            >
-                              {row.usage_observed ? "已返回用量" : "未返回用量"}
-                            </Box>
+                              label: t("用量状态"),
+                              value: t(
+                                row.usage_observed
+                                  ? "已返回用量"
+                                  : "未返回用量",
+                              ),
+                            },
                             {
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={() =>
-                                  void copyField(
-                                    row.usage_observed ? "observed" : "missing",
-                                    "用量状态",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "用量状态",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            }
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("成本")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={pricingValue}
-                            >
-                              {pricingValue}
-                            </Box>
-                            {(
-                              pricing.status === "priced"
-                                ? () =>
-                                    void copyField(
-                                      pricing.totalUsd.toString(),
-                                      "成本",
-                                    )
-                                : undefined
-                            ) ? (
-                              <IconButton
-                                type="button"
-                                size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
-                                onClick={
-                                  pricing.status === "priced"
-                                    ? () =>
-                                        void copyField(
-                                          pricing.totalUsd.toString(),
-                                          "成本",
-                                        )
-                                    : undefined
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "成本",
-                                })}
-                              >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
-                              </IconButton>
-                            ) : null}
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("定价状态")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={
+                              label: t("成本"),
+                              value: pricingValue,
+                              rawValue:
+                                pricing.status === "priced"
+                                  ? `$${pricing.totalUsd.toFixed()}`
+                                  : undefined,
+                              copyValue:
+                                pricing.status === "priced"
+                                  ? pricing.totalUsd.toFixed()
+                                  : undefined,
+                              copyLabel: "成本",
+                            },
+                            {
+                              label: t("定价状态"),
+                              value:
                                 pricing.status === "priced"
                                   ? t("已定价")
-                                  : (pricingReason ?? t("未定价"))
-                              }
-                            >
-                              {pricing.status === "priced"
-                                ? t("已定价")
-                                : (pricingReason ?? t("未定价"))}
-                            </Box>
-                            {null}
-                          </Box>
+                                  : (pricingReason ?? t("未定价")),
+                            },
+                            ...(row.pricing
+                              ? [
+                                  {
+                                    label: t("价格版本"),
+                                    value: `#${row.pricing.price_version_id}`,
+                                  },
+                                  ...(row.pricing.tier_index !== null &&
+                                  row.pricing.tier_index !== undefined
+                                    ? [
+                                        {
+                                          label: t("价格层级"),
+                                          value: String(row.pricing.tier_index),
+                                        },
+                                      ]
+                                    : []),
+                                ]
+                              : []),
+                          ] satisfies Array<{
+                            label: string;
+                            value: string;
+                            rawValue?: string;
+                            copyValue?: string;
+                            copyLabel?: string;
+                          }>
+                        ).map((field) => (
                           <Box
+                            key={field.label}
                             sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
+                              minWidth: 0,
+                              "&:hover [data-copy-field='true'], &:focus-within [data-copy-field='true']":
+                                { opacity: 1 },
                             }}
                           >
+                            <Typography
+                              variant="caption"
+                              color="text.secondary"
+                              sx={{ display: "block", fontSize: 11.5, mb: 0.25 }}
+                            >
+                              {field.label}
+                            </Typography>
                             <Box
                               sx={{
-                                display: "flex",
+                                display: "inline-flex",
                                 alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
+                                gap: 0.5,
+                                maxWidth: "100%",
+                                minWidth: 0,
                               }}
                             >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
+                              <Typography
                                 component="span"
+                                variant="body2"
+                                title={field.rawValue ?? field.value}
+                                sx={{
+                                  fontSize: 13,
+                                  fontWeight: 500,
+                                  color: "text.primary",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
                               >
-                                {t("价格版本")}
-                              </Box>
+                                {field.value}
+                              </Typography>
+                              {field.copyValue !== undefined &&
+                              field.copyLabel ? (
+                                <Tooltip
+                                  title={t("复制 {{label}}", {
+                                    label: t(field.copyLabel),
+                                  })}
+                                >
+                                  <IconButton
+                                    type="button"
+                                    size="small"
+                                    data-copy-field="true"
+                                    onClick={() =>
+                                      void copyField(
+                                        field.copyValue!,
+                                        field.copyLabel!,
+                                      )
+                                    }
+                                    aria-label={t("复制 {{label}}", {
+                                      label: t(field.copyLabel),
+                                    })}
+                                    sx={{
+                                      p: 0.25,
+                                      color: "text.secondary",
+                                      opacity: 0.5,
+                                      transition: "opacity 120ms ease",
+                                      "& .MuiSvgIcon-root": { fontSize: 13 },
+                                    }}
+                                  >
+                                    <Copy fontSize="small" aria-hidden="true" />
+                                  </IconButton>
+                                </Tooltip>
+                              ) : null}
                             </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={
-                                row.pricing
-                                  ? `#${row.pricing.price_version_id}`
-                                  : "—"
-                              }
-                            >
-                              {row.pricing
-                                ? `#${row.pricing.price_version_id}`
-                                : "—"}
-                            </Box>
-                            {null}
                           </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
+                        ))}
+                      </Box>
+                      {row.error_message ? (
+                        <>
+                          <Divider sx={{ my: 1.75 }} />
+                          <Box sx={{ minWidth: 0 }}>
+                            <Stack
+                              direction="row"
                               sx={{
-                                display: "flex",
                                 alignItems: "center",
                                 justifyContent: "space-between",
-                                gap: "0.5rem",
+                                mb: 0.5,
                               }}
                             >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
-                              >
-                                {t("价格层级")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={
-                                row.pricing?.tier_index === null ||
-                                row.pricing == null
-                                  ? "—"
-                                  : String(row.pricing.tier_index)
-                              }
-                            >
-                              {row.pricing?.tier_index === null ||
-                              row.pricing == null
-                                ? "—"
-                                : String(row.pricing.tier_index)}
-                            </Box>
-                            {null}
-                          </Box>
-                          <Box
-                            sx={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "0.375rem",
-                              borderBottomStyle: "solid",
-                              borderBottomWidth: "1px",
-                              borderRightStyle: "solid",
-                              borderRightWidth: "1px",
-                              borderColor:
-                                "color-mix(in oklab, var(--mui-palette-divider) 40%, transparent)",
-                              padding: "0.75rem",
-                              position: "relative",
-                              "&:hover": {
-                                "@media (hover: hover)": {
-                                  backgroundColor:
-                                    "color-mix(in oklab, var(--mui-palette-action-hover) 10%, transparent)",
-                                },
-                              },
-                              transitionProperty:
-                                "color, background-color, border-color, outline-color, text-decoration-color, fill, stroke",
-                              transitionTimingFunction: "ease",
-                              transitionDuration: "150ms",
-                            }}
-                          >
-                            <Box
-                              sx={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "0.5rem",
-                              }}
-                            >
-                              <Box
-                                sx={{
-                                  fontSize: "0.75rem",
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.1em",
-                                  color: "var(--mui-palette-text-secondary)",
-                                  opacity: "70%",
-                                }}
-                                component="span"
+                              <Typography
+                                variant="caption"
+                                color="error.main"
+                                sx={{ fontSize: 11.5, fontWeight: 600 }}
                               >
                                 {t("错误信息")}
-                              </Box>
-                            </Box>
-                            <Box
-                              sx={{
-                                wordBreak: "break-all",
-                                fontSize: "0.875rem",
-                                color: "var(--mui-palette-text-primary)",
-                                paddingRight: "1.75rem",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.error_message ?? "无"}
-                            >
-                              {row.error_message ?? "无"}
-                            </Box>
-                            {
+                              </Typography>
                               <IconButton
                                 type="button"
                                 size="small"
-                                sx={{
-                                  position: "absolute",
-                                  right: "0.375rem",
-                                  bottom: "0.375rem",
-                                  width: "1.5rem",
-                                  height: "auto",
-                                  opacity: 1,
-                                  transitionProperty: "opacity",
-                                  transitionTimingFunction: "ease",
-                                  transitionDuration: "150ms",
-                                }}
                                 onClick={() =>
                                   void copyField(
                                     row.error_message ?? "",
@@ -5108,17 +2710,31 @@ export function LogsPage(props: LogsPageProps) {
                                 aria-label={t("复制 {{label}}", {
                                   label: "错误信息",
                                 })}
+                                sx={{
+                                  p: 0.25,
+                                  color: "text.secondary",
+                                  "& .MuiSvgIcon-root": { fontSize: 13 },
+                                }}
                               >
-                                <Copy
-                                  sx={{ width: "0.75rem", height: "0.75rem" }}
-                                  aria-hidden="true"
-                                />
+                                <Copy fontSize="small" aria-hidden="true" />
                               </IconButton>
-                            }
+                            </Stack>
+                            <Typography
+                              variant="body2"
+                              sx={{
+                                fontSize: 12.5,
+                                color: "text.primary",
+                                fontFamily:
+                                  "ui-monospace, SFMono-Regular, Consolas, monospace",
+                                overflowWrap: "anywhere",
+                              }}
+                            >
+                              {row.error_message}
+                            </Typography>
                           </Box>
-                        </Box>
-                      </CardContent>
-                    </Card>
+                        </>
+                      ) : null}
+                    </Paper>
                   </Box>
                 );
               })(selected)
