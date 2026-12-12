@@ -875,6 +875,19 @@ export interface ConnectionSettings {
   adminToken: string;
 }
 
+export interface CodexClientVersionStatus {
+  effective_version: string;
+  source: "manual" | "synced" | "builtin" | string;
+  builtin_version: string;
+  auto_sync: boolean;
+  manual_version: string | null;
+  synced_version: string | null;
+  synced_at_ms: number | null;
+  last_attempt_at_ms: number | null;
+  last_error: string | null;
+  sync_interval_secs: number;
+}
+
 export interface RuntimeSettingView {
   key: string;
   group: string;
@@ -1073,12 +1086,26 @@ export interface UpstreamRuntimeState {
     summary: string;
   }>;
 }
+export interface ModelRouteTarget {
+  provider_id: number;
+  upstream_model?: string | null;
+  enabled?: boolean;
+  priority: number;
+  weight: number;
+}
+
 export interface ModelRoutePolicy {
   model_name: string;
+  enabled?: boolean;
   mode: "ordered" | "weighted";
   sticky: boolean;
   failover: boolean;
-  targets: Array<{ provider_id: number; priority: number; weight: number }>;
+  targets: ModelRouteTarget[];
+}
+
+export interface SaveModelRoutePolicyInput extends ModelRoutePolicy {
+  previous_model_name?: string;
+  create_only?: boolean;
 }
 
 export type StatusTone =

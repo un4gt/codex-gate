@@ -5,6 +5,7 @@ import type {
   ConsolePreferencesPatch,
   ConsolePreferences,
   CodexOAuthAccount,
+  CodexClientVersionStatus,
   CodexOAuthFlow,
   CodexOAuthSession,
   CreateApiKeyInput,
@@ -337,6 +338,24 @@ export async function loadRuntimeSettings(settings: ConnectionSettings): Promise
 export async function updateRuntimeSetting(settings: ConnectionSettings, key: string, value: string | number | boolean | null) {
   const { apiBase, adminToken } = requireConnection(settings);
   return patchJson<{ ok: boolean }>(apiBase, '/api/v1/runtime-settings', adminToken, { key, value });
+}
+
+export async function updateCodexClientVersion(
+  settings: ConnectionSettings,
+  input: { auto_sync?: boolean; manual_version?: string | null },
+): Promise<CodexClientVersionStatus> {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return requestJson<CodexClientVersionStatus>(apiBase, '/api/v1/codex-version', adminToken, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function syncCodexClientVersion(
+  settings: ConnectionSettings,
+): Promise<CodexClientVersionStatus> {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<CodexClientVersionStatus>(apiBase, '/api/v1/codex-version/sync', adminToken, {});
 }
 
 export async function previewRuntimeEnv(settings: ConnectionSettings): Promise<RuntimeEnvPreviewResponse> {
@@ -774,6 +793,11 @@ export async function syncProviderModels(settings: ConnectionSettings, providerI
   return postJson<ProviderModel[]>(apiBase, `/api/v1/upstreams/${providerId}/models/sync`, adminToken, {});
 }
 
+export async function addProviderModels(settings: ConnectionSettings, providerId: number, models: string[]) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<ProviderModel[]>(apiBase, `/api/v1/upstreams/${providerId}/models`, adminToken, { models });
+}
+
 export async function updateProviderModel(
   settings: ConnectionSettings,
   modelId: number,
@@ -854,7 +878,10 @@ export async function loadModelRoutePolicies(settings: ConnectionSettings) {
   const {apiBase,adminToken}=requireConnection(settings);
   return fetchJson<import('./types').ModelRoutePolicy[]>(apiBase, '/api/v1/model-route-policies', adminToken);
 }
-export async function saveModelRoutePolicy(settings: ConnectionSettings, policy:import('./types').ModelRoutePolicy) {
+export async function saveModelRoutePolicy(
+  settings: ConnectionSettings,
+  policy: import('./types').SaveModelRoutePolicyInput,
+) {
   const {apiBase,adminToken}=requireConnection(settings);
   return requestJson<import('./types').ModelRoutePolicy>(apiBase, '/api/v1/model-route-policies', adminToken,{method:'PUT',body:JSON.stringify(policy)});
 }

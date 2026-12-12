@@ -2465,16 +2465,25 @@ describe("admin console smoke test", () => {
     expect(refreshes).toBe(1);
   });
 
-  it("paginates aliases and returns to the first page when searching", async () => {
-    const aliases = Array.from({ length: 60 }, (_, index) => ({
-      id: index + 1,
-      name: `route-${String(index).padStart(3, "0")}`,
-      mode: "ordered" as const,
-      enabled: true,
-      created_at_ms: 1,
-      updated_at_ms: 1,
-      targets: [],
-    }));
+  it("paginates model rules and returns to the first page when searching", async () => {
+    const policies = [
+      {
+        model_name: "*",
+        enabled: true,
+        mode: "ordered" as const,
+        sticky: true,
+        failover: true,
+        targets: [],
+      },
+      ...Array.from({ length: 60 }, (_, index) => ({
+        model_name: `route-${String(index).padStart(3, "0")}`,
+        mode: "ordered" as const,
+        enabled: true,
+        sticky: true,
+        failover: true,
+        targets: [],
+      })),
+    ];
     renderWithTheme(
       <ModelAliasesPage
         settings={{
@@ -2482,31 +2491,34 @@ describe("admin console smoke test", () => {
           adminToken: "test-token",
         }}
         providers={[]}
-        aliases={aliases}
+        policies={policies}
         onRefresh={async () => undefined}
       />,
     );
     expect(
       within(
-        screen.getByRole("table", { name: "Routing Aliases" }),
+        screen.getByRole("table", { name: "Model Rules" }),
       ).getAllByRole("row"),
     ).toHaveLength(51);
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     expect(
       within(
-        screen.getByRole("table", { name: "Routing Aliases" }),
+        screen.getByRole("table", { name: "Model Rules" }),
       ).getAllByRole("row"),
     ).toHaveLength(11);
     fireEvent.change(
-      screen.getByRole("textbox", { name: "Search Routing Aliases" }),
+      screen.getByRole("textbox", {
+        name: "Search model, upstream, or target model",
+      }),
       { target: { value: "route-005" } },
     );
     expect(screen.getByText("route-005")).toBeTruthy();
     expect(
       within(
-        screen.getByRole("table", { name: "Routing Aliases" }),
+        screen.getByRole("table", { name: "Model Rules" }),
       ).getAllByRole("row"),
     ).toHaveLength(2);
+    expect(consoleError).not.toHaveBeenCalled();
   });
 
   it("filters the aggregated model inventory by search text", async () => {
@@ -2643,14 +2655,17 @@ describe("admin console smoke test", () => {
     expect(await screen.findByRole("dialog", { name: "model-a" })).toBeTruthy();
   });
 
-  it("creates a model alias from the Models page and refreshes aliases", async () => {
-    let aliasPayload: Record<string, unknown> | null = null;
-    let aliasRefreshes = 0;
+  it("creates a unified model rule in one step without exposing priority or weight for a single target", async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    let refreshes = 0;
     fetchRequest.mockImplementation(async (input, init) => {
       const url = String(input);
-      if (init?.method === "POST" && url.endsWith("/api/v1/model-aliases")) {
-        aliasPayload = JSON.parse(String(init.body));
-        return jsonResponse({ id: 21 });
+      if (
+        init?.method === "PUT" &&
+        url.endsWith("/api/v1/model-route-policies")
+      ) {
+        savedPayload = JSON.parse(String(init.body));
+        return jsonResponse(savedPayload);
       }
       return jsonResponse([]);
     });
@@ -2662,27 +2677,201 @@ describe("admin console smoke test", () => {
           adminToken: "test-token",
         }}
         providers={[providerWorkspace()]}
-        aliases={[]}
+        policies={[
+          {
+            model_name: "*",
+            enabled: true,
+            mode: "ordered",
+            sticky: true,
+            failover: true,
+            targets: [{ provider_id: 7, priority: 10, weight: 1 }],
+          },
+        ]}
         onRefresh={async () => {
-          aliasRefreshes += 1;
+          refreshes += 1;
         }}
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Add Routing Alias" }));
-    fireEvent.change(screen.getByPlaceholderText("gpt-5"), {
-      target: { value: "codex-route" },
+    fireEvent.click(screen.getAllByRole("button", { name: "Add Rule" })[0]);
+    const drawer = await screen.findByRole("dialog", { name: "Add Rule" });
+    expect(within(drawer).queryByLabelText("Priority")).toBeNull();
+    expect(within(drawer).queryByLabelText("Weight")).toBeNull();
+    fireEvent.change(
+      within(drawer).getByPlaceholderText("e.g. gpt-5 or a custom alias"),
+      { target: { value: "deepseek[1m]" } },
+    );
+    fireEvent.change(within(drawer).getByLabelText("Upstream Model"), {
+      target: { value: "deepseek-v4" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Add Model" }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
-      expect(aliasPayload).toEqual({
-        name: "codex-route",
+      expect(savedPayload).toEqual({
+        create_only: true,
+        model_name: "deepseek[1m]",
         enabled: true,
         mode: "ordered",
+        sticky: true,
+        failover: true,
+        targets: [
+          {
+            provider_id: 7,
+            upstream_model: "deepseek-v4",
+            enabled: true,
+            priority: 10,
+            weight: 1,
+          },
+        ],
       }),
     );
-    await waitFor(() => expect(aliasRefreshes).toBe(1));
+    await waitFor(() => expect(refreshes).toBe(1));
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("reorders default route upstreams via buttons and saves clean priority steps", async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    const providerA = providerWorkspace();
+    const providerB: ProviderWorkspace = {
+      ...providerWorkspace(),
+      provider: { ...providerWorkspace().provider, id: 8, name: "Provider B" },
+    };
+    fetchRequest.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (
+        init?.method === "PUT" &&
+        url.endsWith("/api/v1/model-route-policies")
+      ) {
+        savedPayload = JSON.parse(String(init.body));
+        return jsonResponse(savedPayload);
+      }
+      return jsonResponse([]);
+    });
+
+    renderWithTheme(
+      <ModelAliasesPage
+        settings={{
+          apiBase: "http://127.0.0.1:8080",
+          adminToken: "test-token",
+        }}
+        providers={[providerA, providerB]}
+        policies={[
+          {
+            model_name: "*",
+            enabled: true,
+            mode: "ordered",
+            sticky: true,
+            failover: true,
+            targets: [
+              { provider_id: 7, priority: 10, weight: 1 },
+              { provider_id: 8, priority: 20, weight: 1 },
+            ],
+          },
+        ]}
+        onRefresh={async () => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit Default Route" }));
+    const drawer = await screen.findByRole("dialog", { name: "Default route" });
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: "Move Provider B up" }),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(savedPayload).toEqual({
+        model_name: "*",
+        enabled: true,
+        mode: "ordered",
+        sticky: true,
+        failover: true,
+        targets: [
+          { provider_id: 8, enabled: true, priority: 10, weight: 1 },
+          { provider_id: 7, enabled: true, priority: 20, weight: 1 },
+        ],
+      }),
+    );
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("reveals weighted shares when adding a second target and keeps delete dialog open on error", async () => {
+    const providerA = providerWorkspace();
+    const providerB: ProviderWorkspace = {
+      ...providerWorkspace(),
+      provider: { ...providerWorkspace().provider, id: 8, name: "Provider B" },
+    };
+    fetchRequest.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (
+        init?.method === "DELETE" &&
+        url.endsWith("/api/v1/model-route-policies")
+      ) {
+        return jsonResponse({ error: "delete failed" }, 500);
+      }
+      return jsonResponse([]);
+    });
+
+    renderWithTheme(
+      <ModelAliasesPage
+        settings={{
+          apiBase: "http://127.0.0.1:8080",
+          adminToken: "test-token",
+        }}
+        providers={[providerA, providerB]}
+        policies={[
+          {
+            model_name: "*",
+            enabled: true,
+            mode: "ordered",
+            sticky: true,
+            failover: true,
+            targets: [
+              { provider_id: 7, priority: 10, weight: 1 },
+              { provider_id: 8, priority: 20, weight: 1 },
+            ],
+          },
+          {
+            model_name: "my-alias",
+            enabled: true,
+            mode: "ordered",
+            sticky: true,
+            failover: true,
+            targets: [
+              {
+                provider_id: 7,
+                upstream_model: "real-a",
+                enabled: true,
+                priority: 10,
+                weight: 1,
+              },
+            ],
+          },
+        ]}
+        onRefresh={async () => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const drawer = await screen.findByRole("dialog", { name: "my-alias" });
+    expect(
+      within(drawer).queryByRole("group", { name: "Routing Mode" }),
+    ).toBeNull();
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: "Add Backup Target" }),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "Weighted" }));
+    expect(within(drawer).getAllByText(/Estimated share 50%/).length).toBe(2);
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Delete Rule" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete rule my-alias?",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Confirm Delete" }),
+    );
+    expect(await within(dialog).findByText(/delete failed/i)).toBeTruthy();
+    expect(consoleError).not.toHaveBeenCalled();
   });
 
   it("rolls back a model conversion toggle when saving fails", async () => {
@@ -3120,6 +3309,227 @@ describe("admin console smoke test", () => {
     expect(await screen.findByText("model-tiered")).toBeTruthy();
     expect(screen.getByText("Partially Unpriced")).toBeTruthy();
     expect(screen.getByText("Tiered Pricing")).toBeTruthy();
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("manually adds models to a provider from the Model List tab and reloads inventory", async () => {
+    let addedPayload: Record<string, unknown> | null = null;
+    const messages: string[] = [];
+    const inventoryItems = [
+      {
+        id: 11,
+        provider_id: 7,
+        provider_name: "Provider A",
+        provider_type: "openai_codex_oauth",
+        upstream_model: "gpt-5.4",
+        alias: null,
+        enabled: true,
+        available: true,
+        responses_via_chat_enabled: false,
+        messages_via_chat_enabled: false,
+        native_api_formats: ["responses"],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+      },
+    ];
+    fetchRequest.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (
+        init?.method === "POST" &&
+        url.endsWith("/api/v1/upstreams/7/models")
+      ) {
+        addedPayload = JSON.parse(String(init.body));
+        inventoryItems.push({
+          id: 12,
+          provider_id: 7,
+          provider_name: "Provider A",
+          provider_type: "openai_codex_oauth",
+          upstream_model: "gpt-6.3-astra",
+          alias: null,
+          enabled: true,
+          available: true,
+          responses_via_chat_enabled: false,
+          messages_via_chat_enabled: false,
+          native_api_formats: ["responses"],
+          created_at_ms: 2,
+          updated_at_ms: 2,
+        });
+        return jsonResponse(inventoryItems);
+      }
+      if (url.endsWith("/api/v1/provider-models"))
+        return jsonResponse([...inventoryItems]);
+      return jsonResponse([]);
+    });
+
+    renderWithTheme(
+      <ModelsPage
+        settings={{
+          apiBase: "http://127.0.0.1:8080",
+          adminToken: "test-token",
+        }}
+        providers={[providerWorkspace()]}
+        onMessage={(message) => messages.push(message)}
+      />,
+    );
+
+    expect(await screen.findByText("gpt-5.4")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add Models" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add Models Manually",
+    });
+    fireEvent.change(
+      within(dialog).getByLabelText(/^Model Names/),
+      { target: { value: "gpt-6.3-astra" } },
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add" }));
+
+    await waitFor(() =>
+      expect(addedPayload).toEqual({ models: ["gpt-6.3-astra"] }),
+    );
+    expect(await screen.findByText("gpt-6.3-astra")).toBeTruthy();
+    expect(messages).toContain("Added 1 model(s) to Provider A.");
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("manages Codex client version overrides, preserves failed drafts, and triggers manual sync", async () => {
+    const refresh = rs.fn().mockResolvedValue(undefined);
+    const messages: string[] = [];
+    fetchRequest
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { error: { message: "manual_version must look like 0.177.3" } },
+          400,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          effective_version: "0.180.0",
+          source: "manual",
+          builtin_version: "0.177.3",
+          auto_sync: false,
+          manual_version: "0.180.0",
+          synced_version: "0.177.3",
+          synced_at_ms: 1797000000000,
+          last_attempt_at_ms: 1797000000000,
+          last_error: null,
+          sync_interval_secs: 21600,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          effective_version: "0.180.0",
+          source: "manual",
+          builtin_version: "0.177.3",
+          auto_sync: false,
+          manual_version: "0.180.0",
+          synced_version: "0.181.0",
+          synced_at_ms: 1797000010000,
+          last_attempt_at_ms: 1797000010000,
+          last_error: null,
+          sync_interval_secs: 21600,
+        }),
+      );
+
+    renderWithTheme(
+      <SettingsPage
+        settings={{
+          apiBase: "http://127.0.0.1:8080",
+          adminToken: "test-token",
+        }}
+        systemConfig={null}
+        runtimeSettings={{
+          updated_at_ms: 0,
+          settings: [
+            {
+              key: "codex_client_version",
+              group: "codex",
+              label: "Codex 客户端版本",
+              value: {
+                effective_version: "0.177.3",
+                source: "synced",
+                builtin_version: "0.177.3",
+                auto_sync: true,
+                manual_version: null,
+                synced_version: "0.177.3",
+                synced_at_ms: 1797000000000,
+                last_attempt_at_ms: 1797000000000,
+                last_error: null,
+                sync_interval_secs: 21600,
+              },
+              default_value: {
+                effective_version: "0.177.3",
+                source: "builtin",
+                builtin_version: "0.177.3",
+                auto_sync: true,
+                manual_version: null,
+                synced_version: null,
+                synced_at_ms: null,
+                last_attempt_at_ms: null,
+                last_error: null,
+                sync_interval_secs: 21600,
+              },
+              editable: true,
+              requires_restart: false,
+              updated_at_ms: null,
+            },
+          ],
+        }}
+        runtimeEnvPreview={null}
+        onApiBaseChange={() => undefined}
+        onAdminTokenChange={() => undefined}
+        onRefresh={refresh}
+        onMessage={(message) => messages.push(message)}
+      />,
+    );
+
+    expect(fetchRequest).not.toHaveBeenCalled();
+    expect(screen.getByText("Active 0.177.3 · Automatic sync")).toBeTruthy();
+
+    const input = screen.getByLabelText(
+      "Manual version override (leave empty to follow automatically)",
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "bad-version" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(await screen.findByText(/manual_version must look like/)).toBeTruthy();
+    expect(input.value).toBe("bad-version");
+    expect(refresh).not.toHaveBeenCalled();
+
+    const toggle = screen.getByRole("switch", {
+      name: /Auto-sync latest stable release/,
+    });
+    fireEvent.click(toggle);
+    fireEvent.change(input, { target: { value: "0.180.0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(refresh).toHaveBeenCalledWith(
+        "Codex client version updated (active 0.180.0).",
+      ),
+    );
+    const [putUrl, putInit] = fetchRequest.mock.calls[1] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(putUrl).toBe("http://127.0.0.1:8080/api/v1/codex-version");
+    expect(putInit.method).toBe("PUT");
+    expect(JSON.parse(String(putInit.body))).toEqual({
+      auto_sync: false,
+      manual_version: "0.180.0",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync Now" }));
+    await waitFor(() =>
+      expect(refresh).toHaveBeenCalledWith(
+        "Synced Codex client version: 0.181.0.",
+      ),
+    );
+    const [syncUrl, syncInit] = fetchRequest.mock.calls[2] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(syncUrl).toBe("http://127.0.0.1:8080/api/v1/codex-version/sync");
+    expect(syncInit.method).toBe("POST");
     expect(consoleError).not.toHaveBeenCalled();
   });
 });

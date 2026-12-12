@@ -345,7 +345,7 @@ class Regression:
             self.api('DELETE', f'/key-models/{model["id"]}')
 
     def check_codex_headers(self, transport):
-        # Synthetic values with the same header names as Codex CLI 0.163.0.
+        # Synthetic values with the same header names as a current Codex CLI client.
         expected = {
             'x-codex-beta-features': 'remote_compaction_v2',
             'x-codex-window-id': 'synthetic-thread:0',
@@ -361,7 +361,7 @@ class Regression:
             'session-id': 'synthetic-session',
             'thread-id': 'synthetic-thread',
             'originator': 'codex-tui',
-            'user-agent': 'codex-tui/0.163.0 (Windows 10.0; x86_64)',
+            'user-agent': 'codex-tui/0.199.0 (Windows 10.0; x86_64)',
         }
         headers = {**expected, 'chatgpt-account-id': 'wrong-client-account',
                    'cookie': 'private-cookie', 'x-forwarded-for': '192.0.2.1'}
@@ -399,7 +399,7 @@ class Regression:
             received = hit['_request_headers']
             for name, value in expected.items():
                 assert received.get(name) == value, (transport, name, received.get(name))
-            assert received['version'] == '0.163.0', received
+            assert received['version'] == '0.199.0', received
             assert received['authorization'] == 'Bearer synthetic-access', received
             assert received['chatgpt-account-id'] == 'offline-account', received
             assert 'cookie' not in received and 'x-forwarded-for' not in received, received
@@ -556,7 +556,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='little-gate-metering-') as tmp:
         port = free_port()
         db = Path(tmp) / 'gateway.sqlite'
-        env = {**os.environ, 'LISTEN_ADDR': f'127.0.0.1:{port}', 'PRICE_SYNC_ENABLED': 'false', 'DB_DSN': f'sqlite://{db}', 'ADMIN_TOKEN': ADMIN,
+        env = {**os.environ, 'LISTEN_ADDR': f'127.0.0.1:{port}', 'PRICE_SYNC_ENABLED': 'false', 'CODEX_CLIENT_VERSION_AUTO_SYNC': 'false', 'DB_DSN': f'sqlite://{db}', 'ADMIN_TOKEN': ADMIN,
                'MASTER_KEY': 'offline-regression-master', 'STATS_FLUSH_INTERVAL_MS': '100', 'UPSTREAM_REQUEST_TIMEOUT_MS': '45000',
                'REQUEST_LOG_ARCHIVE_DIR': str(Path(tmp) / 'archive'), 'CODEX_OAUTH_CALLBACK_LISTEN_ADDR': '127.0.0.1:1455',
                'UPSTREAM_CACHE_TTL_MS': '1', 'UPSTREAM_CACHE_STALE_GRACE_MS': '0', 'STATIC_DIR': str(ROOT / 'frontend/dist')}
@@ -605,6 +605,26 @@ def main():
                 test.check_ws('ws_http_bridge')
                 assert any(item.get('service_tier') == 'priority' for item in Mock.seen)
                 test.check_codex_headers('http')
+                ver_status = test.api('GET', '/codex-version')
+                assert ver_status['source'] == 'builtin' and ver_status['effective_version'] == ver_status['builtin_version'], ver_status
+                updated_ver = test.api('PUT', '/codex-version', {'auto_sync': False, 'manual_version': '0.188.0'})
+                assert updated_ver['source'] == 'manual' and updated_ver['effective_version'] == '0.188.0', updated_ver
+                start_lift = len(Mock.seen)
+                before_lift = len(test.logs())
+                conn = http.client.HTTPConnection('127.0.0.1', test.port, timeout=8)
+                conn.request('POST', '/v1/responses', json.dumps({'model': MODEL, 'input': 'lift', 'stream': True}),
+                             {'Content-Type': 'application/json', 'Accept': 'text/event-stream', 'Authorization': f'Bearer {test.token}',
+                              'user-agent': 'codex-tui/0.163.0 (Windows 10.0; x86_64)', 'originator': 'codex-tui'})
+                lift_resp = conn.getresponse()
+                assert lift_resp.status == 200, lift_resp.status
+                lift_resp.read()
+                conn.close()
+                test.settled(before_lift, 1)
+                lifted_headers = Mock.seen[start_lift]['_request_headers']
+                assert lifted_headers['version'] == '0.188.0', lifted_headers
+                assert lifted_headers['user-agent'] == 'codex-tui/0.188.0 (Windows 10.0; x86_64)', lifted_headers
+                cleared_ver = test.api('PUT', '/codex-version', {'manual_version': None})
+                assert cleared_ver['source'] == 'builtin', cleared_ver
                 test.check_codex_headers('ws_http_bridge')
                 test.api('DELETE', f'/endpoints/{test.endpoint}')
                 test.endpoint = test.api('POST', f'/providers/{test.provider}/endpoints', {'name': 'oauth-native', 'baseUrl': f'http://127.0.0.1:{mock.server_port}/native/v1'})['id']

@@ -1,3 +1,4 @@
+import AddOutlined from "@mui/icons-material/AddOutlined";
 import CloseOutlined from "@mui/icons-material/CloseOutlined";
 import RefreshCw from "@mui/icons-material/RefreshOutlined";
 import Search from "@mui/icons-material/SearchOutlined";
@@ -18,10 +19,11 @@ import { TableSkeleton } from "./console/TableSkeleton";
 import { usePageHeaderSlot } from "@/App";
 import { formatDisplayedRows } from "@/lib/format";
 import {
+addProviderModels,
 deleteProviderModel,
 loadConsolePreferences,
 loadGatewayModelPolicies,
-loadModelAliases,
+loadModelRoutePolicies,
 loadPrices,
 loadProviderModelInventory,
 updateGatewayModelPolicy,
@@ -106,9 +108,9 @@ export function ModelsPage(props: ModelsPageProps) {
     loadPrices,
     props.refreshKey,
   );
-  const aliases = useRemoteResource(
+  const routePolicies = useRemoteResource(
     props.settings,
-    loadModelAliases,
+    loadModelRoutePolicies,
     props.refreshKey,
   );
   const tab = pathname.endsWith("/prices")
@@ -123,15 +125,15 @@ export function ModelsPage(props: ModelsPageProps) {
     await prices.reload();
     if (message) props.onMessage(message);
   };
-  const refreshAliases = async (message?: string) => {
-    await aliases.reload();
+  const refreshRoutePolicies = async (message?: string) => {
+    await Promise.all([routePolicies.reload(), inventory.reload()]);
     if (message) props.onMessage(message);
   };
   const refresh = () =>
     tab === "prices"
       ? prices.reload()
       : tab === "aliases"
-        ? aliases.reload()
+        ? Promise.all([routePolicies.reload(), inventory.reload()])
         : Promise.all([
             inventory.reload(),
             policies.reload(),
@@ -142,7 +144,7 @@ export function ModelsPage(props: ModelsPageProps) {
     tab === "prices"
       ? prices.loading
       : tab === "aliases"
-        ? aliases.loading
+        ? routePolicies.loading || inventory.loading
         : inventory.loading ||
           policies.loading ||
           preferences.loading ||
@@ -193,7 +195,7 @@ export function ModelsPage(props: ModelsPageProps) {
           />
           <Tab
             value="aliases"
-            label={t("路由与别名")}
+            label={t("路由规则")}
             component={Link}
             to={`/models/aliases${providerQuery}`}
           />
@@ -220,10 +222,11 @@ export function ModelsPage(props: ModelsPageProps) {
         <ModelAliasesPage
           settings={props.settings}
           providers={props.providers}
-          aliases={aliases.data ?? []}
-          loading={aliases.loading}
-          error={aliases.error}
-          onRefresh={refreshAliases}
+          policies={routePolicies.data ?? []}
+          inventory={inventory.data ?? []}
+          loading={routePolicies.loading}
+          error={routePolicies.error}
+          onRefresh={refreshRoutePolicies}
         />
       ) : (
         <ModelInventory
@@ -265,6 +268,7 @@ function ModelInventory(props: InventoryProps) {
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] =
     useState<ProviderModelInventory | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
   const search = params.get("q") ?? "";
   const providerId = params.get("provider_id") ?? "";
   const protocol = ["chat_completions", "responses", "messages"].includes(
@@ -495,6 +499,15 @@ function ModelInventory(props: InventoryProps) {
               </>
             }
           </Box>
+          <Button
+            variant="contained"
+            disabled={props.providers.length === 0}
+            onClick={() => setAddOpen(true)}
+            sx={{ flexShrink: 0 }}
+          >
+            <AddOutlined fontSize="small" />
+            {t("添加模型")}
+          </Button>
         </Box>
       </Stack>
       {error ? (
@@ -778,12 +791,16 @@ function ModelInventory(props: InventoryProps) {
           <Typography color="text.secondary" sx={{ mt: 1 }}>
             {t("尝试放宽筛选条件，或前往上游页同步模型。")}
           </Typography>
-          <Box sx={{ mt: 2 }}>
-            {
-              <Button component={Link} to="/upstreams" variant="outlined">
-                {t("前往上游")}
+          <Box sx={{ mt: 2, display: "flex", justifyContent: "center", gap: 1 }}>
+            <Button component={Link} to="/upstreams" variant="outlined">
+              {t("前往上游")}
+            </Button>
+            {props.providers.length > 0 ? (
+              <Button variant="contained" onClick={() => setAddOpen(true)}>
+                <AddOutlined fontSize="small" />
+                {t("添加模型")}
               </Button>
-            }
+            ) : null}
           </Box>
         </Paper>
       ) : null}
@@ -858,10 +875,27 @@ function ModelInventory(props: InventoryProps) {
             </Alert>
           ) : (
             <Box sx={{ display: "grid", gap: 2 }}>
-              <ModelIdentity
-                id={selected.name}
-                display={selected.inventories[0]?.display}
-              />
+              <Box
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 1.5,
+                  flexWrap: "wrap",
+                }}
+              >
+                <ModelIdentity
+                  id={selected.name}
+                  display={selected.inventories[0]?.display}
+                />
+                <Button
+                  variant="outlined"
+                  component={Link}
+                  to={`/models/aliases?rule=${encodeURIComponent(selected.name)}&prefill=1`}
+                >
+                  {t("配置路由规则")}
+                </Button>
+              </Box>
               <Alert
                 severity={
                   policiesKnown && disabled.has(selected.name)
@@ -942,21 +976,23 @@ function ModelInventory(props: InventoryProps) {
                           />
                         ))}
                       </Box>
-                      <ModelNameForm
-                        key={`${model.id}:${model.alias ?? ""}`}
-                        model={model}
-                        busy={busy}
-                        onSave={(alias) =>
-                          void run(
-                            () =>
-                              updateProviderModel(props.settings, model.id, {
-                                alias,
-                              }),
-                            props.inventory.reload,
-                            "已保存别名。",
-                          )
-                        }
-                      />
+                      {model.alias?.trim() ? (
+                        <ModelNameForm
+                          key={`${model.id}:${model.alias ?? ""}`}
+                          model={model}
+                          busy={busy}
+                          onSave={(alias) =>
+                            void run(
+                              () =>
+                                updateProviderModel(props.settings, model.id, {
+                                  alias,
+                                }),
+                              props.inventory.reload,
+                              "已更新旧版别名。",
+                            )
+                          }
+                        />
+                      ) : null}
                       <Box
                         sx={{
                           display: "flex",
@@ -1186,7 +1222,148 @@ function ModelInventory(props: InventoryProps) {
           </Button>
         </DialogActions>
       </Dialog>
+      <AddProviderModelsDialog
+        key={`${addOpen}:${providerId}`}
+        open={addOpen}
+        settings={props.settings}
+        providers={props.providers}
+        defaultProviderId={providerId}
+        onClose={() => setAddOpen(false)}
+        onAdded={async (message) => {
+          await props.inventory.reload();
+          props.onMessage(message);
+          setAddOpen(false);
+        }}
+      />
     </Box>
+  );
+}
+
+function AddProviderModelsDialog(props: {
+  open: boolean;
+  settings: ConnectionSettings;
+  providers: ProviderWorkspace[];
+  defaultProviderId: string;
+  onClose: () => void;
+  onAdded: (message: string) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const formId = useId();
+  const [selectedProviderId, setSelectedProviderId] = useState(() => {
+    if (
+      props.defaultProviderId &&
+      props.providers.some(
+        (item) => String(item.provider.id) === props.defaultProviderId,
+      )
+    ) {
+      return props.defaultProviderId;
+    }
+    return props.providers.length === 1
+      ? String(props.providers[0].provider.id)
+      : "";
+  });
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const modelNames = [
+    ...new Set(
+      draft
+        .split(/[\s,，]+/)
+        .map((name) => name.trim())
+        .filter(Boolean),
+    ),
+  ];
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy) return;
+    const providerId = Number(selectedProviderId);
+    if (!Number.isSafeInteger(providerId) || providerId <= 0) {
+      setError(t("请选择上游。"));
+      return;
+    }
+    if (modelNames.length === 0) {
+      setError(t("请至少填写一个模型名称。"));
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await addProviderModels(props.settings, providerId, modelNames);
+      const providerName =
+        props.providers.find((item) => item.provider.id === providerId)?.provider
+          .name ?? t("上游 #{{id}}", { id: providerId });
+      await props.onAdded(
+        t("已为 {{provider}} 添加 {{count}} 个模型。", {
+          provider: providerName,
+          count: modelNames.length,
+        }),
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={props.open}
+      onClose={busy ? undefined : props.onClose}
+      aria-label={t("手动添加模型")}
+    >
+      <DialogTitle>{t("手动添加模型")}</DialogTitle>
+      <DialogContent>
+        <Box
+          component="form"
+          id={formId}
+          onSubmit={(event) => void handleSubmit(event)}
+          sx={{ display: "grid", gap: 2, pt: 0.5 }}
+        >
+          {error ? <Alert severity="error">{error}</Alert> : null}
+          <TextField
+            select
+            required
+            label={t("上游")}
+            value={selectedProviderId}
+            disabled={busy}
+            onChange={(event) => setSelectedProviderId(event.target.value)}
+          >
+            {props.providers.map(({ provider }) => (
+              <MenuItem key={provider.id} value={String(provider.id)}>
+                {provider.name}
+              </MenuItem>
+            ))}
+          </TextField>
+          <TextField
+            required
+            label={t("模型名称（逗号或空格分隔）")}
+            placeholder={t("例如 gpt-6.3-astra")}
+            value={draft}
+            disabled={busy}
+            onChange={(event) => setDraft(event.target.value)}
+            helperText={t(
+              "用于补充上游未通过同步返回的模型；添加后立即出现在模型列表中，不影响账号模型限制。",
+            )}
+          />
+        </Box>
+      </DialogContent>
+      <DialogActions>
+        <Button variant="outlined" disabled={busy} onClick={props.onClose}>
+          {t("取消")}
+        </Button>
+        <Button
+          variant="contained"
+          type="submit"
+          form={formId}
+          loading={busy}
+          disabled={busy || !selectedProviderId || modelNames.length === 0}
+        >
+          {t("添加")}
+        </Button>
+      </DialogActions>
+    </Dialog>
   );
 }
 
@@ -1216,9 +1393,10 @@ function ModelNameForm({
           id={fieldId}
           name="alias"
           defaultValue={model.alias ?? ""}
-          placeholder={t("无别名")}
+          placeholder={t("留空以清除旧版别名")}
           disabled={busy}
-          label={t("显示名称")}
+          label={t("旧版单上游别名")}
+          helperText={t("建议改用「路由规则」统一管理别名；留空保存即可清除。")}
         />
       </FormControl>
       <Button loading={Boolean(busy)} type="submit" disabled={busy}>

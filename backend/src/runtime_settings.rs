@@ -12,6 +12,7 @@ use crate::selector::EndpointSelectorStrategy;
 #[derive(Clone, Debug)]
 pub struct RuntimeSettingsSnapshot {
     pub price_sync: crate::price_sync::SyncConfig,
+    pub codex_client_version: crate::codex_version::CodexClientVersionConfig,
     pub inject_include_usage: bool,
     pub encrypted_content_recovery: bool,
     pub endpoint_selector_strategy: EndpointSelectorStrategy,
@@ -25,6 +26,7 @@ impl RuntimeSettingsSnapshot {
     pub fn from_config(config: &Config) -> Self {
         Self {
             price_sync: crate::price_sync::SyncConfig::from_env(),
+            codex_client_version: crate::codex_version::CodexClientVersionConfig::from_env(),
             inject_include_usage: config.inject_include_usage,
             encrypted_content_recovery: false,
             endpoint_selector_strategy: config.endpoint_selector_strategy,
@@ -33,6 +35,14 @@ impl RuntimeSettingsSnapshot {
             request_log_retention_days: config.request_log_retention_days,
             stats_daily_retention_days: config.stats_daily_retention_days,
         }
+    }
+
+    fn apply_persisted_value(&mut self, key: &str, value: &Value) -> Result<(), String> {
+        if key == crate::codex_version::RUNTIME_SETTING_KEY {
+            self.codex_client_version = crate::codex_version::load_persisted_config(value)?;
+            return Ok(());
+        }
+        self.apply_value(key, value)
     }
 
     fn apply_value(&mut self, key: &str, value: &Value) -> Result<(), String> {
@@ -47,6 +57,12 @@ impl RuntimeSettingsSnapshot {
                     serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
                 config.validate()?;
                 self.price_sync = config;
+            }
+            "codex_client_version" => {
+                crate::codex_version::apply_admin_setting_value(
+                    &mut self.codex_client_version,
+                    value,
+                )?;
             }
             "inject_include_usage" => {
                 self.inject_include_usage = value
@@ -123,6 +139,13 @@ const SPECS: &[RuntimeSettingSpec] = &[
         requires_restart: false,
     },
     RuntimeSettingSpec {
+        key: crate::codex_version::RUNTIME_SETTING_KEY,
+        group: "codex",
+        label: "Codex 客户端版本",
+        editable: true,
+        requires_restart: false,
+    },
+    RuntimeSettingSpec {
         key: "inject_include_usage",
         group: "routing",
         label: "返回用量",
@@ -191,7 +214,7 @@ impl RuntimeSettings {
         {
             let value: Value = serde_json::from_str(&row.value_json)
                 .map_err(|e| format!("invalid runtime setting {}: {e}", row.key))?;
-            current.apply_value(&row.key, &value)?;
+            current.apply_persisted_value(&row.key, &value)?;
         }
         Ok(Self {
             defaults,
@@ -201,6 +224,40 @@ impl RuntimeSettings {
 
     pub fn replace_price_sync(&self, config: crate::price_sync::SyncConfig) {
         self.current.write().price_sync = config;
+    }
+
+    pub fn codex_client_version(&self) -> String {
+        self.current.read().codex_client_version.effective_version()
+    }
+
+    pub fn codex_client_version_config(&self) -> crate::codex_version::CodexClientVersionConfig {
+        self.current.read().codex_client_version.clone()
+    }
+
+    pub fn replace_codex_client_version(
+        &self,
+        config: crate::codex_version::CodexClientVersionConfig,
+    ) {
+        self.current.write().codex_client_version = config;
+    }
+
+    pub async fn save_codex_client_version(
+        &self,
+        db: &Database,
+        config: crate::codex_version::CodexClientVersionConfig,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let normalized = config.normalized()?;
+        let value_json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+        db.upsert_runtime_setting(
+            crate::codex_version::RUNTIME_SETTING_KEY,
+            &value_json,
+            now_ms,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.current.write().codex_client_version = normalized;
+        Ok(())
     }
 
     pub fn snapshot(&self) -> RuntimeSettingsSnapshot {
@@ -221,7 +278,11 @@ impl RuntimeSettings {
 
         let mut next = self.snapshot();
         next.apply_value(key, &value)?;
-        let value_json = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+        let value_json = if key == crate::codex_version::RUNTIME_SETTING_KEY {
+            serde_json::to_string(&next.codex_client_version).map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_string(&value).map_err(|e| e.to_string())?
+        };
         db.upsert_runtime_setting(key, &value_json, now_ms)
             .await
             .map_err(|e| e.to_string())?;
@@ -268,6 +329,7 @@ fn value_for(key: &str, settings: &RuntimeSettingsSnapshot, config: &Config) -> 
     match key {
         "encrypted_content_recovery" => Value::Bool(settings.encrypted_content_recovery),
         "price_sync" => serde_json::json!(settings.price_sync),
+        "codex_client_version" => serde_json::json!(settings.codex_client_version.view()),
         "inject_include_usage" => Value::Bool(settings.inject_include_usage),
         "endpoint_selector_strategy" => {
             Value::String(format!("{:?}", settings.endpoint_selector_strategy).to_ascii_lowercase())

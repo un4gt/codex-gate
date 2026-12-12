@@ -6,6 +6,7 @@ mod cache;
 mod codex_catalog;
 mod codex_oauth;
 mod codex_oauth_callback;
+mod codex_version;
 mod config;
 mod crypto;
 mod db;
@@ -327,6 +328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
 
     price_sync::spawn(state.clone());
+    codex_version::spawn(state.clone());
     notification::spawn(state.clone(), notification_rx);
     codex_oauth_callback::spawn(state.clone());
 

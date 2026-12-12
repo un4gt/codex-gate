@@ -214,7 +214,13 @@ impl Database {
                 let mut query = QueryBuilder::<$db>::new(route_query);
                 let data: String = query.build_query_scalar().fetch_one(&mut *tx).await?;
                 let mut policy: super::upstream_config::RoutePolicy = serde_json::from_str(&data).map_err(|e|DbError::new(e.to_string()))?;
-                policy.targets.push(super::upstream_config::RouteTarget { provider_id:id, priority:p.priority, weight:p.weight });
+                policy.targets.push(super::upstream_config::RouteTarget {
+                    provider_id: id,
+                    upstream_model: None,
+                    enabled: true,
+                    priority: p.priority,
+                    weight: p.weight,
+                });
                 if bundle.legacy_route_weighted { policy.mode="weighted".into(); }
                 let data=serde_json::to_string(&policy).map_err(|e|DbError::new(e.to_string()))?;
                 let mut query=QueryBuilder::<$db>::new("UPDATE model_route_policies SET data_json=");

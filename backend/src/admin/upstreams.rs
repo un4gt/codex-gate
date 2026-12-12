@@ -1,5 +1,7 @@
 use super::*;
-use crate::db::upstream_config::RoutePolicy;
+use crate::db::upstream_config::{
+    RoutePolicy, RoutePolicySaveOutcome, RouteTarget, normalize_target_upstream_model,
+};
 
 pub(super) async fn log_endpoints(state: SharedState) -> HttpResponse {
     let snapshot = match state
@@ -216,14 +218,11 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
                 Ok(v) => v,
                 Err(e) => return *e,
             };
-        if body.model_name.trim().is_empty() || body.model_name == "*" {
+        let model_name = body.model_name.trim();
+        if model_name.is_empty() || model_name == "*" {
             return http::json_error(StatusCode::BAD_REQUEST, "default route cannot be removed");
         }
-        return match state
-            .db
-            .adapt_legacy_route(&body.model_name, false, &[])
-            .await
-        {
+        return match state.db.delete_route_policy(model_name).await {
             Ok(()) => {
                 state.caches.upstream.invalidate();
                 state.affinity.clear();
@@ -232,24 +231,65 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
             Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
     }
-    let (_, policy, _) =
-        match http::read_json_limited::<RoutePolicy>(req, state.config.max_request_bytes).await {
+    fn default_enabled() -> bool {
+        true
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SaveRoutePolicyReq {
+        #[serde(default)]
+        previous_model_name: Option<String>,
+        #[serde(default)]
+        create_only: bool,
+        model_name: String,
+        #[serde(default = "default_enabled")]
+        enabled: bool,
+        mode: String,
+        sticky: bool,
+        failover: bool,
+        targets: Vec<RouteTarget>,
+    }
+    let (_, req_body, _) =
+        match http::read_json_limited::<SaveRoutePolicyReq>(req, state.config.max_request_bytes)
+            .await
+        {
             Ok(v) => v,
             Err(e) => return *e,
         };
-    if policy.model_name.trim().is_empty()
-        || !matches!(policy.mode.as_str(), "ordered" | "weighted")
-        || policy
+    let model_name = req_body.model_name.trim().to_string();
+    let previous_model_name = req_body
+        .previous_model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    if previous_model_name.as_deref() == Some("*") && model_name != "*" {
+        return http::json_error(StatusCode::BAD_REQUEST, "default route cannot be renamed");
+    }
+    if model_name == "*"
+        && (!req_body.enabled
+            || req_body.targets.iter().any(|t| {
+                t.upstream_model
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty())
+            }))
+    {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid default route policy");
+    }
+    if model_name.is_empty()
+        || !matches!(req_body.mode.as_str(), "ordered" | "weighted")
+        || (model_name != "*" && req_body.targets.is_empty())
+        || req_body
             .targets
             .iter()
             .any(|t| t.priority < 0 || t.weight < 1)
-        || policy
+        || req_body
             .targets
             .iter()
             .map(|t| t.provider_id)
             .collect::<std::collections::HashSet<_>>()
             .len()
-            != policy.targets.len()
+            != req_body.targets.len()
     {
         return http::json_error(StatusCode::BAD_REQUEST, "invalid model route policy");
     }
@@ -257,19 +297,58 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
         Ok(p) => p,
         Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    if policy
+    if req_body
         .targets
         .iter()
         .any(|t| !providers.iter().any(|p| p.id == t.provider_id))
     {
         return http::json_error(StatusCode::BAD_REQUEST, "unknown upstream");
     }
-    match state.db.save_route_policy(&policy).await {
-        Ok(()) => {
+    let targets = req_body
+        .targets
+        .into_iter()
+        .map(|target| RouteTarget {
+            provider_id: target.provider_id,
+            upstream_model: if model_name == "*" {
+                None
+            } else {
+                normalize_target_upstream_model(&model_name, target.upstream_model.as_deref())
+            },
+            enabled: if model_name == "*" {
+                true
+            } else {
+                target.enabled
+            },
+            priority: target.priority,
+            weight: target.weight,
+        })
+        .collect();
+    let policy = RoutePolicy {
+        model_name,
+        enabled: req_body.enabled,
+        mode: req_body.mode,
+        sticky: req_body.sticky,
+        failover: req_body.failover,
+        targets,
+    };
+    match state
+        .db
+        .save_route_policy_atomic(
+            &policy,
+            previous_model_name.as_deref(),
+            req_body.create_only,
+        )
+        .await
+    {
+        Ok(RoutePolicySaveOutcome::Saved) => {
             state.caches.upstream.invalidate();
             state.affinity.clear();
             http::json(StatusCode::OK, &policy)
         }
+        Ok(RoutePolicySaveOutcome::Conflict) => http::json_error(
+            StatusCode::CONFLICT,
+            "a routing rule for this model name already exists",
+        ),
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

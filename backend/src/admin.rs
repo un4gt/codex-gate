@@ -176,6 +176,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
     if path == "/api/v1/price-sync" || path.starts_with("/api/v1/price-sync/") {
         return crate::price_sync::handle(req, state).await;
     }
+    if path == "/api/v1/codex-version" || path.starts_with("/api/v1/codex-version/") {
+        return crate::codex_version::handle(req, state).await;
+    }
     match (method, path) {
         (Method::GET, "/api/v1/ping") => return http::text(StatusCode::OK, "pong\n"),
 
@@ -276,6 +279,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
         }
         if req.method() == Method::POST && path.ends_with("/models/sync") {
             return sync_provider_models(req, state).await;
+        }
+        if req.method() == Method::POST && path.ends_with("/models") {
+            return add_provider_models(req, state).await;
         }
     }
     if path.starts_with("/api/v1/codex-oauth/sessions/") {
@@ -822,7 +828,8 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
 
     if provider.provider_type == crate::codex_oauth::PROVIDER_TYPE {
         let mut last_error = None;
-        let mut synced_models = None;
+        let mut succeeded = false;
+        let mut merged_models = std::collections::BTreeSet::new();
         for key in &ranked_keys {
             if !snap.codex_oauth_by_key.get(&key.id).is_some_and(|account| {
                 account.auth_status == crate::codex_oauth::AUTH_STATUS_ACTIVE
@@ -831,13 +838,13 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
             }
             match state.codex_oauth.fetch_models(&state, key.id).await {
                 Ok(models) => {
-                    synced_models = Some(models);
-                    break;
+                    succeeded = true;
+                    merged_models.extend(models);
                 }
                 Err(error) => last_error = Some(error),
             }
         }
-        let Some(models) = synced_models else {
+        if !succeeded {
             return last_error.map_or_else(
                 || {
                     http::json_error(
@@ -847,7 +854,8 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
                 },
                 codex_oauth_error_response,
             );
-        };
+        }
+        let models = merged_models.into_iter().collect::<Vec<_>>();
         if let Err(error) = state
             .db
             .upsert_provider_models(provider_id, &models, util::now_ms())
@@ -897,6 +905,54 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
 
     state.caches.upstream.invalidate();
 
+    match state.db.list_provider_models_by_provider(provider_id).await {
+        Ok(items) => http::json(StatusCode::OK, &items),
+        Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn add_provider_models(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let path = req.uri().path();
+    let Some(provider_id) = parse_provider_id_with_suffix(path, "/models") else {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid provider id");
+    };
+
+    let (_, body, _raw) =
+        match http::read_json_limited::<AddKeyModelsReq>(req, state.config.max_request_bytes).await
+        {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+
+    let mut models = body
+        .models
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return http::json_error(StatusCode::BAD_REQUEST, "models is empty");
+    }
+
+    let providers = match state.db.list_upstream_providers().await {
+        Ok(items) => items,
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !providers.iter().any(|provider| provider.id == provider_id) {
+        return http::json_error(StatusCode::NOT_FOUND, "provider not found");
+    }
+
+    if let Err(e) = state
+        .db
+        .add_provider_models(provider_id, &models, util::now_ms())
+        .await
+    {
+        return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    state.caches.upstream.invalidate();
     match state.db.list_provider_models_by_provider(provider_id).await {
         Ok(items) => http::json(StatusCode::OK, &items),
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1052,9 +1108,17 @@ async fn sync_key_models(req: Request<Incoming>, state: SharedState) -> HttpResp
             Ok(models) => models,
             Err(error) => return codex_oauth_error_response(error),
         };
+        let now_ms = util::now_ms();
         if let Err(error) = state
             .db
-            .upsert_upstream_key_models(upstream_key_id, &models, util::now_ms())
+            .upsert_upstream_key_models(upstream_key_id, &models, now_ms)
+            .await
+        {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+        if let Err(error) = state
+            .db
+            .add_provider_models(provider_id, &models, now_ms)
             .await
         {
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
@@ -1092,9 +1156,17 @@ async fn sync_key_models(req: Request<Incoming>, state: SharedState) -> HttpResp
             Err(response) => return *response,
         };
 
+    let now_ms = util::now_ms();
     if let Err(e) = state
         .db
-        .upsert_upstream_key_models(upstream_key_id, &models, util::now_ms())
+        .upsert_upstream_key_models(upstream_key_id, &models, now_ms)
+        .await
+    {
+        return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = state
+        .db
+        .add_provider_models(provider_id, &models, now_ms)
         .await
     {
         return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -1142,9 +1214,23 @@ async fn add_key_models(req: Request<Incoming>, state: SharedState) -> HttpRespo
         return http::json_error(StatusCode::BAD_REQUEST, "models is empty");
     }
 
+    let provider_id = match state.db.upstream_key_provider_id(upstream_key_id).await {
+        Ok(Some(provider_id)) => provider_id,
+        Ok(None) => return http::json_error(StatusCode::NOT_FOUND, "key not found"),
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let now_ms = util::now_ms();
     if let Err(e) = state
         .db
-        .upsert_upstream_key_models(upstream_key_id, &models, util::now_ms())
+        .upsert_upstream_key_models(upstream_key_id, &models, now_ms)
+        .await
+    {
+        return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = state
+        .db
+        .add_provider_models(provider_id, &models, now_ms)
         .await
     {
         return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -1267,7 +1353,11 @@ async fn create_model_alias(req: Request<Incoming>, state: SharedState) -> HttpR
         .await
     {
         Ok(id) => {
+            if let Err(e) = state.db.sync_model_alias_to_route_policy(id, None).await {
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
             state.caches.upstream.invalidate();
+            state.affinity.clear();
             http::json(StatusCode::OK, &serde_json::json!({ "id": id }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1300,6 +1390,7 @@ async fn patch_model_alias(req: Request<Incoming>, state: SharedState) -> HttpRe
     let Some(current) = aliases.into_iter().find(|item| item.id == alias_id) else {
         return http::json_error(StatusCode::NOT_FOUND, "alias not found");
     };
+    let previous_name = current.name.clone();
     let name = patch.name.unwrap_or(current.name).trim().to_string();
     if name.is_empty() {
         return http::json_error(StatusCode::BAD_REQUEST, "name is empty");
@@ -1315,7 +1406,16 @@ async fn patch_model_alias(req: Request<Incoming>, state: SharedState) -> HttpRe
         .await
     {
         Ok(()) => {
+            let prev = (previous_name != name).then_some(previous_name.as_str());
+            if let Err(e) = state
+                .db
+                .sync_model_alias_to_route_policy(alias_id, prev)
+                .await
+            {
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
             state.caches.upstream.invalidate();
+            state.affinity.clear();
             http::json(StatusCode::OK, &serde_json::json!({ "ok": true }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1327,9 +1427,23 @@ async fn delete_model_alias(req: Request<Incoming>, state: SharedState) -> HttpR
     let Some(alias_id) = parse_id_suffix(path, "/api/v1/model-aliases/") else {
         return http::json_error(StatusCode::BAD_REQUEST, "invalid alias id");
     };
+    let alias_name = match state.db.list_model_aliases().await {
+        Ok(items) => items
+            .into_iter()
+            .find(|item| item.id == alias_id)
+            .map(|item| item.name),
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     match state.db.delete_model_alias(alias_id).await {
         Ok(()) => {
+            if let Some(name) = alias_name
+                && name != "*"
+                && let Err(e) = state.db.delete_route_policy(&name).await
+            {
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
             state.caches.upstream.invalidate();
+            state.affinity.clear();
             http::empty(StatusCode::NO_CONTENT)
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1391,7 +1505,15 @@ async fn create_model_alias_target(req: Request<Incoming>, state: SharedState) -
         .await
     {
         Ok(id) => {
+            if let Err(e) = state
+                .db
+                .sync_model_alias_to_route_policy(alias_id, None)
+                .await
+            {
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
             state.caches.upstream.invalidate();
+            state.affinity.clear();
             http::json(StatusCode::OK, &serde_json::json!({ "id": id }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1436,6 +1558,7 @@ async fn patch_model_alias_target(req: Request<Incoming>, state: SharedState) ->
     if upstream_model.is_empty() {
         return http::json_error(StatusCode::BAD_REQUEST, "upstream_model is empty");
     }
+    let alias_id = current.alias_id;
     match state
         .db
         .update_model_alias_target(
@@ -1450,7 +1573,15 @@ async fn patch_model_alias_target(req: Request<Incoming>, state: SharedState) ->
         .await
     {
         Ok(()) => {
+            if let Err(e) = state
+                .db
+                .sync_model_alias_to_route_policy(alias_id, None)
+                .await
+            {
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
             state.caches.upstream.invalidate();
+            state.affinity.clear();
             http::json(StatusCode::OK, &serde_json::json!({ "ok": true }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1462,9 +1593,25 @@ async fn delete_model_alias_target(req: Request<Incoming>, state: SharedState) -
     let Some(target_id) = parse_id_suffix(path, "/api/v1/model-alias-targets/") else {
         return http::json_error(StatusCode::BAD_REQUEST, "invalid target id");
     };
+    let alias_id = match state.db.list_model_alias_targets(None).await {
+        Ok(items) => items
+            .into_iter()
+            .find(|target| target.id == target_id)
+            .map(|target| target.alias_id),
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     match state.db.delete_model_alias_target(target_id).await {
         Ok(()) => {
+            if let Some(alias_id) = alias_id
+                && let Err(e) = state
+                    .db
+                    .sync_model_alias_to_route_policy(alias_id, None)
+                    .await
+            {
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
             state.caches.upstream.invalidate();
+            state.affinity.clear();
             http::empty(StatusCode::NO_CONTENT)
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

@@ -71,11 +71,12 @@ pub(crate) fn account(
                 .provider_models_by_provider
                 .get(&provider.id)
                 .is_none_or(|models| models.get(name).is_some_and(|model| model.is_active()))
-            && snap.routes_by_model.get(name).is_none_or(|route| {
-                !route.enabled
-                    || route.provider_ids.is_empty()
-                    || route.provider_ids.contains(&provider.id)
-            })
+            && (!snap.route_policies.is_empty()
+                || snap.routes_by_model.get(name).is_none_or(|route| {
+                    !route.enabled
+                        || route.provider_ids.is_empty()
+                        || route.provider_ids.contains(&provider.id)
+                }))
     };
     let model_available = match model {
         Some(name) => allows(name),

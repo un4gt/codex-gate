@@ -72,7 +72,7 @@ export function UpstreamKeyModels(props: {
     <Box sx={{ display: "grid", gap: 2, minWidth: 0 }}>
       <Alert severity="info">
         {t(
-          "未配置时允许所有符合上游规则的模型；配置后只允许列表中启用的模型。删除全部条目会恢复不限。",
+          "未配置时允许所有符合上游规则的模型；配置后此账号将仅允许列表中启用的模型，并自动同步加入所属上游的模型列表。删除全部条目可解除限制。如果只想手动补充模型而不限制账号，请前往「模型列表」添加。",
         )}
       </Alert>
       {error ? <Alert severity="error">{error}</Alert> : null}

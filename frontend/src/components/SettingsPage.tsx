@@ -2,7 +2,10 @@ import DarkModeOutlined from "@mui/icons-material/DarkModeOutlined";
 import ExpandMoreOutlined from "@mui/icons-material/ExpandMoreOutlined";
 import LightModeOutlined from "@mui/icons-material/LightModeOutlined";
 import SettingsBrightnessOutlined from "@mui/icons-material/SettingsBrightnessOutlined";
+import SyncOutlined from "@mui/icons-material/SyncOutlined";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import Stack from "@mui/material/Stack";
+import Switch from "@mui/material/Switch";
 import { useColorScheme } from "@mui/material/styles";
 import { LocaleSwitch } from "@/components/LocaleSwitch";
 import Accordion from "@mui/material/Accordion";
@@ -10,7 +13,7 @@ import AccordionDetails from "@mui/material/AccordionDetails";
 import AccordionSummary from "@mui/material/AccordionSummary";
 import Alert from "@mui/material/Alert";
 import Chip from "@mui/material/Chip";
-import { useState,type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { useI18n } from "@/lib/i18n";
 import Box from "@mui/material/Box";
@@ -22,19 +25,25 @@ import FormControl from "@mui/material/FormControl";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import { Link } from "react-router";
-import { updateRuntimeSetting } from "../lib/api";
 import {
-formatBytes,
-formatCommitShort,
-formatMs,
-formatVersionLabel,
+  syncCodexClientVersion,
+  updateCodexClientVersion,
+  updateRuntimeSetting,
+} from "../lib/api";
+import {
+  formatBytes,
+  formatCommitShort,
+  formatDateTime,
+  formatMs,
+  formatVersionLabel,
 } from "../lib/format";
 import type {
-ConnectionSettings,
-RuntimeEnvPreviewResponse,
-RuntimeSettingView,
-RuntimeSettingsResponse,
-SystemConfigResponse,
+  CodexClientVersionStatus,
+  ConnectionSettings,
+  RuntimeEnvPreviewResponse,
+  RuntimeSettingView,
+  RuntimeSettingsResponse,
+  SystemConfigResponse,
 } from "../lib/types";
 interface SettingsPageProps {
   settings: ConnectionSettings;
@@ -57,6 +66,41 @@ type SectionKey =
 function readString(formData: FormData, key: string) {
   return String(formData.get(key) ?? "").trim();
 }
+function parseCodexClientVersionStatus(
+  value: RuntimeSettingView["value"] | undefined,
+): CodexClientVersionStatus | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.effective_version !== "string" ||
+    typeof record.builtin_version !== "string" ||
+    typeof record.auto_sync !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    effective_version: record.effective_version,
+    source: typeof record.source === "string" ? record.source : "builtin",
+    builtin_version: record.builtin_version,
+    auto_sync: record.auto_sync,
+    manual_version:
+      typeof record.manual_version === "string" ? record.manual_version : null,
+    synced_version:
+      typeof record.synced_version === "string" ? record.synced_version : null,
+    synced_at_ms:
+      typeof record.synced_at_ms === "number" ? record.synced_at_ms : null,
+    last_attempt_at_ms:
+      typeof record.last_attempt_at_ms === "number"
+        ? record.last_attempt_at_ms
+        : null,
+    last_error:
+      typeof record.last_error === "string" ? record.last_error : null,
+    sync_interval_secs:
+      typeof record.sync_interval_secs === "number"
+        ? record.sync_interval_secs
+        : 21600,
+  };
+}
 export function SettingsPage(props: SettingsPageProps) {
   const { t } = useI18n();
   const [openSection, setOpenSection] = useState<SectionKey | null>("basic");
@@ -67,6 +111,11 @@ export function SettingsPage(props: SettingsPageProps) {
     key: string;
     message: string;
   } | null>(null);
+  const codexVersionStatus = parseCodexClientVersionStatus(
+    props.runtimeSettings?.settings.find(
+      (setting) => setting.key === "codex_client_version",
+    )?.value,
+  );
   const toggleSection = (key: SectionKey) =>
     setOpenSection((current) => (current === key ? null : key));
   const submitRuntimeSetting = async (
@@ -433,6 +482,15 @@ export function SettingsPage(props: SettingsPageProps) {
         </CardContent>
       </Card>
 
+      {codexVersionStatus ? (
+        <CodexClientVersionCard
+          settings={props.settings}
+          status={codexVersionStatus}
+          onRefresh={props.onRefresh}
+          onMessage={props.onMessage}
+        />
+      ) : null}
+
       <Accordion
         expanded={openSection === "basic"}
         onChange={() => toggleSection("basic")}
@@ -678,6 +736,7 @@ export function SettingsPage(props: SettingsPageProps) {
                             (setting) =>
                               setting.group !== "beta" &&
                               setting.key !== "price_sync" &&
+                              setting.key !== "codex_client_version" &&
                               setting.key !== "endpoint_selector_strategy",
                           )
                           .map(renderRuntimeSetting)}
@@ -1460,6 +1519,207 @@ export function SettingsPage(props: SettingsPageProps) {
         </AccordionDetails>
       </Accordion>
     </Box>
+  );
+}
+
+function CodexClientVersionCard(props: {
+  settings: ConnectionSettings;
+  status: CodexClientVersionStatus;
+  onRefresh: (successMessage?: string) => Promise<void>;
+  onMessage: (message: string) => void;
+}) {
+  const { t } = useI18n();
+  const [autoSync, setAutoSync] = useState(props.status.auto_sync);
+  const [manualVersion, setManualVersion] = useState(
+    props.status.manual_version ?? "",
+  );
+  const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAutoSync(props.status.auto_sync);
+    setManualVersion(props.status.manual_version ?? "");
+  }, [props.status.auto_sync, props.status.manual_version]);
+
+  const sourceLabel =
+    props.status.source === "manual"
+      ? t("手动指定")
+      : props.status.source === "synced"
+        ? t("自动同步")
+        : t("内置默认");
+
+  const handleSave = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (saving || syncing) return;
+    setActionError(null);
+    if (!props.settings.adminToken.trim()) {
+      props.onMessage(t("请先填写管理员口令。"));
+      return;
+    }
+    setSaving(true);
+    try {
+      const trimmed = manualVersion.trim();
+      const updated = await updateCodexClientVersion(props.settings, {
+        auto_sync: autoSync,
+        manual_version: trimmed ? trimmed : null,
+      });
+      await props.onRefresh(
+        t("Codex 客户端版本已更新（当前生效 {{version}}）。", {
+          version: updated.effective_version,
+        }),
+      );
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : t("更新 Codex 客户端版本失败。");
+      setActionError(message);
+      props.onMessage(message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSync = async () => {
+    if (saving || syncing) return;
+    setActionError(null);
+    if (!props.settings.adminToken.trim()) {
+      props.onMessage(t("请先填写管理员口令。"));
+      return;
+    }
+    setSyncing(true);
+    try {
+      const updated = await syncCodexClientVersion(props.settings);
+      await props.onRefresh(
+        t("已同步 Codex 客户端版本：{{version}}。", {
+          version: updated.synced_version ?? updated.effective_version,
+        }),
+      );
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : t("同步 Codex 客户端版本失败。");
+      setActionError(message);
+      props.onMessage(message);
+      await props.onRefresh();
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  return (
+    <Card>
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 1.5,
+          px: 2,
+          pt: 2,
+          pb: 1,
+        }}
+      >
+        <Typography component="div" sx={{ fontSize: 14, fontWeight: 600 }}>
+          {t("Codex 客户端版本")}
+        </Typography>
+        <Chip
+          size="small"
+          color={props.status.source === "builtin" ? "default" : "success"}
+          label={t("生效 {{version}} · {{source}}", {
+            version: props.status.effective_version,
+            source: sourceLabel,
+          })}
+        />
+      </Box>
+      <CardContent sx={{ pt: 0.5 }}>
+        <Box
+          component="form"
+          onSubmit={(event) => void handleSave(event)}
+          sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}
+        >
+          <Typography variant="body2" color="text.secondary">
+            {t(
+              "用于拉取 Codex OAuth 模型列表与兜底客户端请求头；低于此版本的官方客户端也会自动抬升。",
+            )}
+          </Typography>
+          <Stack
+            direction="row"
+            useFlexGap
+            spacing={2}
+            sx={{ flexWrap: "wrap", color: "text.secondary" }}
+          >
+            <Typography variant="caption" color="text.secondary">
+              {t("已同步版本")}：{props.status.synced_version ?? "—"}
+            </Typography>
+            <Typography variant="caption" color="text.secondary">
+              {t("内置保底")}：{props.status.builtin_version}
+            </Typography>
+            <Typography variant="caption" color="text.secondary">
+              {t("上次同步")}：
+              {props.status.synced_at_ms
+                ? formatDateTime(props.status.synced_at_ms)
+                : t("尚未同步")}
+            </Typography>
+          </Stack>
+          {actionError ? <Alert severity="error">{actionError}</Alert> : null}
+          {!actionError && props.status.last_error ? (
+            <Alert severity="warning">
+              {t("最近同步失败：{{error}}", { error: props.status.last_error })}
+            </Alert>
+          ) : null}
+          <FormControlLabel
+            control={
+              <Switch
+                checked={autoSync}
+                onChange={(_, checked) => setAutoSync(checked)}
+                disabled={saving || syncing}
+              />
+            }
+            label={t("每 6 小时自动同步 openai/codex 最新稳定版")}
+          />
+          <TextField
+            size="small"
+            fullWidth
+            label={t("手动指定版本（留空则自动跟随）")}
+            placeholder={t("例如 0.177.3")}
+            value={manualVersion}
+            onChange={(event) => setManualVersion(event.target.value)}
+            disabled={saving || syncing}
+          />
+          <Box
+            sx={{
+              display: "flex",
+              justifyContent: "flex-end",
+              flexWrap: "wrap",
+              gap: 1,
+              borderTop: 1,
+              borderColor: "divider",
+              pt: 1.5,
+            }}
+          >
+            <Button
+              type="button"
+              variant="outlined"
+              size="small"
+              startIcon={<SyncOutlined fontSize="small" />}
+              disabled={saving}
+              loading={syncing}
+              onClick={() => void handleSync()}
+            >
+              {t("立即同步")}
+            </Button>
+            <Button
+              type="submit"
+              size="small"
+              disabled={syncing}
+              loading={saving}
+            >
+              {t("保存")}
+            </Button>
+          </Box>
+        </Box>
+      </CardContent>
+    </Card>
   );
 }
 

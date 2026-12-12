@@ -1313,7 +1313,8 @@ async fn connect_upstream_ws_once(
         });
     let mut headers = build_upstream_ws_headers(&ctx.request_headers, upstream_secret);
     if let Some(auth) = prepared_codex_auth.as_ref() {
-        crate::codex_oauth::apply_codex_headers(&mut headers, auth);
+        let codex_version = ctx.state.runtime_settings.codex_client_version();
+        crate::codex_oauth::apply_codex_headers(&mut headers, auth, &codex_version);
     }
     if let Err(error) = resolved.provider.request_overrides.apply_headers(
         &mut headers,
@@ -1357,7 +1358,8 @@ async fn connect_upstream_ws_once(
     {
         let mut retry_headers =
             build_upstream_ws_headers(&ctx.request_headers, &refreshed.access_token);
-        crate::codex_oauth::apply_codex_headers(&mut retry_headers, &refreshed);
+        let codex_version = ctx.state.runtime_settings.codex_client_version();
+        crate::codex_oauth::apply_codex_headers(&mut retry_headers, &refreshed, &codex_version);
         if let Err(error) = resolved.provider.request_overrides.apply_headers(
             &mut retry_headers,
             ApiFormat::Responses,
@@ -2215,7 +2217,8 @@ where
     let mut headers =
         build_upstream_http_bridge_headers(&ctx.request_headers, upstream_secret, body.len());
     if let Some(auth) = prepared_codex_auth.as_ref() {
-        crate::codex_oauth::apply_codex_headers(&mut headers, auth);
+        let codex_version = ctx.state.runtime_settings.codex_client_version();
+        crate::codex_oauth::apply_codex_headers(&mut headers, auth, &codex_version);
     }
     if let Err(error) = resolved.provider.request_overrides.apply_headers(
         &mut headers,
@@ -2283,7 +2286,8 @@ where
             &refreshed.access_token,
             body.len(),
         );
-        crate::codex_oauth::apply_codex_headers(&mut retry_headers, &refreshed);
+        let codex_version = ctx.state.runtime_settings.codex_client_version();
+        crate::codex_oauth::apply_codex_headers(&mut retry_headers, &refreshed, &codex_version);
         if let Err(error) = resolved.provider.request_overrides.apply_headers(
             &mut retry_headers,
             ApiFormat::Responses,
@@ -3290,6 +3294,7 @@ mod tests {
                     account_id: "selected-account".into(),
                     installation_id: "00000000-0000-4000-8000-000000000001".into(),
                 },
+                "0.163.0",
             );
             for (name, value) in expected {
                 assert_eq!(headers[name], value, "{name}");

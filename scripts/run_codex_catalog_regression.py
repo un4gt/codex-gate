@@ -141,7 +141,12 @@ class CatalogRegression(Regression):
         self.api('DELETE', f'/key-models/{key_model}')
         self.api('PUT', '/model-route-policies', {'model_name': MODEL, 'mode': 'ordered', 'sticky': True, 'failover': True,
                  'targets': [{'provider_id': private, 'priority': 1, 'weight': 1}]})
-        assert set(self.catalog()) == {UNKNOWN}
+        assert set(self.catalog()) == {UNKNOWN, ALIAS, MIXED}
+        self.api('PUT', '/model-route-policies', {'model_name': ALIAS, 'mode': 'ordered', 'sticky': True, 'failover': True,
+                 'targets': [{'provider_id': private, 'upstream_model': MODEL, 'priority': 1, 'weight': 1}]})
+        assert set(self.catalog()) == {UNKNOWN, MIXED}
+        self.api('PUT', '/model-route-policies', {'model_name': ALIAS, 'mode': 'ordered', 'sticky': True, 'failover': True,
+                 'targets': [{'provider_id': self.provider, 'upstream_model': MODEL, 'priority': 1, 'weight': 1}]})
         self.api('DELETE', '/model-route-policies', {'model_name': MODEL})
 
         # OAuth account validity is evaluated using synthetic encrypted credentials.

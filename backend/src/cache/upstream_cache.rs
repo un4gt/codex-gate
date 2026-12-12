@@ -73,7 +73,19 @@ impl UpstreamSnapshot {
             upstream_models.insert(target.upstream_model.clone());
         }
 
-        if let Some(alias) = self.model_aliases_by_name.get(requested_model)
+        if let Some(policy) = self.route_policies.get(requested_model)
+            && policy.model_name != "*"
+            && policy.enabled
+        {
+            for target in policy
+                .targets
+                .iter()
+                .filter(|target| target.provider_id == provider_id && target.enabled)
+            {
+                upstream_models
+                    .insert(target.effective_upstream_model(requested_model).to_string());
+            }
+        } else if let Some(alias) = self.model_aliases_by_name.get(requested_model)
             && alias.enabled
         {
             for target in self
@@ -171,8 +183,32 @@ impl UpstreamSnapshot {
             }
         }
 
+        for policy in self.route_policies.values() {
+            if policy.model_name == "*"
+                || !policy.enabled
+                || !self.is_model_globally_enabled(&policy.model_name)
+            {
+                continue;
+            }
+            if policy.targets.iter().any(|target| {
+                if !target.enabled {
+                    return false;
+                }
+                let upstream_model = target.effective_upstream_model(&policy.model_name);
+                self.is_model_globally_enabled(upstream_model)
+                    && active_targets
+                        .get(&target.provider_id)
+                        .is_some_and(|models| models.contains(upstream_model))
+            }) {
+                ids.insert(policy.model_name.clone());
+            }
+        }
+
         for alias in self.model_aliases_by_name.values() {
-            if !alias.enabled || !self.is_model_globally_enabled(&alias.name) {
+            if self.route_policies.contains_key(&alias.name)
+                || !alias.enabled
+                || !self.is_model_globally_enabled(&alias.name)
+            {
                 continue;
             }
             let Some(targets) = self.alias_targets_by_alias.get(&alias.id) else {
@@ -774,5 +810,46 @@ mod tests {
         snapshot.rebuild_model_registry_ids();
 
         assert_eq!(snapshot.model_registry_ids, vec!["kimi-k3".to_string()]);
+    }
+
+    #[test]
+    fn unified_route_policy_registers_alias_and_resolves_historical_price() {
+        use crate::db::upstream_config::{RoutePolicy, RouteTarget};
+
+        let mut snapshot = snapshot_with_prices();
+        snapshot.providers.push(provider(7, true));
+        snapshot.keys_by_provider.insert(7, vec![key(70, 7, true)]);
+        snapshot.provider_models_by_provider.insert(
+            7,
+            HashMap::from([("upstream-model".to_string(), active_model(true))]),
+        );
+        snapshot.route_policies.insert(
+            "unified-alias".to_string(),
+            RoutePolicy {
+                model_name: "unified-alias".to_string(),
+                enabled: true,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                targets: vec![RouteTarget {
+                    provider_id: 7,
+                    upstream_model: Some("upstream-model".to_string()),
+                    enabled: true,
+                    priority: 10,
+                    weight: 1,
+                }],
+            },
+        );
+
+        snapshot.rebuild_model_registry_ids();
+        assert_eq!(
+            snapshot.model_registry_ids,
+            vec!["unified-alias".to_string(), "upstream-model".to_string()]
+        );
+
+        let found = snapshot
+            .find_price_for_historical_request(7, "unified-alias")
+            .and_then(|item| item.card.base.input);
+        assert_eq!(found, Some(Decimal::new(7, 0)));
     }
 }

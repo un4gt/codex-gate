@@ -2,7 +2,7 @@ use super::{Database, DbError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 macro_rules! with_pool {
     ($db:expr, $pool:ident, $body:block) => {
@@ -13,21 +13,104 @@ macro_rules! with_pool {
     };
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+pub fn normalize_target_upstream_model(
+    requested_model: &str,
+    upstream_model: Option<&str>,
+) -> Option<String> {
+    upstream_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != requested_model)
+        .map(ToOwned::to_owned)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteTarget {
     pub provider_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     pub priority: i32,
     pub weight: i32,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+impl RouteTarget {
+    pub fn effective_upstream_model<'a>(&'a self, requested_model: &'a str) -> &'a str {
+        self.upstream_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(requested_model)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutePolicy {
     pub model_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub mode: String,
     pub sticky: bool,
     pub failover: bool,
     pub targets: Vec<RouteTarget>,
+}
+
+impl RoutePolicy {
+    pub fn has_model_mapping(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|target| target.effective_upstream_model(&self.model_name) != self.model_name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutePolicySaveOutcome {
+    Saved,
+    Conflict,
+}
+
+struct LegacyAliasTargetRow {
+    provider_id: i64,
+    upstream_model: String,
+    enabled: bool,
+    priority: i32,
+    weight: i32,
+}
+
+fn dedupe_legacy_alias_targets(
+    alias_name: &str,
+    rows: &[LegacyAliasTargetRow],
+) -> Vec<RouteTarget> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for pass_enabled in [true, false] {
+        for row in rows {
+            if row.enabled != pass_enabled || !seen.insert(row.provider_id) {
+                continue;
+            }
+            targets.push(RouteTarget {
+                provider_id: row.provider_id,
+                upstream_model: normalize_target_upstream_model(
+                    alias_name,
+                    Some(&row.upstream_model),
+                ),
+                enabled: row.enabled,
+                priority: row.priority.max(0),
+                weight: row.weight.max(1),
+            });
+        }
+    }
+    targets
 }
 
 impl Database {
@@ -67,12 +150,15 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
                     .iter()
                     .map(|r| RouteTarget {
                         provider_id: r.get("id"),
+                        upstream_model: None,
+                        enabled: true,
                         priority: r.get("priority"),
                         weight: r.get("weight"),
                     })
                     .collect::<Vec<_>>();
                 let policy = RoutePolicy {
                     model_name: "*".into(),
+                    enabled: true,
                     mode: if targets.is_empty() {
                         "ordered"
                     } else {
@@ -161,6 +247,125 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
                 let report = json!({"version":1,"created_at_ms":crate::util::now_ms(),"removed_priority_overrides":affected,"ordering_changes":ordering_changes,"legacy_default_route":policy,"legacy_alias_targets":aliases,"model_inventory_at_migration":inventory,"legacy_endpoint_selector_setting":selector,"endpoint_selection":"healthy endpoints ordered by priority, id; weighted/latency deprecated","retry_limit":"legacy values retained; effective maximum is 3 attempts","rollback":"restore the pre-upgrade database backup"});
                 sqlx::query("INSERT INTO upstream_migrations VALUES (1,$1)")
                     .bind(report.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let has_v2 = sqlx::query("SELECT version FROM upstream_migrations WHERE version=2")
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+            if !has_v2 {
+                let default_policy = sqlx::query_scalar::<_, String>(
+                    "SELECT data_json FROM model_route_policies WHERE model_name='*'",
+                )
+                .fetch_optional(&mut *tx)
+                .await?
+                .and_then(|raw| serde_json::from_str::<RoutePolicy>(&raw).ok());
+                let default_sticky = default_policy.as_ref().is_none_or(|p| p.sticky);
+                let default_failover = default_policy.as_ref().is_none_or(|p| p.failover);
+
+                let existing_rows: Vec<String> =
+                    sqlx::query_scalar("SELECT data_json FROM model_route_policies")
+                        .fetch_all(&mut *tx)
+                        .await?;
+                let mut existing_policies = HashMap::new();
+                for raw in existing_rows {
+                    let policy: RoutePolicy =
+                        serde_json::from_str(&raw).map_err(|e| DbError::new(e.to_string()))?;
+                    existing_policies.insert(policy.model_name.clone(), policy);
+                }
+
+                let alias_rows = sqlx::query(
+                    "SELECT id, name, enabled, mode FROM model_aliases ORDER BY id ASC",
+                )
+                .fetch_all(&mut *tx)
+                .await?;
+                let target_rows = sqlx::query(
+                    "SELECT alias_id, provider_id, upstream_model, enabled, priority, weight \
+                     FROM model_alias_targets \
+                     ORDER BY alias_id ASC, priority ASC, weight DESC, id ASC",
+                )
+                .fetch_all(&mut *tx)
+                .await?;
+                let mut targets_by_alias: HashMap<i64, Vec<LegacyAliasTargetRow>> = HashMap::new();
+                for row in target_rows {
+                    targets_by_alias
+                        .entry(row.get("alias_id"))
+                        .or_default()
+                        .push(LegacyAliasTargetRow {
+                            provider_id: row.get("provider_id"),
+                            upstream_model: row.get("upstream_model"),
+                            enabled: row.get("enabled"),
+                            priority: row.get("priority"),
+                            weight: row.get("weight"),
+                        });
+                }
+
+                let mut migrated_aliases = Vec::new();
+                for row in alias_rows {
+                    let alias_id: i64 = row.get("id");
+                    let alias_name: String = row.get("name");
+                    let trimmed = alias_name.trim();
+                    if trimmed.is_empty() || trimmed == "*" {
+                        continue;
+                    }
+                    let alias_enabled: bool = row.get("enabled");
+                    let alias_mode: String = row.get("mode");
+                    let normalized_mode = if alias_mode == "weighted" {
+                        "weighted"
+                    } else {
+                        "ordered"
+                    };
+                    let alias_targets = dedupe_legacy_alias_targets(
+                        trimmed,
+                        targets_by_alias
+                            .get(&alias_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                    );
+                    let unified = if let Some(mut explicit) = existing_policies.remove(trimmed) {
+                        let by_provider = alias_targets
+                            .into_iter()
+                            .map(|target| (target.provider_id, target))
+                            .collect::<HashMap<_, _>>();
+                        explicit.enabled = alias_enabled;
+                        for target in &mut explicit.targets {
+                            if let Some(mapped) = by_provider.get(&target.provider_id) {
+                                target.upstream_model = mapped.upstream_model.clone();
+                                target.enabled = mapped.enabled;
+                            }
+                        }
+                        explicit
+                    } else {
+                        RoutePolicy {
+                            model_name: trimmed.to_string(),
+                            enabled: alias_enabled,
+                            mode: normalized_mode.to_string(),
+                            sticky: default_sticky,
+                            failover: default_failover,
+                            targets: alias_targets,
+                        }
+                    };
+                    let data =
+                        serde_json::to_string(&unified).map_err(|e| DbError::new(e.to_string()))?;
+                    sqlx::query(
+                        "INSERT INTO model_route_policies VALUES ($1,$2) \
+                         ON CONFLICT(model_name) DO UPDATE SET data_json=excluded.data_json",
+                    )
+                    .bind(&unified.model_name)
+                    .bind(data)
+                    .execute(&mut *tx)
+                    .await?;
+                    migrated_aliases.push(unified.model_name);
+                }
+
+                let v2_report = json!({
+                    "version": 2,
+                    "created_at_ms": crate::util::now_ms(),
+                    "migrated_aliases": migrated_aliases,
+                });
+                sqlx::query("INSERT INTO upstream_migrations VALUES (2,$1)")
+                    .bind(v2_report.to_string())
                     .execute(&mut *tx)
                     .await?;
             }
@@ -361,6 +566,8 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
             p.targets.retain(|t| t.provider_id != id);
             p.targets.push(RouteTarget {
                 provider_id: id,
+                upstream_model: None,
+                enabled: true,
                 priority,
                 weight,
             });
@@ -380,6 +587,188 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
         let data = serde_json::to_string(p).map_err(|e| DbError::new(e.to_string()))?;
         with_pool!(self, pool, {
             sqlx::query("INSERT INTO model_route_policies VALUES ($1,$2) ON CONFLICT(model_name) DO UPDATE SET data_json=excluded.data_json").bind(&p.model_name).bind(data).execute(pool).await?;
+            Ok(())
+        })
+    }
+    pub async fn save_route_policy_atomic(
+        &self,
+        policy: &RoutePolicy,
+        previous_model_name: Option<&str>,
+        create_only: bool,
+    ) -> Result<RoutePolicySaveOutcome, DbError> {
+        let data = serde_json::to_string(policy).map_err(|e| DbError::new(e.to_string()))?;
+        let renaming = previous_model_name.filter(|prev| *prev != policy.model_name);
+        with_pool!(self, pool, {
+            let mut tx = pool
+                .begin_with(if matches!(self, Self::Sqlite(_)) {
+                    "BEGIN IMMEDIATE"
+                } else {
+                    "BEGIN"
+                })
+                .await?;
+            if renaming.is_some() || create_only {
+                let exists =
+                    sqlx::query("SELECT model_name FROM model_route_policies WHERE model_name=$1")
+                        .bind(&policy.model_name)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .is_some();
+                if exists {
+                    tx.rollback().await?;
+                    return Ok(RoutePolicySaveOutcome::Conflict);
+                }
+            }
+            if let Some(prev) = renaming {
+                sqlx::query(
+                    "DELETE FROM model_route_policies WHERE model_name=$1 AND model_name<>'*'",
+                )
+                .bind(prev)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DELETE FROM model_aliases WHERE name=$1")
+                    .bind(prev)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO model_route_policies VALUES ($1,$2) \
+                 ON CONFLICT(model_name) DO UPDATE SET data_json=excluded.data_json",
+            )
+            .bind(&policy.model_name)
+            .bind(data)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(RoutePolicySaveOutcome::Saved)
+        })
+    }
+    pub async fn delete_route_policy(&self, model_name: &str) -> Result<(), DbError> {
+        with_pool!(self, pool, {
+            let mut tx = pool
+                .begin_with(if matches!(self, Self::Sqlite(_)) {
+                    "BEGIN IMMEDIATE"
+                } else {
+                    "BEGIN"
+                })
+                .await?;
+            sqlx::query("DELETE FROM model_route_policies WHERE model_name=$1 AND model_name<>'*'")
+                .bind(model_name)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM model_aliases WHERE name=$1")
+                .bind(model_name)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+    pub async fn sync_model_alias_to_route_policy(
+        &self,
+        alias_id: i64,
+        previous_name: Option<&str>,
+    ) -> Result<(), DbError> {
+        with_pool!(self, pool, {
+            let mut tx = pool
+                .begin_with(if matches!(self, Self::Sqlite(_)) {
+                    "BEGIN IMMEDIATE"
+                } else {
+                    "BEGIN"
+                })
+                .await?;
+            let alias = sqlx::query("SELECT name, enabled, mode FROM model_aliases WHERE id=$1")
+                .bind(alias_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let current_name = alias.as_ref().map(|row| row.get::<String, _>("name"));
+            if let Some(prev) = previous_name
+                && prev != "*"
+                && current_name.as_deref() != Some(prev)
+            {
+                sqlx::query(
+                    "DELETE FROM model_route_policies WHERE model_name=$1 AND model_name<>'*'",
+                )
+                .bind(prev)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let Some(row) = alias else {
+                tx.commit().await?;
+                return Ok(());
+            };
+            let name: String = row.get("name");
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed == "*" {
+                tx.commit().await?;
+                return Ok(());
+            }
+            let existing = sqlx::query_scalar::<_, String>(
+                "SELECT data_json FROM model_route_policies WHERE model_name=$1",
+            )
+            .bind(trimmed)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|raw| serde_json::from_str::<RoutePolicy>(&raw).ok());
+            let default_policy = if existing.is_none() {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT data_json FROM model_route_policies WHERE model_name='*'",
+                )
+                .fetch_optional(&mut *tx)
+                .await?
+                .and_then(|raw| serde_json::from_str::<RoutePolicy>(&raw).ok())
+            } else {
+                None
+            };
+            let sticky = existing
+                .as_ref()
+                .or(default_policy.as_ref())
+                .is_none_or(|p| p.sticky);
+            let failover = existing
+                .as_ref()
+                .or(default_policy.as_ref())
+                .is_none_or(|p| p.failover);
+            let target_rows = sqlx::query(
+                "SELECT provider_id, upstream_model, enabled, priority, weight \
+                 FROM model_alias_targets \
+                 WHERE alias_id=$1 \
+                 ORDER BY priority ASC, weight DESC, id ASC",
+            )
+            .bind(alias_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let legacy_rows = target_rows
+                .into_iter()
+                .map(|r| LegacyAliasTargetRow {
+                    provider_id: r.get("provider_id"),
+                    upstream_model: r.get("upstream_model"),
+                    enabled: r.get("enabled"),
+                    priority: r.get("priority"),
+                    weight: r.get("weight"),
+                })
+                .collect::<Vec<_>>();
+            let mode: String = row.get("mode");
+            let policy = RoutePolicy {
+                model_name: trimmed.to_string(),
+                enabled: row.get("enabled"),
+                mode: if mode == "weighted" {
+                    "weighted".to_string()
+                } else {
+                    "ordered".to_string()
+                },
+                sticky,
+                failover,
+                targets: dedupe_legacy_alias_targets(trimmed, &legacy_rows),
+            };
+            let data = serde_json::to_string(&policy).map_err(|e| DbError::new(e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO model_route_policies VALUES ($1,$2) \
+                 ON CONFLICT(model_name) DO UPDATE SET data_json=excluded.data_json",
+            )
+            .bind(&policy.model_name)
+            .bind(data)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
             Ok(())
         })
     }
@@ -464,6 +853,15 @@ INSERT INTO model_alias_targets VALUES (1,1,1,'model',TRUE,100,4,0,0);").execute
         let policies = db.route_policies().await.unwrap();
         assert_eq!(policies["explicit-model"].targets.len(), 1);
         assert_eq!(policies["explicit-model"].targets[0].provider_id, 1);
+        // Migration v2 merges legacy model_aliases into model_route_policies with frozen weights.
+        assert_eq!(policies["alias"].mode, "weighted");
+        assert_eq!(policies["alias"].targets.len(), 1);
+        assert_eq!(policies["alias"].targets[0].provider_id, 1);
+        assert_eq!(
+            policies["alias"].targets[0].upstream_model.as_deref(),
+            Some("model")
+        );
+        assert_eq!(policies["alias"].targets[0].weight, 12);
         assert_eq!(
             db.migration_report().await.unwrap()["ordering_changes"]
                 .as_array()
@@ -518,5 +916,90 @@ INSERT INTO model_alias_targets VALUES (1,1,1,'model',TRUE,100,4,0,0);").execute
         assert!(states[&1]["error"].is_string());
         db.save_request_options(1, Some(1234), false).await.unwrap();
         assert_eq!(db.request_options().await.unwrap()[&1], (Some(1234), false));
+    }
+
+    #[tokio::test]
+    async fn atomic_route_policy_rename_conflict_delete_and_legacy_alias_sync() {
+        let db = Database::connect("sqlite::memory:", 1).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("INSERT INTO upstream_providers (id,name,provider_type,enabled,priority,weight,supports_include_usage,created_at_ms,updated_at_ms) VALUES (1,'a','openai',TRUE,100,1,TRUE,0,0),(2,'b','openai',TRUE,100,1,TRUE,0,0)").execute(pool).await.unwrap();
+
+        let first = RoutePolicy {
+            model_name: "model-a[1m]".into(),
+            enabled: true,
+            mode: "ordered".into(),
+            sticky: true,
+            failover: true,
+            targets: vec![RouteTarget {
+                provider_id: 1,
+                upstream_model: Some("model-a".into()),
+                enabled: true,
+                priority: 10,
+                weight: 1,
+            }],
+        };
+        assert_eq!(
+            db.save_route_policy_atomic(&first, None, true)
+                .await
+                .unwrap(),
+            RoutePolicySaveOutcome::Saved
+        );
+        assert_eq!(
+            db.save_route_policy_atomic(&first, None, true)
+                .await
+                .unwrap(),
+            RoutePolicySaveOutcome::Conflict
+        );
+
+        let renamed = RoutePolicy {
+            model_name: "model-a-long".into(),
+            ..first.clone()
+        };
+        assert_eq!(
+            db.save_route_policy_atomic(&renamed, Some("model-a[1m]"), false)
+                .await
+                .unwrap(),
+            RoutePolicySaveOutcome::Saved
+        );
+        let policies = db.route_policies().await.unwrap();
+        assert!(!policies.contains_key("model-a[1m]"));
+        assert_eq!(
+            policies["model-a-long"].targets[0]
+                .upstream_model
+                .as_deref(),
+            Some("model-a")
+        );
+
+        // Legacy alias writes stay synchronized with model_route_policies.
+        let alias_id = db
+            .insert_model_alias("legacy-alias", true, "weighted", 1)
+            .await
+            .unwrap();
+        db.insert_model_alias_target(alias_id, 2, "real-b", true, 20, 5, 1)
+            .await
+            .unwrap();
+        db.sync_model_alias_to_route_policy(alias_id, None)
+            .await
+            .unwrap();
+        let synced = db.route_policies().await.unwrap();
+        assert_eq!(synced["legacy-alias"].mode, "weighted");
+        assert_eq!(synced["legacy-alias"].targets[0].provider_id, 2);
+        assert_eq!(
+            synced["legacy-alias"].targets[0].upstream_model.as_deref(),
+            Some("real-b")
+        );
+
+        // Deleting a route policy also clears the legacy alias row.
+        db.delete_route_policy("legacy-alias").await.unwrap();
+        assert!(
+            !db.route_policies()
+                .await
+                .unwrap()
+                .contains_key("legacy-alias")
+        );
+        assert!(db.list_model_aliases().await.unwrap().is_empty());
     }
 }

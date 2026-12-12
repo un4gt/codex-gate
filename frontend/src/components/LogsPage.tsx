@@ -1942,7 +1942,7 @@ export function LogsPage(props: LogsPageProps) {
                                   {t(
                                     row.routing_trace.model_route.mode ===
                                       "weighted"
-                                      ? "同优先级内加权"
+                                      ? "按权重"
                                       : "按顺序",
                                   )}
                                 </Box>

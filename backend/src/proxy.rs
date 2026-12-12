@@ -1189,7 +1189,8 @@ async fn proxy_openai(
             upstream_secret,
         );
         if let Some(auth) = prepared_codex_auth.as_ref() {
-            crate::codex_oauth::apply_codex_headers(&mut headers, auth);
+            let codex_version = state.runtime_settings.codex_client_version();
+            crate::codex_oauth::apply_codex_headers(&mut headers, auth, &codex_version);
         }
         if let Err(error) = resolved.provider.request_overrides.apply_headers(
             &mut headers,
@@ -1253,7 +1254,8 @@ async fn proxy_openai(
                 out_body.len(),
                 &refreshed.access_token,
             );
-            crate::codex_oauth::apply_codex_headers(&mut retry_headers, &refreshed);
+            let codex_version = state.runtime_settings.codex_client_version();
+            crate::codex_oauth::apply_codex_headers(&mut retry_headers, &refreshed, &codex_version);
             if let Err(error) = resolved.provider.request_overrides.apply_headers(
                 &mut retry_headers,
                 resolved.protocol.upstream_api_format,
@@ -3204,8 +3206,8 @@ pub(crate) const MAX_DISTINCT_PROVIDERS: usize = MAX_PROVIDER_SWITCHES + 1;
 struct ProviderRoute {
     provider: UpstreamProvider,
     upstream_model: String,
-    route_priority: Option<i32>,
-    route_weight: Option<i32>,
+    route_priority: i32,
+    route_weight: i32,
     protocol: ProtocolPlan,
 }
 
@@ -3247,10 +3249,7 @@ pub(crate) async fn build_upstream_plan(
     let (routes, mut diagnostics) =
         collect_provider_routes(&snap, api_format, requested_model, allow_responses_via_chat)?;
 
-    let policy = snap
-        .route_policies
-        .get(requested_model)
-        .or_else(|| snap.route_policies.get("*"));
+    let policy = active_route_policy(&snap, requested_model);
     let affinity = if policy.is_none_or(|p| p.sticky) {
         affinity
     } else {
@@ -3527,37 +3526,8 @@ pub(crate) async fn build_upstream_plan(
             continue;
         }
 
-        let target = policy.and_then(|p| p.targets.iter().find(|t| t.provider_id == provider.id));
-        if policy.is_some_and(|p| p.model_name != "*" && target.is_none()) {
-            continue;
-        }
-        let effective_priority = if policy.is_some_and(|p| p.model_name != "*") {
-            target.map_or(100, |t| t.priority)
-        } else {
-            route
-                .route_priority
-                .unwrap_or_else(|| target.map_or(100, |t| t.priority))
-        };
-        let explicit_policy = policy.filter(|p| p.model_name != "*");
-        let weighted = explicit_policy.map_or_else(
-            || {
-                snap.model_aliases_by_name.get(requested_model).map_or_else(
-                    || policy.is_some_and(|p| p.mode == "weighted"),
-                    |a| a.mode == "weighted",
-                )
-            },
-            |p| p.mode == "weighted",
-        );
-        let effective_weight = if !weighted {
-            0
-        } else if explicit_policy.is_some() {
-            target.map_or(1, |t| t.weight).max(1)
-        } else {
-            route
-                .route_weight
-                .unwrap_or_else(|| target.map_or(1, |t| t.weight))
-                .max(1)
-        };
+        let effective_priority = route.route_priority;
+        let effective_weight = route.route_weight;
         let price =
             snap.find_price_for_request(provider.id, requested_model, &route.upstream_model);
         diagnostics.candidates.push(RouteCandidateTrace {
@@ -3686,49 +3656,20 @@ fn build_scheduled_attempts(
     attempts
 }
 
-fn collect_provider_routes(
-    snap: &UpstreamSnapshot,
-    api_format: ApiFormat,
+fn active_route_policy<'a>(
+    snap: &'a UpstreamSnapshot,
     requested_model: &str,
-    allow_responses_via_chat: bool,
-) -> Result<(Vec<ProviderRoute>, RouteDiagnostics), RouteResolutionError> {
-    let (mut routes, mut diagnostics) =
-        collect_provider_routes_inner(snap, api_format, requested_model, allow_responses_via_chat)?;
-    if let Some(policy) = snap
-        .route_policies
-        .get(requested_model)
-        .or_else(|| snap.route_policies.get("*"))
+) -> Option<&'a crate::db::upstream_config::RoutePolicy> {
+    if requested_model != "*"
+        && let Some(policy) = snap.route_policies.get(requested_model)
+        && policy.enabled
     {
-        routes.retain(|route| {
-            let allowed = policy
-                .targets
-                .iter()
-                .any(|t| t.provider_id == route.provider.id);
-            if !allowed {
-                diagnostics.reject(
-                    Some(route.provider.id),
-                    &route.upstream_model,
-                    "model_route",
-                    "model_route_excluded",
-                    "model route excludes this upstream",
-                );
-            }
-            allowed
-        });
-        if routes.is_empty() {
-            return Err(RouteResolutionError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "upstream_configuration_error",
-                "model_route_unavailable",
-                "model route has no eligible targets",
-                diagnostics,
-            ));
-        }
+        return Some(policy);
     }
-    Ok((routes, diagnostics))
+    snap.route_policies.get("*")
 }
 
-fn collect_provider_routes_inner(
+fn collect_provider_routes(
     snap: &UpstreamSnapshot,
     api_format: ApiFormat,
     requested_model: &str,
@@ -3755,128 +3696,130 @@ fn collect_provider_routes_inner(
     let mut routes = Vec::new();
     let mut inventory_candidates = 0usize;
     let mut route_candidates = 0usize;
-    if let Some(alias) = snap.model_aliases_by_name.get(requested_model) {
-        if !alias.enabled {
-            diagnostics.reject(
-                None,
-                requested_model,
-                "model_policy",
-                "model_disabled",
-                "model alias is disabled",
-            );
-            return Err(RouteResolutionError::new(
-                StatusCode::FORBIDDEN,
-                "permission_error",
-                "model_disabled",
-                format!("Model \"{requested_model}\" is disabled"),
-                diagnostics,
-            ));
-        }
-        let Some(targets) = snap.alias_targets_by_alias.get(&alias.id) else {
-            return Err(RouteResolutionError::new(
-                StatusCode::NOT_FOUND,
-                "invalid_request_error",
-                "model_not_found",
-                format!("Model \"{requested_model}\" has no registered alias targets"),
-                diagnostics,
-            ));
-        };
-        let mut seen = HashSet::new();
-        for target in targets {
-            if !target.enabled {
+
+    if requested_model != "*"
+        && let Some(policy) = snap.route_policies.get(requested_model)
+    {
+        if !policy.enabled {
+            if policy.has_model_mapping() || policy.targets.is_empty() {
                 diagnostics.reject(
-                    Some(target.provider_id),
-                    &target.upstream_model,
-                    "model_inventory",
-                    "alias_target_disabled",
-                    "model alias target is disabled",
+                    None,
+                    requested_model,
+                    "model_policy",
+                    "model_disabled",
+                    "model rule is disabled",
                 );
-                continue;
+                return Err(RouteResolutionError::new(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "model_disabled",
+                    format!("Model \"{requested_model}\" is disabled"),
+                    diagnostics,
+                ));
             }
-            let Some(provider) = snap
-                .providers
-                .iter()
-                .find(|provider| provider.id == target.provider_id)
-            else {
-                diagnostics.reject(
-                    Some(target.provider_id),
-                    &target.upstream_model,
-                    "model_inventory",
-                    "provider_not_found",
-                    "model alias target references a missing provider",
-                );
-                continue;
-            };
-            if let Some((code, message)) =
-                provider_model_rejection(snap, provider.id, &target.upstream_model)
-            {
-                diagnostics.reject(
-                    Some(provider.id),
-                    &target.upstream_model,
-                    "model_inventory",
-                    code,
-                    message,
-                );
-                continue;
+        } else {
+            if policy.targets.is_empty() {
+                return Err(RouteResolutionError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upstream_configuration_error",
+                    "model_route_unavailable",
+                    "model route has no eligible targets",
+                    diagnostics,
+                ));
             }
-            inventory_candidates += 1;
-            if !snap.is_model_globally_enabled(&target.upstream_model)
-                || !route_allows_provider_for_model(
-                    snap,
-                    &target.upstream_model,
-                    target.provider_id,
-                )
-            {
-                diagnostics.reject(
-                    Some(provider.id),
-                    &target.upstream_model,
-                    "model_route",
-                    "model_route_excluded",
-                    "gateway model route excludes this provider",
-                );
-                continue;
-            }
-            route_candidates += 1;
-            let Some(protocol) = provider_protocol_plan(
-                snap,
-                provider,
-                api_format,
-                &target.upstream_model,
-                allow_responses_via_chat,
-            ) else {
-                let (code, message) = protocol_rejection(
+            let weighted = policy.mode == "weighted";
+            let mut seen = HashSet::new();
+            for target in &policy.targets {
+                let upstream_model = target.effective_upstream_model(requested_model);
+                if !target.enabled {
+                    diagnostics.reject(
+                        Some(target.provider_id),
+                        upstream_model,
+                        "model_inventory",
+                        "alias_target_disabled",
+                        "model route target is disabled",
+                    );
+                    continue;
+                }
+                let Some(provider) = snap
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == target.provider_id)
+                else {
+                    diagnostics.reject(
+                        Some(target.provider_id),
+                        upstream_model,
+                        "model_inventory",
+                        "provider_not_found",
+                        "model route target references a missing provider",
+                    );
+                    continue;
+                };
+                if let Some((code, message)) =
+                    provider_model_rejection(snap, provider.id, upstream_model)
+                {
+                    diagnostics.reject(
+                        Some(provider.id),
+                        upstream_model,
+                        "model_inventory",
+                        code,
+                        message,
+                    );
+                    continue;
+                }
+                inventory_candidates += 1;
+                if !snap.is_model_globally_enabled(upstream_model) {
+                    diagnostics.reject(
+                        Some(provider.id),
+                        upstream_model,
+                        "model_policy",
+                        "model_disabled",
+                        "upstream model is disabled by the gateway policy",
+                    );
+                    continue;
+                }
+                route_candidates += 1;
+                let Some(protocol) = provider_protocol_plan(
                     snap,
                     provider,
                     api_format,
-                    &target.upstream_model,
+                    upstream_model,
                     allow_responses_via_chat,
-                );
-                diagnostics.reject(
-                    Some(provider.id),
-                    &target.upstream_model,
-                    "protocol",
-                    code,
-                    message,
-                );
-                continue;
-            };
-            if seen.insert(target.provider_id) {
-                routes.push(ProviderRoute {
-                    provider: provider.clone(),
-                    upstream_model: target.upstream_model.clone(),
-                    route_priority: Some(target.priority),
-                    route_weight: (alias.mode == "weighted").then_some(target.weight),
-                    protocol,
-                });
+                ) else {
+                    let (code, message) = protocol_rejection(
+                        snap,
+                        provider,
+                        api_format,
+                        upstream_model,
+                        allow_responses_via_chat,
+                    );
+                    diagnostics.reject(
+                        Some(provider.id),
+                        upstream_model,
+                        "protocol",
+                        code,
+                        message,
+                    );
+                    continue;
+                };
+                if seen.insert(target.provider_id) {
+                    routes.push(ProviderRoute {
+                        provider: provider.clone(),
+                        upstream_model: upstream_model.to_string(),
+                        route_priority: target.priority,
+                        route_weight: if weighted { target.weight.max(1) } else { 0 },
+                        protocol,
+                    });
+                }
             }
+            return finish_route_collection(
+                requested_model,
+                routes,
+                diagnostics,
+                inventory_candidates,
+                route_candidates,
+            );
         }
-        return finish_route_collection(
-            requested_model,
-            routes,
-            diagnostics,
-            inventory_candidates,
-            route_candidates,
-        );
     }
 
     let (upstream_model, forced_provider_id) =
@@ -3917,6 +3860,8 @@ fn collect_provider_routes_inner(
             diagnostics,
         ));
     }
+    let default_policy = snap.route_policies.get("*");
+    let default_weighted = default_policy.is_some_and(|p| p.mode == "weighted");
     for provider in &snap.providers {
         if forced_provider_id.is_some_and(|id| id != provider.id) {
             continue;
@@ -3933,13 +3878,19 @@ fn collect_provider_routes_inner(
             continue;
         }
         inventory_candidates += 1;
-        if !route_allows_provider_for_model(snap, &upstream_model, provider.id) {
+        let default_target = default_policy.and_then(|policy| {
+            policy
+                .targets
+                .iter()
+                .find(|target| target.provider_id == provider.id && target.enabled)
+        });
+        if default_policy.is_some() && default_target.is_none() {
             diagnostics.reject(
                 Some(provider.id),
                 &upstream_model,
                 "model_route",
                 "model_route_excluded",
-                "gateway model route excludes this provider",
+                "default route excludes this upstream",
             );
             continue;
         }
@@ -3967,11 +3918,17 @@ fn collect_provider_routes_inner(
             );
             continue;
         };
+        let route_priority = default_target.map_or(100, |t| t.priority);
+        let route_weight = if default_weighted {
+            default_target.map_or(1, |t| t.weight).max(1)
+        } else {
+            0
+        };
         routes.push(ProviderRoute {
             provider: provider.clone(),
             upstream_model: upstream_model.clone(),
-            route_priority: None,
-            route_weight: None,
+            route_priority,
+            route_weight,
             protocol,
         });
     }
@@ -4086,6 +4043,23 @@ fn finish_route_collection(
         ));
     }
     if inventory_candidates > 0 {
+        let all_policy_disabled = diagnostics
+            .rejections
+            .iter()
+            .any(|rejection| rejection.code == "model_disabled")
+            && diagnostics
+                .rejections
+                .iter()
+                .all(|rejection| rejection.code != "model_route_excluded");
+        if all_policy_disabled {
+            return Err(RouteResolutionError::new(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "model_disabled",
+                format!("Model \"{requested_model}\" is disabled"),
+                diagnostics,
+            ));
+        }
         return Err(RouteResolutionError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream_configuration_error",
@@ -4181,26 +4155,6 @@ fn weighted_sample_provider(providers: &[SchedulableProvider]) -> usize {
         offset -= weight;
     }
     providers.len() - 1
-}
-
-fn route_allows_provider_for_model(
-    snap: &UpstreamSnapshot,
-    upstream_model: &str,
-    provider_id: i64,
-) -> bool {
-    if let Some(policy) = snap.route_policies.get(upstream_model) {
-        return policy.targets.iter().any(|t| t.provider_id == provider_id);
-    }
-    if snap.route_policies.contains_key("*") {
-        return true;
-    }
-    let Some(route) = snap.routes_by_model.get(upstream_model) else {
-        return true;
-    };
-    if !route.enabled || route.provider_ids.is_empty() {
-        return true;
-    }
-    route.provider_ids.contains(&provider_id)
 }
 
 fn key_allows_model(snap: &UpstreamSnapshot, key_id: i64, upstream_model: &str) -> bool {
@@ -7190,8 +7144,8 @@ mod tests {
             route: ProviderRoute {
                 provider,
                 upstream_model: "model-a".to_string(),
-                route_priority: None,
-                route_weight: None,
+                route_priority: priority,
+                route_weight: 1,
                 protocol: ProtocolPlan::native(ApiFormat::ChatCompletions),
             },
             effective_priority: priority,
@@ -7395,5 +7349,161 @@ mod tests {
             ),
             FailureScope::Provider,
         );
+    }
+
+    #[test]
+    fn explicit_rule_is_self_contained_and_not_filtered_by_default_route() {
+        use crate::db::upstream_config::{RoutePolicy, RouteTarget};
+
+        let mut snap = UpstreamSnapshot::default();
+        snap.providers.push(test_provider(1, 100, 1));
+        snap.providers.push(test_provider(2, 100, 1));
+        snap.provider_models_by_provider.insert(
+            2,
+            std::collections::HashMap::from([(
+                "deepseek-v4".to_string(),
+                crate::cache::upstream_cache::ProviderModelState {
+                    enabled: true,
+                    available: true,
+                    responses_via_chat_enabled: false,
+                    messages_via_chat_enabled: false,
+                    messages_via_responses_enabled: false,
+                },
+            )]),
+        );
+        // Default route only includes provider 1, NOT provider 2.
+        snap.route_policies.insert(
+            "*".to_string(),
+            RoutePolicy {
+                model_name: "*".to_string(),
+                enabled: true,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                targets: vec![RouteTarget {
+                    provider_id: 1,
+                    upstream_model: None,
+                    enabled: true,
+                    priority: 10,
+                    weight: 1,
+                }],
+            },
+        );
+        // Explicit rule maps alias to provider 2's real model.
+        snap.route_policies.insert(
+            "deepseek-v4[1m]".to_string(),
+            RoutePolicy {
+                model_name: "deepseek-v4[1m]".to_string(),
+                enabled: true,
+                mode: "weighted".to_string(),
+                sticky: false,
+                failover: false,
+                targets: vec![RouteTarget {
+                    provider_id: 2,
+                    upstream_model: Some("deepseek-v4".to_string()),
+                    enabled: true,
+                    priority: 20,
+                    weight: 3,
+                }],
+            },
+        );
+
+        let (routes, _) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "deepseek-v4[1m]", false)
+                .expect("explicit alias rule must not be excluded by default route");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].provider.id, 2);
+        assert_eq!(routes[0].upstream_model, "deepseek-v4");
+        assert_eq!(routes[0].route_priority, 20);
+        assert_eq!(routes[0].route_weight, 3);
+    }
+
+    #[test]
+    fn disabled_same_name_rule_falls_back_to_default_while_disabled_mapping_blocks() {
+        use crate::db::upstream_config::{RoutePolicy, RouteTarget};
+
+        let mut snap = UpstreamSnapshot::default();
+        snap.providers.push(test_provider(1, 100, 1));
+        snap.providers.push(test_provider(2, 100, 1));
+        snap.provider_models_by_provider.insert(
+            1,
+            std::collections::HashMap::from([(
+                "gpt-5".to_string(),
+                crate::cache::upstream_cache::ProviderModelState {
+                    enabled: true,
+                    available: true,
+                    responses_via_chat_enabled: false,
+                    messages_via_chat_enabled: false,
+                    messages_via_responses_enabled: false,
+                },
+            )]),
+        );
+        snap.route_policies.insert(
+            "*".to_string(),
+            RoutePolicy {
+                model_name: "*".to_string(),
+                enabled: true,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                targets: vec![RouteTarget {
+                    provider_id: 1,
+                    upstream_model: None,
+                    enabled: true,
+                    priority: 10,
+                    weight: 1,
+                }],
+            },
+        );
+        // Same-name custom rule disabled -> should fall back to default route (provider 1).
+        snap.route_policies.insert(
+            "gpt-5".to_string(),
+            RoutePolicy {
+                model_name: "gpt-5".to_string(),
+                enabled: false,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                targets: vec![RouteTarget {
+                    provider_id: 2,
+                    upstream_model: None,
+                    enabled: true,
+                    priority: 10,
+                    weight: 1,
+                }],
+            },
+        );
+        // Renamed alias rule disabled -> must block with 403 even if provider 2 is unsynced.
+        snap.route_policies.insert(
+            "gpt-5-alias".to_string(),
+            RoutePolicy {
+                model_name: "gpt-5-alias".to_string(),
+                enabled: false,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                targets: vec![RouteTarget {
+                    provider_id: 1,
+                    upstream_model: Some("gpt-5".to_string()),
+                    enabled: true,
+                    priority: 10,
+                    weight: 1,
+                }],
+            },
+        );
+
+        let (routes, _) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-5", false)
+                .expect("disabled same-name rule should fall back to default route");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].provider.id, 1);
+
+        let Err(err) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-5-alias", false)
+        else {
+            panic!("disabled mapping alias must be rejected");
+        };
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "model_disabled");
     }
 }

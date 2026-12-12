@@ -38,16 +38,11 @@ const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 // Match the browser authorization contract in openai/codex rust-v0.163.0.
 const CODEX_OAUTH_SCOPE: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
-const CODEX_MODELS_URL: &str =
-    "https://chatgpt.com/backend-api/codex/models?client_version=0.166.0";
+const CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-const CODEX_CLI_VERSION: &str = "0.166.0";
-const CODEX_USER_AGENT: &str = "codex_cli_rs/0.166.0 (Linux 6.8.0; x86_64) unknown";
 const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 const CODEX_DESKTOP_ORIGINATOR: &str = "Codex Desktop";
 const CODEX_DESKTOP_VERSION: &str = "26.901.51231";
-const CODEX_DESKTOP_USER_AGENT: &str =
-    "Codex Desktop/0.153.4 (Linux 6.8.0; x86_64) unknown (Codex Desktop; 26.901.51231)";
 const CODEX_DESKTOP_AUTH_URL: &str = "https://chatgpt.com/codex/desktop-auth";
 const CODEX_SURFACE_STABLE_ID_DOMAIN: &[u8] = b"openai/codex-desktop/surface-stable-id/v1\0";
 
@@ -1809,7 +1804,7 @@ impl CodexOAuthManager {
             Ok(models) => {
                 if let Err(error) = state
                     .db
-                    .upsert_provider_models(target.0, &models, util::now_ms())
+                    .add_provider_models(target.0, &models, util::now_ms())
                     .await
                 {
                     warnings.push(format!(
@@ -2812,13 +2807,15 @@ async fn refresh_tokens(
     refresh_token: &str,
 ) -> Result<RefreshTokenBundle, CodexOAuthError> {
     let body = refresh_token_payload(refresh_token);
-    let headers = HeaderMap::from_iter([
-        (USER_AGENT, HeaderValue::from_static(CODEX_USER_AGENT)),
-        (
-            HeaderName::from_static("originator"),
-            HeaderValue::from_static(CODEX_ORIGINATOR),
-        ),
-    ]);
+    let client_version = state.runtime_settings.codex_client_version();
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&codex_cli_user_agent(&client_version)) {
+        headers.insert(USER_AGENT, value);
+    }
+    headers.insert(
+        HeaderName::from_static("originator"),
+        HeaderValue::from_static(CODEX_ORIGINATOR),
+    );
     let (status, bytes) = request_json(
         state,
         Method::POST,
@@ -2942,12 +2939,13 @@ async fn request_form(
     let uri = url.parse::<Uri>().map_err(|_| {
         CodexOAuthError::bad_request("oauth_uri_invalid", "OAuth endpoint URI is invalid")
     })?;
+    let client_version = state.runtime_settings.codex_client_version();
     let request = Request::builder()
         .method(Method::POST)
         .uri(uri)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(ACCEPT, "application/json")
-        .header(USER_AGENT, CODEX_USER_AGENT)
+        .header(USER_AGENT, codex_cli_user_agent(&client_version))
         .header("originator", CODEX_ORIGINATOR)
         .body(Full::new(Bytes::from(form)))
         .map_err(|_| {
@@ -3026,12 +3024,27 @@ async fn send_bounded(
     Ok((status, bytes))
 }
 
+fn codex_models_url(client_version: &str) -> String {
+    format!("{CODEX_MODELS_URL}?client_version={client_version}")
+}
+
+fn codex_cli_user_agent(client_version: &str) -> String {
+    format!("{CODEX_ORIGINATOR}/{client_version} (Linux 6.8.0; x86_64) unknown")
+}
+
+fn codex_desktop_user_agent(client_version: &str) -> String {
+    format!(
+        "{CODEX_DESKTOP_ORIGINATOR}/{client_version} (Linux 6.8.0; x86_64) unknown (Codex Desktop; {CODEX_DESKTOP_VERSION})"
+    )
+}
+
 async fn request_quota(
     state: &SharedState,
     auth: &PreparedCodexAuth,
 ) -> Result<(StatusCode, Bytes), CodexOAuthError> {
+    let client_version = state.runtime_settings.codex_client_version();
     let mut headers = HeaderMap::new();
-    apply_codex_headers(&mut headers, auth);
+    apply_codex_headers(&mut headers, auth, &client_version);
     request_json(
         state,
         Method::GET,
@@ -3048,12 +3061,14 @@ async fn request_models(
     state: &SharedState,
     auth: &PreparedCodexAuth,
 ) -> Result<(StatusCode, Bytes), CodexOAuthError> {
+    let client_version = state.runtime_settings.codex_client_version();
+    let models_url = codex_models_url(&client_version);
     let mut headers = HeaderMap::new();
-    apply_codex_headers(&mut headers, auth);
+    apply_codex_headers(&mut headers, auth, &client_version);
     request_json(
         state,
         Method::GET,
-        CODEX_MODELS_URL,
+        &models_url,
         None,
         &headers,
         REQUEST_TIMEOUT,
@@ -3062,7 +3077,14 @@ async fn request_models(
     .await
 }
 
-pub fn apply_codex_headers(headers: &mut HeaderMap, auth: &PreparedCodexAuth) {
+pub fn apply_codex_headers(
+    headers: &mut HeaderMap,
+    auth: &PreparedCodexAuth,
+    effective_version: &str,
+) {
+    let target_version = crate::codex_version::normalize_version(effective_version)
+        .unwrap_or_else(|| crate::codex_version::FALLBACK_CLIENT_VERSION.to_string());
+
     if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", auth.access_token)) {
         headers.insert(AUTHORIZATION, value);
     }
@@ -3073,15 +3095,34 @@ pub fn apply_codex_headers(headers: &mut HeaderMap, auth: &PreparedCodexAuth) {
         headers.insert(HeaderName::from_static("x-codex-installation-id"), value);
     }
 
-    let user_agent = headers
+    let raw_user_agent = headers
         .get(USER_AGENT)
         .and_then(|value| value.to_str().ok())
-        .and_then(official_codex_identity);
-    if let Some((originator, version)) = user_agent {
+        .map(str::to_owned);
+    let official = raw_user_agent.as_deref().and_then(official_codex_identity);
+    if let Some((originator, version)) = official {
+        let final_version = match crate::codex_version::normalize_version(&version) {
+            Some(client_ver)
+                if crate::codex_version::compare_versions(&client_ver, &target_version)
+                    != std::cmp::Ordering::Less =>
+            {
+                client_ver
+            }
+            _ => {
+                if let Some(raw) = raw_user_agent.as_deref()
+                    && let Some(rewritten) =
+                        rewrite_official_codex_user_agent(raw, originator, &target_version)
+                    && let Ok(value) = HeaderValue::from_str(&rewritten)
+                {
+                    headers.insert(USER_AGENT, value);
+                }
+                target_version.clone()
+            }
+        };
         if let Ok(value) = HeaderValue::from_str(originator) {
             headers.insert(HeaderName::from_static("originator"), value);
         }
-        if let Ok(value) = HeaderValue::from_str(&version) {
+        if let Ok(value) = HeaderValue::from_str(&final_version) {
             headers.insert(HeaderName::from_static("version"), value);
         }
     } else {
@@ -3089,14 +3130,14 @@ pub fn apply_codex_headers(headers: &mut HeaderMap, auth: &PreparedCodexAuth) {
             .get("originator")
             .and_then(|value| value.to_str().ok())
             == Some(CODEX_DESKTOP_ORIGINATOR);
-        headers.insert(
-            USER_AGENT,
-            HeaderValue::from_static(if desktop {
-                CODEX_DESKTOP_USER_AGENT
-            } else {
-                CODEX_USER_AGENT
-            }),
-        );
+        let fallback_ua = if desktop {
+            codex_desktop_user_agent(&target_version)
+        } else {
+            codex_cli_user_agent(&target_version)
+        };
+        if let Ok(value) = HeaderValue::from_str(&fallback_ua) {
+            headers.insert(USER_AGENT, value);
+        }
         headers.insert(
             HeaderName::from_static("originator"),
             HeaderValue::from_static(if desktop {
@@ -3105,15 +3146,20 @@ pub fn apply_codex_headers(headers: &mut HeaderMap, auth: &PreparedCodexAuth) {
                 CODEX_ORIGINATOR
             }),
         );
-        headers.insert(
-            HeaderName::from_static("version"),
-            HeaderValue::from_static(if desktop {
-                "0.153.4"
-            } else {
-                CODEX_CLI_VERSION
-            }),
-        );
+        if let Ok(value) = HeaderValue::from_str(&target_version) {
+            headers.insert(HeaderName::from_static("version"), value);
+        }
     }
+}
+
+fn rewrite_official_codex_user_agent(
+    user_agent: &str,
+    originator: &str,
+    new_version: &str,
+) -> Option<String> {
+    let rest = user_agent.strip_prefix(originator)?.strip_prefix('/')?;
+    let suffix = rest.find([' ', '(']).map_or("", |idx| &rest[idx..]);
+    Some(format!("{originator}/{new_version}{suffix}"))
 }
 
 fn official_codex_identity(user_agent: &str) -> Option<(&'static str, String)> {
@@ -4578,50 +4624,77 @@ mod tests {
                 account_id: "account-123".to_string(),
                 installation_id: "00000000-0000-4000-8000-000000000001".to_string(),
             },
+            "0.177.3",
         );
 
-        assert_eq!(headers[USER_AGENT], CODEX_USER_AGENT);
+        assert_eq!(headers[USER_AGENT], codex_cli_user_agent("0.177.3"));
         assert_eq!(headers["originator"], CODEX_ORIGINATOR);
-        assert_eq!(headers["version"], CODEX_CLI_VERSION);
+        assert_eq!(headers["version"], "0.177.3");
         assert_eq!(
             headers["x-codex-installation-id"],
             "00000000-0000-4000-8000-000000000001"
         );
         assert_eq!(headers["chatgpt-account-id"], "account-123");
         assert_eq!(headers[AUTHORIZATION], "Bearer access-token");
+        assert_eq!(
+            codex_models_url("0.177.3"),
+            "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3"
+        );
     }
 
     #[test]
-    fn codex_headers_preserve_official_client_identity_and_derive_version() {
+    fn codex_headers_preserve_newer_official_client_and_lift_older_versions() {
         let auth = PreparedCodexAuth {
             access_token: "synthetic-access".into(),
             account_id: "synthetic-account".into(),
             installation_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         for agent in [
-            "codex-tui/0.163.0 (Windows 10.0; x86_64)",
-            "codex_cli_rs/0.163.0 (Linux; x86_64)",
-            "codex_vscode/0.163.0",
-            "Codex Desktop/0.153.4 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.901.51231)",
+            "codex-tui/0.178.0 (Windows 10.0; x86_64)",
+            "codex_cli_rs/0.177.3 (Linux; x86_64)",
+            "codex_vscode/0.179.1",
+            "Codex Desktop/0.178.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.901.51231)",
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(USER_AGENT, HeaderValue::from_static(agent));
-            apply_codex_headers(&mut headers, &auth);
+            apply_codex_headers(&mut headers, &auth, "0.177.3");
             assert_eq!(headers[USER_AGENT], agent);
-            let expected_version = if agent.starts_with("Codex Desktop/") {
-                "0.153.4"
+            let expected_version = if agent.contains("0.179.1") {
+                "0.179.1"
+            } else if agent.contains("0.178.0") {
+                "0.178.0"
             } else {
-                "0.163.0"
+                "0.177.3"
             };
             assert_eq!(headers["version"], expected_version);
             assert_eq!(headers["x-codex-installation-id"], auth.installation_id);
         }
+
+        // Older official Codex clients are lifted cleanly in both User-Agent and version header.
+        for (agent, expected_ua) in [
+            (
+                "codex-tui/0.163.0 (Windows 10.0; x86_64)",
+                "codex-tui/0.177.3 (Windows 10.0; x86_64)",
+            ),
+            ("codex_vscode/0.163.0", "codex_vscode/0.177.3"),
+            (
+                "Codex Desktop/0.153.4 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.901.51231)",
+                "Codex Desktop/0.177.3 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.901.51231)",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(USER_AGENT, HeaderValue::from_static(agent));
+            apply_codex_headers(&mut headers, &auth, "0.177.3");
+            assert_eq!(headers[USER_AGENT], expected_ua);
+            assert_eq!(headers["version"], "0.177.3");
+        }
+
         for agent in ["other-client/1.0", "codex-tui/", ""] {
             let mut headers = HeaderMap::new();
             headers.insert(USER_AGENT, HeaderValue::from_static(agent));
-            apply_codex_headers(&mut headers, &auth);
-            assert_eq!(headers[USER_AGENT], CODEX_USER_AGENT);
-            assert_eq!(headers["version"], CODEX_CLI_VERSION);
+            apply_codex_headers(&mut headers, &auth, "0.177.3");
+            assert_eq!(headers[USER_AGENT], codex_cli_user_agent("0.177.3"));
+            assert_eq!(headers["version"], "0.177.3");
         }
     }
 
@@ -4692,10 +4765,10 @@ mod tests {
             "originator",
             HeaderValue::from_static(CODEX_DESKTOP_ORIGINATOR),
         );
-        apply_codex_headers(&mut headers, &auth);
-        assert_eq!(headers[USER_AGENT], CODEX_DESKTOP_USER_AGENT);
+        apply_codex_headers(&mut headers, &auth, "0.177.3");
+        assert_eq!(headers[USER_AGENT], codex_desktop_user_agent("0.177.3"));
         assert_eq!(headers["originator"], CODEX_DESKTOP_ORIGINATOR);
-        assert_eq!(headers["version"], "0.153.4");
+        assert_eq!(headers["version"], "0.177.3");
     }
 
     #[test]

@@ -2225,10 +2225,101 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
                     .bind(provider_id)
                     .execute(&mut *tx)
                     .await?;
-                if upstream_models.is_empty() {
-                    tx.commit().await?;
-                    return Ok(());
+                if !upstream_models.is_empty() {
+                    let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(
+                        "INSERT INTO provider_models (provider_id, upstream_model, alias, enabled, available, responses_via_chat_enabled, messages_via_chat_enabled, created_at_ms, updated_at_ms) ",
+                    );
+                    builder.push_values(upstream_models, |mut row, model| {
+                        row.push_bind(provider_id);
+                        row.push_bind(model);
+                        row.push_bind(Option::<String>::None);
+                        row.push_bind(1_i64);
+                        row.push_bind(1_i64);
+                        row.push_bind(0_i64);
+                        row.push_bind(0_i64);
+                        row.push_bind(now_ms);
+                        row.push_bind(now_ms);
+                    });
+                    builder.push(
+                        " ON CONFLICT(provider_id, upstream_model) DO UPDATE SET available = 1, updated_at_ms = excluded.updated_at_ms",
+                    );
+                    builder.build().execute(&mut *tx).await?;
                 }
+                sqlx::query(
+                    "UPDATE provider_models SET available = 1, updated_at_ms = ? \
+                     WHERE provider_id = ? AND upstream_model IN ( \
+                       SELECT DISTINCT ukm.model_name \
+                       FROM upstream_key_models ukm \
+                       JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                       WHERE uk.provider_id = ? AND ukm.enabled = 1 \
+                     )",
+                )
+                .bind(now_ms)
+                .bind(provider_id)
+                .bind(provider_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            Database::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("UPDATE provider_models SET available = FALSE, updated_at_ms = $1 WHERE provider_id = $2")
+                    .bind(now_ms)
+                    .bind(provider_id)
+                    .execute(&mut *tx)
+                    .await?;
+                if !upstream_models.is_empty() {
+                    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
+                        "INSERT INTO provider_models (provider_id, upstream_model, alias, enabled, available, responses_via_chat_enabled, messages_via_chat_enabled, created_at_ms, updated_at_ms) ",
+                    );
+                    builder.push_values(upstream_models, |mut row, model| {
+                        row.push_bind(provider_id);
+                        row.push_bind(model);
+                        row.push_bind(Option::<String>::None);
+                        row.push_bind(true);
+                        row.push_bind(true);
+                        row.push_bind(false);
+                        row.push_bind(false);
+                        row.push_bind(now_ms);
+                        row.push_bind(now_ms);
+                    });
+                    builder.push(
+                        " ON CONFLICT (provider_id, upstream_model) DO UPDATE SET available = TRUE, updated_at_ms = excluded.updated_at_ms",
+                    );
+                    builder.build().execute(&mut *tx).await?;
+                }
+                sqlx::query(
+                    "UPDATE provider_models SET available = TRUE, updated_at_ms = $1 \
+                     WHERE provider_id = $2 AND upstream_model IN ( \
+                       SELECT DISTINCT ukm.model_name \
+                       FROM upstream_key_models ukm \
+                       JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                       WHERE uk.provider_id = $3 AND ukm.enabled = TRUE \
+                     )",
+                )
+                .bind(now_ms)
+                .bind(provider_id)
+                .bind(provider_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn add_provider_models(
+        &self,
+        provider_id: i64,
+        upstream_models: &[String],
+        now_ms: i64,
+    ) -> Result<(), DbError> {
+        if upstream_models.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Database::Sqlite(pool) => {
                 let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(
                     "INSERT INTO provider_models (provider_id, upstream_model, alias, enabled, available, responses_via_chat_enabled, messages_via_chat_enabled, created_at_ms, updated_at_ms) ",
                 );
@@ -2246,21 +2337,10 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
                 builder.push(
                     " ON CONFLICT(provider_id, upstream_model) DO UPDATE SET available = 1, updated_at_ms = excluded.updated_at_ms",
                 );
-                builder.build().execute(&mut *tx).await?;
-                tx.commit().await?;
+                builder.build().execute(pool).await?;
                 Ok(())
             }
             Database::Postgres(pool) => {
-                let mut tx = pool.begin().await?;
-                sqlx::query("UPDATE provider_models SET available = FALSE, updated_at_ms = $1 WHERE provider_id = $2")
-                    .bind(now_ms)
-                    .bind(provider_id)
-                    .execute(&mut *tx)
-                    .await?;
-                if upstream_models.is_empty() {
-                    tx.commit().await?;
-                    return Ok(());
-                }
                 let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
                     "INSERT INTO provider_models (provider_id, upstream_model, alias, enabled, available, responses_via_chat_enabled, messages_via_chat_enabled, created_at_ms, updated_at_ms) ",
                 );
@@ -2278,10 +2358,29 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
                 builder.push(
                     " ON CONFLICT (provider_id, upstream_model) DO UPDATE SET available = TRUE, updated_at_ms = excluded.updated_at_ms",
                 );
-                builder.build().execute(&mut *tx).await?;
-                tx.commit().await?;
+                builder.build().execute(pool).await?;
                 Ok(())
             }
+        }
+    }
+
+    pub async fn upstream_key_provider_id(
+        &self,
+        upstream_key_id: i64,
+    ) -> Result<Option<i64>, DbError> {
+        match self {
+            Database::Sqlite(pool) => Ok(sqlx::query_scalar(
+                "SELECT provider_id FROM upstream_keys WHERE id = ?",
+            )
+            .bind(upstream_key_id)
+            .fetch_optional(pool)
+            .await?),
+            Database::Postgres(pool) => Ok(sqlx::query_scalar(
+                "SELECT provider_id FROM upstream_keys WHERE id = $1",
+            )
+            .bind(upstream_key_id)
+            .fetch_optional(pool)
+            .await?),
         }
     }
 
@@ -8996,6 +9095,88 @@ CREATE TABLE stats_events (
         assert!(model_a.available);
         assert!(model_a.responses_via_chat_enabled);
         assert!(!model_b.available);
+
+        // Manually adding models registers new entries without marking existing models unavailable.
+        db.add_provider_models(
+            provider_id,
+            &["gpt-6.3-astra".to_string(), "model-b".to_string()],
+            5,
+        )
+        .await
+        .expect("add provider models");
+        let after_add = db
+            .list_provider_models_by_provider(provider_id)
+            .await
+            .expect("list after manual add");
+        assert!(
+            after_add
+                .iter()
+                .find(|m| m.upstream_model == "gpt-6.3-astra")
+                .is_some_and(|m| m.enabled && m.available)
+        );
+        assert!(
+            after_add
+                .iter()
+                .find(|m| m.upstream_model == "model-a")
+                .is_some_and(|m| !m.enabled && m.available)
+        );
+        assert!(
+            after_add
+                .iter()
+                .find(|m| m.upstream_model == "model-b")
+                .is_some_and(|m| m.available)
+        );
+
+        // Subsequent provider sync preserves models pinned by enabled upstream_key_models.
+        let key_id = db
+            .insert_upstream_key(
+                "test-master-key",
+                provider_id,
+                "codex-acct",
+                "secret-plaintext",
+                true,
+                100,
+                1,
+                6,
+            )
+            .await
+            .expect("insert key");
+        assert_eq!(
+            db.upstream_key_provider_id(key_id)
+                .await
+                .expect("key provider"),
+            Some(provider_id)
+        );
+        assert_eq!(
+            db.upstream_key_provider_id(999_999)
+                .await
+                .expect("missing key provider"),
+            None
+        );
+        db.upsert_upstream_key_models(key_id, &["gpt-6.3-astra".to_string()], 7)
+            .await
+            .expect("pin key model");
+        db.upsert_provider_models(provider_id, &["model-a".to_string()], 8)
+            .await
+            .expect("sync again");
+        let after_resync = db
+            .list_provider_models_by_provider(provider_id)
+            .await
+            .expect("list after resync");
+        assert!(
+            after_resync
+                .iter()
+                .find(|m| m.upstream_model == "gpt-6.3-astra")
+                .is_some_and(|m| m.available),
+            "key-pinned model should remain available after sync"
+        );
+        assert!(
+            after_resync
+                .iter()
+                .find(|m| m.upstream_model == "model-b")
+                .is_some_and(|m| !m.available),
+            "unpinned vanished model should still become unavailable after sync"
+        );
     }
 
     #[tokio::test]
