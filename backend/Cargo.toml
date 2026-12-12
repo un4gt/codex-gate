@@ -1,6 +1,6 @@
 [package]
 name = "backend"
-version = "0.0.65-beta"
+version = "0.0.66-beta"
 edition = "2024"
 
 [features]
