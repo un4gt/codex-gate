@@ -34,6 +34,111 @@ fn parse_major_version(line: &str) -> Option<u32> {
     None
 }
 
+// Kilo and OpenCode 1 use the same AI SDK config. OpenCode 2 needs
+// `providers` (plural) and a package for the protocol of each model.
+pub(super) fn provider_config(ctx: &LaunchContext<'_>, v2: bool) -> CliResult<Value> {
+    let protocols: &[&str] = if v2 {
+        &["chat_completions", "responses", "messages", "gemini"]
+    } else {
+        &["chat_completions", "responses", "messages"]
+    };
+    let routes = super::model_routes(ctx.bootstrap, ctx.requested_model, protocols, "gpt-5.4")?;
+    let root = crate::config::gateway_root(ctx.gateway_url);
+    let mut models = Map::new();
+    for route in &routes {
+        let mut model = json!({ "name": route.id });
+        let package = match route.protocol {
+            "responses" => "openai",
+            "messages" => "anthropic",
+            "gemini" => "google",
+            _ => "openai-compatible",
+        };
+        if v2 {
+            model["package"] = json!(format!("@opencode/ai/providers/{package}"));
+            if route.protocol == "gemini" {
+                model["settings"] = json!({ "baseURL": format!("{root}/v1beta") });
+            }
+        } else if package != "openai-compatible" {
+            model["provider"] = json!({ "npm": format!("@ai-sdk/{package}") });
+        }
+        models.insert(route.id.to_string(), model);
+    }
+    let options = json!({
+        "baseURL": format!("{root}/v1"),
+        "apiKey": "{env:FARO_API_KEY}",
+    });
+    let mut config = if v2 {
+        json!({
+            "providers": {
+                "faro": {
+                    "name": "Faro",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": options,
+                    "models": models,
+                }
+            }
+        })
+    } else {
+        json!({
+            "provider": {
+                "faro": {
+                    "name": "Faro",
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": options,
+                    "models": models,
+                }
+            }
+        })
+    };
+    if ctx.requested_model.is_some() || ctx.bootstrap.is_some() {
+        config["model"] = json!(format!("faro/{}", routes[0].id));
+    }
+    Ok(config)
+}
+
+pub(super) fn launch_args(ctx: &LaunchContext<'_>, v2: bool) -> Vec<String> {
+    let mut args = ctx.passthrough_args.to_vec();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "--" => break,
+            "--server" | "--session" | "-s" | "--prompt" | "-p" | "--log-level"
+            | "--completions" | "--agent" | "--model" | "-m" => index += 2,
+            flag if flag.starts_with('-') => index += 1,
+            _ => break,
+        }
+    }
+    let command = args.get(index).map(String::as_str);
+    let session = matches!(command, Some("run" | "mini"));
+    let tui = !session && command.is_none_or(|arg| arg == "--" || Path::new(arg).is_dir());
+    let insert_at = if tui { 0 } else { index + 1 };
+    let flags = || args.iter().take_while(|arg| arg.as_str() != "--");
+    let mut extra = Vec::new();
+    if (session || (tui && !v2))
+        && let Some(model) = ctx.requested_model
+        && !flags().any(|arg| {
+            matches!(arg.as_str(), "-m" | "--model")
+                || arg.starts_with("--model=")
+                || arg.starts_with("-m=")
+        })
+    {
+        extra.extend(["-m".to_string(), format!("faro/{model}")]);
+    }
+    // A shared OpenCode 2 server may already be running with unrelated credentials.
+    if v2
+        && (session || tui || command == Some("models"))
+        && !flags().any(|arg| {
+            matches!(arg.as_str(), "--standalone" | "--server") || arg.starts_with("--server=")
+        })
+    {
+        extra.push("--standalone".into());
+    }
+    if !extra.is_empty() {
+        args.splice(insert_at..insert_at, extra);
+    }
+    args
+}
+
 impl AgentAdapter for OpenCodeAdapter {
     fn id(&self) -> &'static str {
         "opencode"
@@ -51,63 +156,8 @@ impl AgentAdapter for OpenCodeAdapter {
         let program = resolve_program(self, ctx.dry_run)?;
         let major = detect_opencode_major(&program);
 
-        let base = ctx.gateway_url.trim().trim_end_matches('/');
-        let base_v1 = if base.ends_with("/v1") {
-            base.to_string()
-        } else {
-            format!("{base}/v1")
-        };
-
-        let mut models_map = Map::new();
-        if let Some(requested) = ctx.requested_model {
-            models_map.insert(requested.to_string(), json!({ "name": requested }));
-        }
-        if let Some(bootstrap) = ctx.bootstrap {
-            for model in &bootstrap.models {
-                if model
-                    .protocols
-                    .iter()
-                    .any(|p| p == "chat_completions" || p == "responses")
-                    && !models_map.contains_key(&model.id)
-                {
-                    models_map.insert(model.id.clone(), json!({ "name": model.id }));
-                }
-            }
-        }
-        if models_map.is_empty() {
-            models_map.insert("default".to_string(), json!({ "name": "default" }));
-        }
-
-        let provider_entry = if major >= 2 {
-            json!({
-                "package": "@opencode/ai/providers/openai-compatible",
-                "name": "Faro",
-                "settings": {
-                    "baseURL": base_v1,
-                    "apiKey": "{env:FARO_API_KEY}",
-                },
-                "models": models_map,
-            })
-        } else {
-            json!({
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "Faro",
-                "options": {
-                    "baseURL": base_v1,
-                    "apiKey": "{env:FARO_API_KEY}",
-                },
-                "models": models_map,
-            })
-        };
-
-        let mut root = Map::new();
-        root.insert("provider".to_string(), json!({ "faro": provider_entry }));
-        if let Some(model) = ctx.requested_model {
-            root.insert("model".to_string(), Value::String(format!("faro/{model}")));
-        }
-
-        let config_pretty = serde_json::to_string_pretty(&Value::Object(root.clone()))?;
-        let config_compact = serde_json::to_string(&Value::Object(root))?;
+        let config = provider_config(ctx, major >= 2)?;
+        let config_pretty = serde_json::to_string_pretty(&config)?;
         let config_path = ctx
             .ephemeral
             .write_secret_file("opencode.json", config_pretty.as_bytes())?;
@@ -119,38 +169,21 @@ impl AgentAdapter for OpenCodeAdapter {
                 config_path.to_string_lossy().into_owned(),
             ),
         ];
-        let mut env_remove = Vec::new();
+        let mut env_remove = vec!["OPENCODE_CONFIG_CONTENT".to_string()];
         if major >= 2 {
-            env_set.push(("OPENCODE_CLI_CONFIG_CONTENT".to_string(), config_compact));
+            env_set.push((
+                "OPENCODE_CLI_CONFIG_CONTENT".to_string(),
+                serde_json::to_string(&config)?,
+            ));
         } else {
-            env_remove.push("OPENCODE_CONFIG_CONTENT".to_string());
+            env_remove.push("OPENCODE_CLI_CONFIG_CONTENT".to_string());
         }
         if ctx.no_telemetry {
             env_set.push(("OPENCODE_DISABLE_MODELS_FETCH".to_string(), "1".to_string()));
             env_set.push(("OPENCODE_DISABLE_AUTOUPDATE".to_string(), "1".to_string()));
         }
 
-        let mut args = Vec::new();
-        match ctx.passthrough_args.first().map(String::as_str) {
-            Some("run") => {
-                args.push("run".to_string());
-                if let Some(model) = ctx.requested_model {
-                    args.push("-m".to_string());
-                    args.push(format!("faro/{model}"));
-                }
-                args.extend(ctx.passthrough_args.iter().skip(1).cloned());
-            }
-            Some("debug") => {
-                args.extend(ctx.passthrough_args.iter().cloned());
-            }
-            _ => {
-                if let Some(model) = ctx.requested_model {
-                    args.push("-m".to_string());
-                    args.push(format!("faro/{model}"));
-                }
-                args.extend(ctx.passthrough_args.iter().cloned());
-            }
-        }
+        let args = launch_args(ctx, major >= 2);
 
         Ok(LaunchPlan {
             program,
@@ -202,6 +235,9 @@ mod tests {
                 .content
                 .contains("{env:FARO_API_KEY}")
         );
-        assert!(plan.args.contains(&"faro/gpt-5.4".to_string()));
+        let config: Value = serde_json::from_str(&plan.generated_files[0].content).unwrap();
+        assert_eq!(config["model"], "faro/gpt-5.4");
+        assert_eq!(launch_args(&ctx, true), ["--standalone"]);
+        assert_eq!(launch_args(&ctx, false), ["-m", "faro/gpt-5.4"]);
     }
 }

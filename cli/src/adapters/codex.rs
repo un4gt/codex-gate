@@ -1,5 +1,5 @@
 use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::runner::LaunchPlan;
 
 pub struct CodexAdapter;
@@ -56,10 +56,64 @@ impl AgentAdapter for CodexAdapter {
             "-c".to_string(),
             format!("model_providers.faro.supports_websockets={supports_ws}"),
             "-c".to_string(),
-            "model_providers.faro.env_key='FARO_API_KEY'".to_string(),
-            "-c".to_string(),
             "features.api_key_model_discovery=true".to_string(),
         ];
+
+        let config_path = crate::setup::resolve_target_config_path("codex")?;
+        let config = if config_path.try_exists()? {
+            std::fs::read_to_string(&config_path)?
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|err| CliError::new(format!("invalid Codex config: {err}")))?
+        } else {
+            toml_edit::DocumentMut::new()
+        };
+        if crate::codex_catalog::has_invalid_astra_effort(&config, ctx.requested_model) {
+            args.extend(["-c".into(), "model_reasoning_effort='low'".into()]);
+        }
+        let provider = config
+            .get("model_providers")
+            .and_then(|providers| providers.get("faro"));
+        if provider.is_some_and(|p| p.get("auth").is_some()) {
+            if provider.is_some_and(|p| p.get("env_key").is_some()) {
+                return Err(CliError::new(
+                    "conflicting Faro credentials in Codex config. Re-run `faro setup codex` to repair it.",
+                ));
+            }
+            // Use this invocation's credential even if setup was for a different profile.
+            let helper = std::env::current_exe()?;
+            args.extend([
+                "-c".into(),
+                format!(
+                    "model_providers.faro.auth.command={}",
+                    toml_literal(&helper.to_string_lossy())
+                ),
+                "-c".into(),
+                format!(
+                    "model_providers.faro.auth.args=['--gateway',{},'auth','token']",
+                    toml_literal(base)
+                ),
+            ]);
+        } else {
+            args.extend([
+                "-c".into(),
+                "model_providers.faro.env_key='FARO_API_KEY'".into(),
+            ]);
+        }
+        if let Some(bootstrap) = ctx.bootstrap
+            && let Some(catalog) =
+                crate::codex_catalog::prepare(&base_v1, ctx.api_key, bootstrap, Some(&program))?
+        {
+            let file = ctx
+                .ephemeral
+                .write_secret_file("codex-catalog.json", &catalog)?;
+            args.extend([
+                "-c".into(),
+                format!(
+                    "model_catalog_json={}",
+                    toml_literal(&file.to_string_lossy())
+                ),
+            ]);
+        }
 
         if ctx.no_telemetry {
             args.push("-c".to_string());

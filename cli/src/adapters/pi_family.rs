@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
+use crate::adapters::{AgentAdapter, LaunchContext, ModelRoute, model_routes, resolve_program};
+use crate::client::BootstrapInfo;
+use crate::config::gateway_root;
 use crate::error::CliResult;
 use crate::runner::{EphemeralFilePreview, LaunchPlan};
 
@@ -10,84 +12,79 @@ pub struct PiAdapter;
 pub struct PrimeAgentAdapter;
 pub struct OmpAdapter;
 
-fn collect_pi_models(ctx: &LaunchContext<'_>) -> Vec<String> {
-    let mut models = Vec::new();
-    if let Some(requested) = ctx.requested_model {
-        models.push(requested.to_string());
-    }
-    if let Some(info) = ctx.bootstrap {
-        for m in &info.models {
-            if m.protocols
-                .iter()
-                .any(|p| p == "chat_completions" || p == "responses")
-                && !models.iter().any(|existing| existing == &m.id)
-            {
-                models.push(m.id.clone());
-            }
-        }
-    }
-    if models.is_empty() {
-        models.push("gpt-5.4".to_string());
-    }
-    models
-}
+const PI_PROTOCOLS: &[&str] = &["chat_completions", "responses", "messages", "gemini"];
 
-fn gateway_v1(gateway_url: &str) -> String {
-    let base = gateway_url.trim().trim_end_matches('/');
-    if base.ends_with("/v1") {
-        base.to_string()
-    } else {
-        format!("{base}/v1")
+pub(super) fn pi_endpoint(root: &str, protocol: &str) -> (&'static str, String) {
+    match protocol {
+        "responses" => ("openai-responses", format!("{root}/v1")),
+        "messages" => ("anthropic-messages", root.to_string()),
+        "gemini" => ("google-generative-ai", format!("{root}/v1beta")),
+        _ => ("openai-completions", format!("{root}/v1")),
     }
 }
 
-fn build_pi_models_json(base_v1: &str, models: &[String]) -> serde_json::Value {
-    let entries: Vec<_> = models
+pub fn pi_provider(gateway_url: &str, routes: &[ModelRoute<'_>], api_key: &str) -> Value {
+    let root = gateway_root(gateway_url);
+    let entries: Vec<_> = routes
         .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "name": id,
+        .map(|route| {
+            let (api, base_url) = pi_endpoint(root, route.protocol);
+            let mut entry = json!({
+                "id": route.id,
+                "name": route.id,
+                "api": api,
+                "baseUrl": base_url,
                 "reasoning": true,
-                "input": ["text"],
+                "input": ["text", "image"],
                 "contextWindow": 200000,
-                "maxTokens": 16384,
-            })
+                "maxTokens": 32768,
+            });
+            if route.id == "gpt-6.3-astra" && route.protocol == "responses" {
+                entry["thinkingLevelMap"] = json!({
+                    "off": null, "minimal": null, "xhigh": "xhigh", "max": "max"
+                });
+            }
+            entry
         })
         .collect();
     json!({
-        "providers": {
-            "faro": {
-                "baseUrl": base_v1,
-                "api": "openai-completions",
-                "apiKey": "$FARO_API_KEY",
-                "authHeader": true,
-                "models": entries,
-            }
-        }
+        "baseUrl": format!("{root}/v1"),
+        "apiKey": api_key,
+        "authHeader": true,
+        "models": entries,
     })
 }
 
-fn build_omp_models_yml(base_v1: &str, models: &[String]) -> String {
-    let mut out = String::new();
-    out.push_str("providers:\n");
-    out.push_str("  faro:\n");
-    out.push_str(&format!("    baseUrl: \"{}\"\n", base_v1));
+pub fn pi_routes<'a>(
+    bootstrap: Option<&'a BootstrapInfo>,
+    requested: Option<&'a str>,
+) -> CliResult<Vec<ModelRoute<'a>>> {
+    model_routes(bootstrap, requested, PI_PROTOCOLS, "gpt-5.4")
+}
+
+fn build_omp_models_yml(gateway_url: &str, routes: &[ModelRoute<'_>]) -> CliResult<String> {
+    let root = gateway_root(gateway_url);
+    let mut out = String::from("providers:\n  faro:\n");
+    let base_v1 = serde_json::to_string(&format!("{root}/v1"))?;
+    out.push_str(&format!("    baseUrl: {base_v1}\n"));
     out.push_str("    api: openai-completions\n");
     out.push_str("    apiKey: FARO_API_KEY\n");
     out.push_str("    authHeader: true\n");
     out.push_str("    models:\n");
-    for id in models {
-        let escaped = id.replace('"', "\\\"");
-        out.push_str(&format!("      - id: \"{escaped}\"\n"));
-        out.push_str(&format!("        name: \"{escaped}\"\n"));
-        out.push_str("        api: openai-completions\n");
+    for route in routes {
+        let (api, base_url) = pi_endpoint(root, route.protocol);
+        let id = serde_json::to_string(route.id)?;
+        let url = serde_json::to_string(&base_url)?;
+        out.push_str(&format!("      - id: {id}\n"));
+        out.push_str(&format!("        name: {id}\n"));
+        out.push_str(&format!("        api: {api}\n"));
+        out.push_str(&format!("        baseUrl: {url}\n"));
         out.push_str("        contextWindow: 200000\n");
         out.push_str("        maxTokens: 16384\n");
         out.push_str("        input:\n");
         out.push_str("          - text\n");
     }
-    out
+    Ok(out)
 }
 
 fn user_sessions_dir(rel_parts: &[&str]) -> Option<PathBuf> {
@@ -113,9 +110,10 @@ impl AgentAdapter for PiAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let base_v1 = gateway_v1(ctx.gateway_url);
-        let models = collect_pi_models(ctx);
-        let models_json = serde_json::to_string_pretty(&build_pi_models_json(&base_v1, &models))?;
+        let models = pi_routes(ctx.bootstrap, ctx.requested_model)?;
+        let provider = pi_provider(ctx.gateway_url, &models, "$FARO_API_KEY");
+        let models_json =
+            serde_json::to_string_pretty(&json!({ "providers": { "faro": provider } }))?;
         let models_path = ctx
             .ephemeral
             .write_secret_file("models.json", models_json.as_bytes())?;
@@ -125,11 +123,9 @@ impl AgentAdapter for PiAdapter {
             ctx.ephemeral.path().to_string_lossy().into_owned(),
             "--provider".to_string(),
             "faro".to_string(),
+            "--model".to_string(),
+            models[0].id.to_string(),
         ];
-        if let Some(model) = ctx.requested_model {
-            args.push("--model".to_string());
-            args.push(model.to_string());
-        }
         if let Some(sessions) = user_sessions_dir(&[".pi", "agent", "sessions"]) {
             args.push("--session-dir".to_string());
             args.push(sessions.to_string_lossy().into_owned());
@@ -171,19 +167,21 @@ impl AgentAdapter for PrimeAgentAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let base_v1 = gateway_v1(ctx.gateway_url);
-        let models = collect_pi_models(ctx);
-        let models_json = serde_json::to_string_pretty(&build_pi_models_json(&base_v1, &models))?;
+        let models = pi_routes(ctx.bootstrap, ctx.requested_model)?;
+        let provider = pi_provider(ctx.gateway_url, &models, "$FARO_API_KEY");
+        let models_json =
+            serde_json::to_string_pretty(&json!({ "providers": { "faro": provider } }))?;
         let models_path = ctx
             .ephemeral
             .write_secret_file("models.json", models_json.as_bytes())?;
         let daemon_socket = ctx.ephemeral.path().join("pa-daemon.sock");
 
-        let mut args = vec!["--provider".to_string(), "faro".to_string()];
-        if let Some(model) = ctx.requested_model {
-            args.push("--model".to_string());
-            args.push(model.to_string());
-        }
+        let mut args = vec![
+            "--provider".to_string(),
+            "faro".to_string(),
+            "--model".to_string(),
+            models[0].id.to_string(),
+        ];
         if let Some(sessions) = user_sessions_dir(&[".prime", "agent", "sessions"]) {
             args.push("--session-dir".to_string());
             args.push(sessions.to_string_lossy().into_owned());
@@ -229,18 +227,13 @@ impl AgentAdapter for OmpAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let base_v1 = gateway_v1(ctx.gateway_url);
-        let models = collect_pi_models(ctx);
-        let models_yml = build_omp_models_yml(&base_v1, &models);
+        let models = pi_routes(ctx.bootstrap, ctx.requested_model)?;
+        let models_yml = build_omp_models_yml(ctx.gateway_url, &models)?;
         let models_path = ctx
             .ephemeral
             .write_secret_file("models.yml", models_yml.as_bytes())?;
 
-        let mut args = Vec::new();
-        if let Some(model) = ctx.requested_model {
-            args.push("--model".to_string());
-            args.push(format!("faro/{model}"));
-        }
+        let mut args = vec!["--model".to_string(), format!("faro/{}", models[0].id)];
         if let Some(sessions) = user_sessions_dir(&[".omp", "agent", "sessions"]) {
             args.push("--session-dir".to_string());
             args.push(sessions.to_string_lossy().into_owned());

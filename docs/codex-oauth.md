@@ -160,7 +160,9 @@ wire_api = "responses"
 
 目录复用网关的 Responses 路由规则，只包含调用方 API Key 授权、Provider/端点/Key 启用、模型库存及白名单允许的模型；OAuth 账号还必须处于可路由状态。仅支持 Chat 且未开启 Responses 转换的模型不会进入 Codex 目录。普通 `/v1/models` 的现有行为不变。
 
-能力数据来自随程序嵌入的官方 Codex `rust-v0.170.0` 固定快照，[来源、校验值和更新方式](../backend/assets/codex/README.md)均已记录。已知原生 Responses 模型保留完整元数据；指向同一真实模型的别名使用该模型的能力并保留别名身份。未知模型、多目标异构别名、Responses→Chat 转换使用保守元数据，不声明未经确认的推理档位、上下文容量、图片输入或 Responses Lite 支持。目录中的 `supported_in_api=true` 表示可经本项目 Responses API 路由，不表示用户持有 OpenAI 官方 API 权限。
+网关采用官方 Codex `rust-v0.180.0` 固定快照，详见[来源、校验值和更新方式](../backend/assets/codex/README.md)。网关保留官方可见性，`codex-auto-review` 等隐藏模型不会出现在选择器中。GPT-6.3 Astra 默认使用 `low`，菜单提供 `low`、`medium`、`high`、`xhigh`、`max` 五档。指向同一真实模型的别名保留别名身份并使用目标模型的能力。未知模型、多目标异构别名和 Responses→Chat 转换使用保守元数据。目录中的 `supported_in_api=true` 表示可经本项目的 Responses API 路由。
+
+`faro codex` 启动时会读取本机 Codex 的内置目录，补充匹配的原生模型信息。`faro setup codex` 在配置时写入相同的目录快照。使用 `faro models codex` 调整本地选择器时，网关的授权范围保持不变。参见 [CLI 使用说明](../cli/README.md#codex-model-picker)。
 
 这是固定能力快照与本项目实时路由权限的组合，不是从每个 OAuth 账号实时获取的官方目录，也不代表该账号拥有快照里全部功能。目录不会扩大现有模型库存；仍需先在管理台同步并启用模型。响应按官方优先级排序，最多 1 MiB；超限时返回能完整容纳的有序模型前缀并记录警告，不截断 JSON。对于 `client_version >= 0.159.2` 的三段数字版本，移除与 `model_messages` 重复的旧 `base_instructions`；旧版或无法识别的版本保留兼容字段。
 
@@ -171,7 +173,7 @@ cargo test --manifest-path backend/Cargo.toml --locked
 python scripts/run_codex_catalog_regression.py --codex /path/to/native/codex
 ```
 
-回归使用临时数据库、合成凭据和本地上游，覆盖协议协商、权限、别名、转换、禁用与 OAuth 账号失效；可省略 `--codex` 仅运行网关回归。指定原生 Codex 可执行文件时，用独立 `CODEX_HOME` 启动 `app-server` 并调用 `model/list`，验证真实 CLI 能解码目录和显示模型；不读取现有登录文件、不进行真实推理。此快照已通过 `codex-cli 0.169.0` 和 `0.170.0` 验证。若本地运行实例占用默认构建产物，可设置独立 `CARGO_TARGET_DIR` 后运行。
+回归使用临时数据库、合成凭据和本地上游，覆盖协议协商、权限、别名、转换、禁用与 OAuth 账号失效。指定原生 Codex 可执行文件时，脚本用独立的 `CODEX_HOME` 启动 `app-server`，调用 `model/list` 验证模型与推理档位。省略 `--codex` 可仅运行网关回归。此快照已通过 `codex-cli 0.170.0` 和 `0.180.0` 验证。若本地运行实例占用默认构建产物，可设置独立 `CARGO_TARGET_DIR` 后运行。
 
 ## GPT-6.2 多轮缓存排查
 

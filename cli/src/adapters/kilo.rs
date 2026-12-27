@@ -1,5 +1,6 @@
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
+use crate::adapters::opencode::{launch_args, provider_config};
 use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
 use crate::error::CliResult;
 use crate::runner::{EphemeralFilePreview, LaunchPlan};
@@ -21,83 +22,16 @@ impl AgentAdapter for KiloAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let base = ctx.gateway_url.trim().trim_end_matches('/');
-        let base_v1 = if base.ends_with("/v1") {
-            base.to_string()
-        } else {
-            format!("{base}/v1")
-        };
-
-        let mut models_map = Map::new();
-        if let Some(requested) = ctx.requested_model {
-            models_map.insert(requested.to_string(), json!({ "name": requested }));
-        }
-        if let Some(info) = ctx.bootstrap {
-            for m in &info.models {
-                if m.protocols
-                    .iter()
-                    .any(|p| p == "chat_completions" || p == "responses")
-                    && !models_map.contains_key(&m.id)
-                {
-                    models_map.insert(m.id.clone(), json!({ "name": m.id }));
-                }
-            }
-        }
-        if models_map.is_empty() {
-            models_map.insert("gpt-5.4".to_string(), json!({ "name": "gpt-5.4" }));
-        }
-
-        let mut root = Map::new();
-        root.insert(
-            "provider".to_string(),
-            json!({
-                "faro": {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "name": "Faro",
-                    "options": {
-                        "baseURL": base_v1,
-                        "apiKey": "{env:FARO_API_KEY}",
-                    },
-                    "models": models_map,
-                }
-            }),
-        );
-        if let Some(model) = ctx.requested_model {
-            root.insert("model".to_string(), Value::String(format!("faro/{model}")));
-        }
+        let mut config = provider_config(ctx, false)?;
         if ctx.no_telemetry {
-            root.insert(
-                "experimental".to_string(),
-                json!({ "openTelemetry": false }),
-            );
+            config["experimental"] = json!({ "openTelemetry": false });
         }
-
-        let config_pretty = serde_json::to_string_pretty(&Value::Object(root))?;
+        let config_pretty = serde_json::to_string_pretty(&config)?;
         let config_path = ctx
             .ephemeral
             .write_secret_file("kilo.json", config_pretty.as_bytes())?;
 
-        let mut args = Vec::new();
-        match ctx.passthrough_args.first().map(String::as_str) {
-            Some("run") => {
-                args.push("run".to_string());
-                if let Some(model) = ctx.requested_model {
-                    args.push("-m".to_string());
-                    args.push(format!("faro/{model}"));
-                }
-                args.extend(ctx.passthrough_args.iter().skip(1).cloned());
-            }
-            Some("debug") => {
-                args.extend(ctx.passthrough_args.iter().cloned());
-            }
-            _ => {
-                if let Some(model) = ctx.requested_model {
-                    args.push("-m".to_string());
-                    args.push(format!("faro/{model}"));
-                }
-                args.extend(ctx.passthrough_args.iter().cloned());
-            }
-        }
+        let args = launch_args(ctx, false);
 
         // Support both modern Kilo v7+ (`KILO_CONFIG`) and OpenCode-lineage `@kilocode/cli` v1.x
         // (`OPENCODE_CONFIG`). Clear `*_CONFIG_CONTENT` so file-based `{env:FARO_API_KEY}`
@@ -109,10 +43,22 @@ impl AgentAdapter for KiloAdapter {
             ("OPENCODE_CONFIG".to_string(), config_path_str),
         ];
         if ctx.no_telemetry {
+            // Kilo 1 initializes telemetry from the global file before reading KILO_CONFIG.
+            ctx.ephemeral.write_secret_file(
+                "xdg/kilo/opencode.json",
+                br#"{"experimental":{"openTelemetry":false}}"#,
+            )?;
+            env_set.push((
+                "XDG_CONFIG_HOME".to_string(),
+                ctx.ephemeral
+                    .path()
+                    .join("xdg")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
             env_set.push(("OPENCODE_DISABLE_MODELS_FETCH".to_string(), "1".to_string()));
             env_set.push(("OPENCODE_DISABLE_AUTOUPDATE".to_string(), "1".to_string()));
             env_set.push(("KILO_DISABLE_SESSION_INGEST".to_string(), "1".to_string()));
-            env_set.push(("POSTHOG_API_KEY".to_string(), String::new()));
         }
         Ok(LaunchPlan {
             program,

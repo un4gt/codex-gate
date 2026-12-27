@@ -84,6 +84,58 @@ pub fn config_dir() -> CliResult<PathBuf> {
     Ok(base.join("faro"))
 }
 
+pub fn read_preferences(agent: &str) -> CliResult<Vec<String>> {
+    let path = config_dir()?.join(format!("{agent}-models.json"));
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn preferences(agent: &str, models: Vec<String>, reset: bool) -> CliResult<()> {
+    let path = config_dir()?.join(format!("{agent}-models.json"));
+    if reset {
+        if path.try_exists()? {
+            fs::remove_file(&path)?;
+        }
+    } else if !models.is_empty() {
+        let mut names = Vec::new();
+        for model in &models {
+            let name = model.trim();
+            if name.is_empty() {
+                return Err(CliError::new("empty model ID"));
+            }
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        atomic_write_file(&path, &serde_json::to_vec_pretty(&names)?)?;
+    }
+    let saved = read_preferences(agent)?;
+    if saved.is_empty() {
+        println!("{agent} picker: all visible models authorized by the gateway");
+    } else {
+        println!("{agent} picker preference (local only):");
+        for (index, id) in saved.iter().enumerate() {
+            println!("  {}. {id}", index + 1);
+        }
+    }
+    if reset || !models.is_empty() {
+        println!(
+            "Applies on the next `faro {agent}`. Re-run `faro setup {agent}` to refresh persistent setup."
+        );
+    }
+    Ok(())
+}
+
+pub fn gateway_root(gateway_url: &str) -> &str {
+    let base = gateway_url.trim().trim_end_matches('/');
+    base.strip_suffix("/v1")
+        .unwrap_or(base)
+        .trim_end_matches('/')
+}
+
 pub fn credentials_path() -> CliResult<PathBuf> {
     Ok(config_dir()?.join("credentials.json"))
 }
@@ -130,15 +182,22 @@ pub fn save_store_to(path: &Path, store: &CredentialsStore) -> CliResult<()> {
         restrict_dir_permissions(parent);
     }
     let serialized = serde_json::to_string_pretty(store)?;
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    write_restricted_file(&tmp_path, serialized.as_bytes())?;
-    // Replace in one operation so a failed update leaves the saved profile intact.
+    atomic_write_file(path, serialized.as_bytes())
+}
+
+pub(crate) fn atomic_write_file(path: &Path, contents: &[u8]) -> CliResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp_path = path.with_file_name(format!("{file_name}.faro-tmp.{}", std::process::id()));
+    write_restricted_file(&tmp_path, contents)?;
     fs::rename(&tmp_path, path).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
-        CliError::new(format!(
-            "failed to persist credentials file {}: {err}",
-            path.display()
-        ))
+        CliError::new(format!("failed to write {}: {err}", path.display()))
     })?;
     Ok(())
 }

@@ -1,36 +1,8 @@
-use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
+use crate::adapters::{AgentAdapter, LaunchContext, model_routes, resolve_program};
 use crate::error::CliResult;
 use crate::runner::LaunchPlan;
 
 pub struct UnrealAdapter;
-
-fn choose_unreal_provider(model: Option<&str>, ctx: &LaunchContext<'_>) -> (&'static str, String) {
-    let base = ctx.gateway_url.trim().trim_end_matches('/');
-    let root = base
-        .strip_suffix("/v1")
-        .unwrap_or(base)
-        .trim_end_matches('/');
-    let base_v1 = format!("{root}/v1");
-
-    // Unreal Agent has NO `/v1/chat/completions` client; it ONLY speaks OpenAI Responses
-    // (`openai` -> `<baseURL>/responses`) or Anthropic Messages (`anthropic` -> `<baseURL>/messages`).
-    if let Some(m) = model {
-        if let Some(info) = ctx.bootstrap
-            && let Some(found) = info.models.iter().find(|item| item.id == m)
-        {
-            if found.protocols.iter().any(|p| p == "responses") {
-                return ("openai", base_v1);
-            }
-            if found.protocols.iter().any(|p| p == "messages") {
-                return ("anthropic", base_v1);
-            }
-        }
-        if m.to_ascii_lowercase().contains("claude") {
-            return ("anthropic", base_v1);
-        }
-    }
-    ("openai", base_v1)
-}
 
 impl AgentAdapter for UnrealAdapter {
     fn id(&self) -> &'static str {
@@ -58,7 +30,18 @@ impl AgentAdapter for UnrealAdapter {
         } else {
             resolve_program(self, ctx.dry_run)?
         };
-        let (provider, base_url) = choose_unreal_provider(ctx.requested_model, ctx);
+        let models = model_routes(
+            ctx.bootstrap,
+            ctx.requested_model,
+            &["responses", "messages"],
+            "gpt-5.4",
+        )?;
+        let provider = if models[0].protocol == "messages" {
+            "anthropic"
+        } else {
+            "openai"
+        };
+        let base_url = format!("{}/v1", crate::config::gateway_root(ctx.gateway_url));
 
         let mut env_set = vec![
             (
@@ -71,7 +54,10 @@ impl AgentAdapter for UnrealAdapter {
                 ctx.api_key.to_string(),
             ),
         ];
-        if let Some(model) = ctx.requested_model {
+        if let Some(model) = ctx
+            .requested_model
+            .or_else(|| ctx.bootstrap.map(|_| models[0].id))
+        {
             env_set.push(("UNREAL_HARNESS_LLM_MODEL".to_string(), model.to_string()));
         }
 

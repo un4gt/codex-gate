@@ -1,6 +1,6 @@
 use std::fs;
 
-use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
+use crate::adapters::{AgentAdapter, LaunchContext, model_routes, resolve_program};
 use crate::error::CliResult;
 use crate::runner::{EphemeralFilePreview, LaunchPlan};
 
@@ -30,32 +30,14 @@ impl AgentAdapter for CrushAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let base = ctx.gateway_url.trim().trim_end_matches('/');
-        let base_v1 = if base.ends_with("/v1") {
-            base.to_string()
-        } else {
-            format!("{base}/v1")
-        };
-
-        let mut model_ids: Vec<String> = Vec::new();
-        if let Some(requested) = ctx.requested_model {
-            model_ids.push(requested.to_string());
-        }
-        if let Some(info) = ctx.bootstrap {
-            for m in &info.models {
-                if m.protocols
-                    .iter()
-                    .any(|p| p == "chat_completions" || p == "responses")
-                    && !model_ids.iter().any(|existing| existing == &m.id)
-                {
-                    model_ids.push(m.id.clone());
-                }
-            }
-        }
-        if model_ids.is_empty() {
-            model_ids.push("gpt-5.4".to_string());
-        }
-        let primary_model = model_ids[0].clone();
+        let base_v1 = format!("{}/v1", crate::config::gateway_root(ctx.gateway_url));
+        let models = model_routes(
+            ctx.bootstrap,
+            ctx.requested_model,
+            &["chat_completions"],
+            "gpt-5.4",
+        )?;
+        let primary_model = models[0].id;
 
         // Crush executes `crushrc` inside its built-in pure-Go Bash interpreter on all OSes.
         // We isolate BOTH CRUSH_GLOBAL_CONFIG and CRUSH_GLOBAL_DATA so existing user
@@ -63,13 +45,13 @@ impl AgentAdapter for CrushAdapter {
         let mut rc = String::new();
         rc.push_str("# Ephemeral Faro crushrc (cleaned up automatically on exit)\n");
         rc.push_str(&format!(
-            "provider add faro --type completions --base-url {} --api-key \"$FARO_API_KEY\" --discover-models true\n",
+            "provider add faro --type completions --base-url {} --api-key \"$FARO_API_KEY\" --discover-models false\n",
             rc_quote(&base_v1)
         ));
-        for model in &model_ids {
+        for model in &models {
             rc.push_str(&format!(
                 "model add {}\n",
-                rc_quote(&format!("faro/{model}"))
+                rc_quote(&format!("faro/{}", model.id))
             ));
         }
         rc.push_str(&format!(

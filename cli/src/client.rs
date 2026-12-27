@@ -13,6 +13,13 @@ pub struct BootstrapKeyInfo {
     pub allowed_provider_count: usize,
 }
 
+impl BootstrapInfo {
+    pub fn has_protocol_metadata(&self) -> bool {
+        // The legacy /v1/models fallback synthesizes both fields and guesses OpenAI protocols.
+        self.key.id != 0 || self.server_version != "unknown"
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BootstrapEndpoints {
     pub openai: String,
@@ -34,6 +41,11 @@ pub struct BootstrapInfo {
     pub key: BootstrapKeyInfo,
     pub endpoints: BootstrapEndpoints,
     pub models: Vec<BootstrapModel>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CodexCatalog {
+    pub models: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -104,7 +116,7 @@ impl FaroClient {
         gateway_url: &str,
         api_key: &str,
     ) -> CliResult<(BootstrapInfo, u128)> {
-        let base = gateway_url.trim_end_matches('/');
+        let base = gateway_url.trim_end_matches('/').trim_end_matches("/v1");
         let url = format!("{base}/v1/faro/bootstrap");
         let start = Instant::now();
         let mut resp = self
@@ -143,6 +155,31 @@ impl FaroClient {
         let info = serde_json::from_str::<BootstrapInfo>(&body)
             .map_err(|err| CliError::new(format!("invalid bootstrap JSON: {err}")))?;
         Ok((info, elapsed_ms))
+    }
+
+    pub fn fetch_codex_models(
+        &self,
+        base_v1: &str,
+        api_key: &str,
+        version: &str,
+    ) -> CliResult<CodexCatalog> {
+        let mut response = self
+            .agent
+            .get(format!("{base_v1}/models"))
+            .query("client_version", version)
+            .header("Authorization", &format!("Bearer {api_key}"))
+            .call()
+            .map_err(|err| CliError::new(format!("failed to fetch Codex catalog: {err}")))?;
+        if !response.status().is_success() {
+            return Err(CliError::new(format!(
+                "gateway rejected Codex catalog request (HTTP {})",
+                response.status().as_u16()
+            )));
+        }
+        response
+            .body_mut()
+            .read_json()
+            .map_err(|err| CliError::new(format!("invalid Codex catalog: {err}")))
     }
 
     fn fetch_legacy_models_as_bootstrap(

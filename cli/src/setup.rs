@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-use crate::adapters::{droid, dsh};
+use crate::adapters::{claude, droid, dsh, pi_family};
 use crate::client::{BootstrapInfo, FaroClient};
 use crate::config::{
-    DEFAULT_PROFILE, config_dir, resolve_auth, restrict_dir_permissions, write_restricted_file,
+    atomic_write_file, config_dir, resolve_auth, restrict_dir_permissions, write_restricted_file,
 };
 use crate::error::{CliError, CliResult};
 
@@ -37,6 +37,7 @@ pub struct SetupApplyInput<'a> {
     pub faro_exe: &'a str,
     pub profile_arg: Option<&'a str>,
     pub bootstrap: Option<&'a BootstrapInfo>,
+    pub codex_catalog: Option<&'a [u8]>,
 }
 
 fn now_ms() -> i64 {
@@ -136,54 +137,38 @@ fn backup_file_path(receipts_dir: &Path, target: &str) -> PathBuf {
     receipts_dir.join(format!("{target}.backup"))
 }
 
-fn atomic_write_file(path: &Path, contents: &[u8]) -> CliResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let tmp_path = path.with_file_name(format!("{file_name}.faro-tmp.{}", std::process::id()));
-    fs::write(&tmp_path, contents)?;
-    #[cfg(windows)]
+fn shell_quote_arg(exe: &str) -> String {
+    if exe
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_.-/:".contains(c))
     {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+        return exe.to_string();
     }
-    fs::rename(&tmp_path, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp_path);
-        CliError::new(format!("failed to write {}: {err}", path.display()))
-    })?;
-    Ok(())
-}
-
-fn shell_quote_exe(exe: &str) -> String {
-    if exe.contains(' ') || exe.contains('\t') {
+    if cfg!(windows)
+        || exe
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " _.-/:\\\t".contains(c))
+    {
         let escaped = exe.replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
-        exe.to_string()
+        // POSIX command substitution still runs inside double quotes.
+        format!("'{}'", exe.replace('\'', "'\\''"))
     }
 }
 
 fn token_helper_shell_cmd(faro_exe: &str, profile_arg: Option<&str>) -> String {
-    let exe = shell_quote_exe(faro_exe);
+    let exe = shell_quote_arg(faro_exe);
     match profile_arg {
-        Some(profile) if !profile.is_empty() && profile != DEFAULT_PROFILE => {
-            format!("{exe} --profile {} auth token", shell_quote_exe(profile))
+        Some(profile) if !profile.is_empty() => {
+            format!("{exe} --profile {} auth token", shell_quote_arg(profile))
         }
         _ => format!("{exe} auth token"),
     }
 }
 
 fn gateway_root_and_v1(gateway_url: &str) -> (String, String) {
-    let base = gateway_url.trim().trim_end_matches('/');
-    let root = base
-        .strip_suffix("/v1")
-        .unwrap_or(base)
-        .trim_end_matches('/');
+    let root = crate::config::gateway_root(gateway_url);
     (root.to_string(), format!("{root}/v1"))
 }
 
@@ -192,6 +177,7 @@ fn patch_codex_config(
     gateway_url: &str,
     faro_exe: &str,
     profile_arg: Option<&str>,
+    catalog: Option<&Path>,
 ) -> CliResult<String> {
     let mut doc = match existing {
         Some(raw) => DocumentMut::from_str(raw).map_err(|err| {
@@ -204,6 +190,14 @@ fn patch_codex_config(
     let catalog_url = format!("{base_v1}/models");
 
     doc["model_provider"] = value("faro");
+    if crate::codex_catalog::has_invalid_astra_effort(&doc, None) {
+        doc.remove("model_reasoning_effort");
+    }
+    if let Some(path) = catalog {
+        doc["model_catalog_json"] = value(path.to_string_lossy().as_ref());
+    } else {
+        doc.remove("model_catalog_json");
+    }
 
     if !doc.as_table().contains_key("model_providers") || !doc["model_providers"].is_table() {
         let mut providers = Table::new();
@@ -225,15 +219,13 @@ fn patch_codex_config(
     faro_table["model_catalog_url"] = value(catalog_url);
     faro_table["wire_api"] = value("responses");
     faro_table["supports_websockets"] = value(true);
-    faro_table["env_key"] = value("FARO_API_KEY");
+    // Codex rejects providers that combine a credential helper with an environment key.
+    faro_table.remove("env_key");
 
     let mut auth_table = Table::new();
     auth_table["command"] = value(faro_exe);
     let mut args_arr = Array::new();
-    if let Some(profile) = profile_arg
-        && !profile.is_empty()
-        && profile != DEFAULT_PROFILE
-    {
+    if let Some(profile) = profile_arg.filter(|p| !p.is_empty()) {
         args_arr.push("--profile");
         args_arr.push(profile);
     }
@@ -259,6 +251,7 @@ fn patch_claude_settings(
     gateway_url: &str,
     faro_exe: &str,
     profile_arg: Option<&str>,
+    bootstrap: Option<&BootstrapInfo>,
 ) -> CliResult<String> {
     let mut root: Value = match existing {
         Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).map_err(|err| {
@@ -279,6 +272,7 @@ fn patch_claude_settings(
         Value::String(token_helper_shell_cmd(faro_exe, profile_arg)),
     );
 
+    let selected = claude::apply_picker(obj, bootstrap, None)?;
     let env_entry = obj
         .entry("env".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -286,6 +280,15 @@ fn patch_claude_settings(
         *env_entry = Value::Object(Map::new());
     }
     if let Some(env_map) = env_entry.as_object_mut() {
+        for key in [
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ] {
+            env_map.remove(key);
+        }
         env_map.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(gw_root));
         env_map.insert(
             "ANTHROPIC_API_KEY".to_string(),
@@ -293,7 +296,7 @@ fn patch_claude_settings(
         );
         env_map.insert(
             "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".to_string(),
-            Value::String("1".to_string()),
+            json!(if selected.is_some() { "0" } else { "1" }),
         );
         env_map.insert(
             "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK".to_string(),
@@ -326,37 +329,15 @@ fn patch_pi_models(
         .as_object_mut()
         .ok_or_else(|| CliError::new("existing Pi models.json root value must be a JSON object"))?;
 
-    let (_, base_v1) = gateway_root_and_v1(gateway_url);
-    let mut model_ids: Vec<String> = Vec::new();
-    if let Some(info) = bootstrap {
-        for m in &info.models {
-            if m.protocols
-                .iter()
-                .any(|p| p == "chat_completions" || p == "responses")
-                && !model_ids.iter().any(|existing_id| existing_id == &m.id)
-            {
-                model_ids.push(m.id.clone());
-            }
-        }
-    }
-    if model_ids.is_empty() {
-        model_ids.push("gpt-5.4".to_string());
-    }
-
-    let models_arr: Vec<Value> = model_ids
-        .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "name": id,
-                "reasoning": true,
-                "input": ["text", "image"],
-                "contextWindow": 200_000,
-                "maxTokens": 32_768
-            })
-        })
-        .collect();
-
+    let routes = pi_family::pi_routes(bootstrap, None)?;
+    // Pi runs credential helpers through a shell that consumes unquoted Windows backslashes.
+    let pi_exe = if cfg!(windows) {
+        faro_exe.replace('\\', "/")
+    } else {
+        faro_exe.to_string()
+    };
+    let key = format!("!{}", token_helper_shell_cmd(&pi_exe, profile_arg));
+    let provider = pi_family::pi_provider(gateway_url, &routes, &key);
     let providers_entry = obj
         .entry("providers".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -364,16 +345,7 @@ fn patch_pi_models(
         *providers_entry = Value::Object(Map::new());
     }
     if let Some(providers_map) = providers_entry.as_object_mut() {
-        providers_map.insert(
-            "faro".to_string(),
-            json!({
-                "baseUrl": base_v1,
-                "api": "openai-completions",
-                "apiKey": format!("!{}", token_helper_shell_cmd(faro_exe, profile_arg)),
-                "authHeader": true,
-                "models": models_arr,
-            }),
-        );
+        providers_map.insert("faro".to_string(), provider);
     }
 
     Ok(serde_json::to_string_pretty(&root)? + "\n")
@@ -383,6 +355,7 @@ fn patch_droid_settings(
     existing: Option<&str>,
     gateway_url: &str,
     bootstrap: Option<&BootstrapInfo>,
+    helper: &str,
 ) -> CliResult<String> {
     let parsed: Option<Value> = match existing {
         Some(raw) if !raw.trim().is_empty() => {
@@ -401,7 +374,7 @@ fn patch_droid_settings(
         _ => None,
     };
 
-    let faro_models = droid::build_droid_custom_models(gateway_url, None, bootstrap);
+    let faro_models = droid::build_droid_custom_models(gateway_url, None, bootstrap, Some(helper))?;
     let merged = droid::merge_droid_settings_object(parsed, faro_models, false);
     Ok(serde_json::to_string_pretty(&merged)? + "\n")
 }
@@ -410,15 +383,15 @@ fn patch_dsh_cordis_patch(
     existing: Option<&str>,
     gateway_url: &str,
     bootstrap: Option<&BootstrapInfo>,
-) -> String {
-    let row = dsh::render_dsh_provider_patch_yaml(gateway_url, None, bootstrap);
+) -> CliResult<String> {
+    let row = dsh::render_dsh_provider_patch_yaml(gateway_url, None, bootstrap)?;
     let block = format!("{DSH_MANAGED_START}\n{row}{DSH_MANAGED_END}\n");
 
     let Some(raw) = existing else {
-        return block;
+        return Ok(block);
     };
     if raw.trim().is_empty() {
-        return block;
+        return Ok(block);
     }
 
     if let Some(start_idx) = raw.find(DSH_MANAGED_START)
@@ -440,19 +413,61 @@ fn patch_dsh_cordis_patch(
                 out.push('\n');
             }
         }
-        return out;
+        return Ok(out);
     }
 
     let mut out = raw.trim_end_matches(['\r', '\n']).to_string();
     out.push_str("\n\n");
     out.push_str(&block);
-    out
+    Ok(out)
 }
 
 pub fn apply_setup_to_path(input: &SetupApplyInput<'_>) -> CliResult<SetupReceipt> {
     let target = normalize_target(input.target)?;
     fs::create_dir_all(input.receipts_dir)?;
     restrict_dir_permissions(input.receipts_dir);
+
+    // Validate the model selection and settings before creating any receipt or backup.
+    let existing_text = if input.config_path.try_exists()? {
+        Some(fs::read_to_string(input.config_path)?)
+    } else {
+        None
+    };
+
+    let catalog_path = input.receipts_dir.join("codex-catalog.json");
+    let updated = match target {
+        "codex" => patch_codex_config(
+            existing_text.as_deref(),
+            input.gateway_url,
+            input.faro_exe,
+            input.profile_arg,
+            input.codex_catalog.map(|_| catalog_path.as_path()),
+        )?,
+        "claude" => patch_claude_settings(
+            existing_text.as_deref(),
+            input.gateway_url,
+            input.faro_exe,
+            input.profile_arg,
+            input.bootstrap,
+        )?,
+        "pi" => patch_pi_models(
+            existing_text.as_deref(),
+            input.gateway_url,
+            input.faro_exe,
+            input.profile_arg,
+            input.bootstrap,
+        )?,
+        "droid" => patch_droid_settings(
+            existing_text.as_deref(),
+            input.gateway_url,
+            input.bootstrap,
+            &token_helper_shell_cmd(input.faro_exe, input.profile_arg),
+        )?,
+        "dsh" => {
+            patch_dsh_cordis_patch(existing_text.as_deref(), input.gateway_url, input.bootstrap)?
+        }
+        _ => unreachable!(),
+    };
 
     let r_path = receipt_path(input.receipts_dir, target);
     let receipt = if r_path.exists() {
@@ -472,11 +487,10 @@ pub fn apply_setup_to_path(input: &SetupApplyInput<'_>) -> CliResult<SetupReceip
         }
         existing
     } else {
-        let existed_before = input.config_path.exists();
-        let backup_path = if existed_before {
+        let existed_before = existing_text.is_some();
+        let backup_path = if let Some(original) = &existing_text {
             let b_path = backup_file_path(input.receipts_dir, target);
-            let original_bytes = fs::read(input.config_path)?;
-            write_restricted_file(&b_path, &original_bytes)?;
+            write_restricted_file(&b_path, original.as_bytes())?;
             Some(b_path)
         } else {
             None
@@ -493,42 +507,13 @@ pub fn apply_setup_to_path(input: &SetupApplyInput<'_>) -> CliResult<SetupReceip
         created
     };
 
-    let existing_text = if input.config_path.exists() {
-        Some(fs::read_to_string(input.config_path)?)
-    } else {
-        None
-    };
-
-    let updated = match target {
-        "codex" => patch_codex_config(
-            existing_text.as_deref(),
-            input.gateway_url,
-            input.faro_exe,
-            input.profile_arg,
-        )?,
-        "claude" => patch_claude_settings(
-            existing_text.as_deref(),
-            input.gateway_url,
-            input.faro_exe,
-            input.profile_arg,
-        )?,
-        "pi" => patch_pi_models(
-            existing_text.as_deref(),
-            input.gateway_url,
-            input.faro_exe,
-            input.profile_arg,
-            input.bootstrap,
-        )?,
-        "droid" => {
-            patch_droid_settings(existing_text.as_deref(), input.gateway_url, input.bootstrap)?
-        }
-        "dsh" => {
-            patch_dsh_cordis_patch(existing_text.as_deref(), input.gateway_url, input.bootstrap)
-        }
-        _ => unreachable!(),
-    };
-
+    if let Some(catalog) = input.codex_catalog {
+        atomic_write_file(&catalog_path, catalog)?;
+    }
     atomic_write_file(input.config_path, updated.as_bytes())?;
+    if target == "codex" && input.codex_catalog.is_none() && catalog_path.try_exists()? {
+        fs::remove_file(catalog_path)?;
+    }
     Ok(receipt)
 }
 
@@ -566,6 +551,12 @@ pub fn reset_from_receipts_dir(receipts_dir: &Path, target: &str) -> CliResult<S
         fs::remove_file(&receipt.config_path)?;
     }
 
+    if target == "codex" {
+        let catalog = receipts_dir.join("codex-catalog.json");
+        if catalog.try_exists()? {
+            fs::remove_file(catalog)?;
+        }
+    }
     fs::remove_file(&r_path)?;
     Ok(receipt)
 }
@@ -610,7 +601,7 @@ pub fn run_setup(
     let r_dir = receipts_dir()?;
     let faro_exe = current_faro_exe();
 
-    let bootstrap = if matches!(normalized, "pi" | "droid" | "dsh") && !offline {
+    let bootstrap = if !offline {
         let client = FaroClient::new(5);
         match client.fetch_bootstrap(&auth.gateway_url, &auth.api_key) {
             Ok((info, _)) => Some(info),
@@ -629,7 +620,16 @@ pub fn run_setup(
         None
     };
 
-    let profile_arg = if auth.from_env || auth.profile_name == DEFAULT_PROFILE {
+    let codex_catalog = if normalized == "codex"
+        && let Some(info) = bootstrap.as_ref()
+    {
+        let (_, base_v1) = gateway_root_and_v1(&auth.gateway_url);
+        let program = crate::runner::find_executable_optional(&["codex"]);
+        crate::codex_catalog::prepare(&base_v1, &auth.api_key, info, program.as_deref())?
+    } else {
+        None
+    };
+    let profile_arg = if auth.from_env {
         None
     } else {
         Some(auth.profile_name.as_str())
@@ -643,6 +643,7 @@ pub fn run_setup(
         faro_exe: &faro_exe,
         profile_arg,
         bootstrap: bootstrap.as_ref(),
+        codex_catalog: codex_catalog.as_deref(),
     })?;
 
     println!(
@@ -658,7 +659,7 @@ pub fn run_setup(
         );
     }
     println!("  Restore: faro reset {normalized}");
-    if matches!(normalized, "droid" | "dsh") {
+    if normalized == "dsh" {
         println!(
             "  Note:    No raw API key was written to disk. Export `FARO_API_KEY` (e.g. `export FARO_API_KEY=\"$(faro auth token)\"`) or launch via `faro {normalized}`."
         );
@@ -696,7 +697,16 @@ mod tests {
         let receipts_dir = dir.path().join("receipts");
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
 
-        let original = b"# user comment preserved\nmodel = \"o3\"\n\n[model_providers.custom]\nname = \"Custom\"\n";
+        let original = br#"# user comment preserved
+model = "gpt-6.3-astra"
+model_reasoning_effort = "none"
+[model_providers.custom]
+name = "Custom"
+[model_providers.faro]
+env_key = "FARO_API_KEY"
+[model_providers.faro.auth]
+command = "faro"
+"#;
         fs::write(&config_path, original).unwrap();
 
         let input = SetupApplyInput {
@@ -706,6 +716,7 @@ mod tests {
             gateway_url: "https://faro.example.com",
             faro_exe: "/usr/local/bin/faro",
             profile_arg: None,
+            codex_catalog: Some(br#"{"models":[]}"#),
             bootstrap: None,
         };
         apply_setup_to_path(&input).unwrap();
@@ -715,6 +726,11 @@ mod tests {
         assert!(patched.contains("base_url = \"https://faro.example.com/v1\""));
         assert!(patched.contains("api_key_model_discovery = true"));
         assert!(patched.contains("command = \"/usr/local/bin/faro\""));
+        let config = patched.parse::<DocumentMut>().unwrap();
+        assert!(config["model_providers"]["faro"].get("env_key").is_none());
+        assert!(config.get("model_reasoning_effort").is_none());
+        let catalog = Path::new(config["model_catalog_json"].as_str().unwrap());
+        assert_eq!(fs::read(catalog).unwrap(), input.codex_catalog.unwrap());
 
         // Re-applying setup with a new gateway must NOT overwrite the original pre-Faro backup!
         let input2 = SetupApplyInput {
@@ -729,6 +745,7 @@ mod tests {
         reset_from_receipts_dir(&receipts_dir, "codex").unwrap();
         let restored = fs::read(&config_path).unwrap();
         assert_eq!(restored, original);
+        assert!(!catalog.exists());
         assert!(!receipt_path(&receipts_dir, "codex").exists());
     }
 
@@ -746,6 +763,7 @@ mod tests {
             gateway_url: "http://127.0.0.1:8080/v1",
             faro_exe: "C:\\Program Files\\Faro\\faro.exe",
             profile_arg: Some("work"),
+            codex_catalog: None,
             bootstrap: None,
         })
         .unwrap();
@@ -777,6 +795,7 @@ mod tests {
             gateway_url: "http://127.0.0.1:8080",
             faro_exe: "/usr/local/bin/faro",
             profile_arg: None,
+            codex_catalog: None,
             bootstrap: None,
         })
         .unwrap();
@@ -822,6 +841,7 @@ mod tests {
             gateway_url: "http://127.0.0.1:8080",
             faro_exe: "/usr/local/bin/faro",
             profile_arg: None,
+            codex_catalog: None,
             bootstrap: Some(&info),
         })
         .unwrap();
@@ -860,6 +880,7 @@ mod tests {
             gateway_url: "https://faro.example.com",
             faro_exe: "/usr/local/bin/faro",
             profile_arg: None,
+            codex_catalog: None,
             bootstrap: None,
         })
         .unwrap();
@@ -867,7 +888,10 @@ mod tests {
         assert_eq!(parsed["telemetry"], false);
         assert_eq!(parsed["customModels"].as_array().unwrap().len(), 2);
         assert_eq!(parsed["customModels"][1]["id"], "custom:faro/gpt-5.4");
-        assert_eq!(parsed["customModels"][1]["apiKey"], "${FARO_API_KEY}");
+        assert_eq!(
+            parsed["customModels"][1]["apiKeyHelper"],
+            "/usr/local/bin/faro auth token"
+        );
 
         reset_from_receipts_dir(&receipts_dir, "droid").unwrap();
         assert_eq!(fs::read(&droid_cfg).unwrap(), orig_droid);
@@ -884,6 +908,7 @@ mod tests {
             gateway_url: "https://faro.example.com",
             faro_exe: "/usr/local/bin/faro",
             profile_arg: None,
+            codex_catalog: None,
             bootstrap: None,
         };
         apply_setup_to_path(&dsh_input).unwrap();

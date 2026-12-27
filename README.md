@@ -18,6 +18,44 @@ cargo install --git https://github.com/un4gt/codex-gate.git --locked faro-cli
 
 用 `faro login http://127.0.0.1:8080` 登录本地网关。使用远程网关时，请换成实际的 HTTPS 地址。更多用法见 [CLI 使用说明](cli/README.md)。
 
+更新到 `main` 的最新源码时，在使用 CLI 的机器上执行以下命令。已有登录和模型偏好会保留。
+
+```bash
+cargo install --git https://github.com/un4gt/codex-gate.git --locked --force faro-cli
+faro --version
+```
+
+要安装指定版本，可在命令中加上 `--tag v0.0.68-beta`。如果之前使用过 `faro setup`，用 `faro setup list` 查看已接入的客户端，重新运行对应的 `faro setup <客户端>` 刷新配置。
+
+### Codex 模型选择
+
+直接运行 `faro codex`，在 Codex 中输入 `/model` 选择模型和推理强度。Faro 会将网关允许的 Responses 模型与本机 Codex 自带的模型信息合并。默认显示所有可见模型，无需设置环境变量。
+
+```bash
+# 只在选择器里显示这两个模型，按输入顺序排列
+faro models codex gpt-6.3-astra gpt-6.2-sol
+faro codex
+
+# 查看本地偏好，或恢复全部可见模型
+faro models codex
+faro models codex --reset
+```
+
+偏好只决定菜单展示。手动使用 `--model` 仍可选择其他获授权模型，所有请求均由网关校验权限。使用 `faro setup codex` 持久接入的用户，更新 CLI、模型偏好或网关权限后，请重新运行该命令刷新目录，再重启 Codex。`faro reset codex` 会恢复首次接入前的配置。
+
+### Claude Code 和其他客户端
+
+`faro claude` 会从当前凭据支持 Messages 的模型中选择默认模型。可以用下面的命令指定菜单顺序，示例中的模型 ID 请换成第一条命令列出的实际 ID。
+
+```bash
+faro models --protocol messages
+faro models claude claude-sonnet-4-5 gemini-4-neon
+faro claude
+faro models claude --reset
+```
+
+Claude Code 和 Codex 分开保存偏好。使用持久配置时，修改偏好后重新运行 `faro setup claude`。Pi、OpenCode、Kilo 等客户端也会按网关返回的协议选择接口，具体支持范围见 [CLI 说明](cli/README.md#gateway-protocols)。
+
 ## 部署方式
 
 ### 1) Docker Compose 快速部署（使用已发布镜像）

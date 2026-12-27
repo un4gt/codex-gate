@@ -48,6 +48,9 @@ class CliMockUpstream(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if "/responses-only/" in self.path and self.path.endswith("/models"):
+            self.send_json(200, {"object": "list", "data": [{"id": "responses-only", "object": "model"}]})
+            return
         if "/v1beta/models" in self.path:
             self.send_json(
                 200,
@@ -60,6 +63,9 @@ class CliMockUpstream(BaseHTTPRequestHandler):
                     ]
                 },
             )
+            return
+        if "/anthropic/" in self.path and self.path.endswith("/models"):
+            self.send_json(200, {"data": [{"id": "messages-only", "type": "model"}]})
             return
         if self.path.endswith("/models"):
             self.send_json(
@@ -226,6 +232,24 @@ def main():
                         ],
                     },
                 )
+                p_responses = api(
+                    base, "POST", "/upstreams",
+                    {
+                        "name": "Responses only",
+                        "provider_type": "openai_compatible_responses",
+                        "endpoints": [{"name": "Primary", "base_url": f"http://127.0.0.1:{mock_port}/responses-only/v1", "enabled": True, "priority": 10, "weight": 1}],
+                        "keys": [{"name": "Key R", "secret": "sk-responses-mock", "enabled": True, "priority": 10, "weight": 1}],
+                    },
+                )
+                p_anthropic = api(
+                    base, "POST", "/upstreams",
+                    {
+                        "name": "Messages only",
+                        "provider_type": "anthropic",
+                        "endpoints": [{"name": "Primary", "base_url": f"http://127.0.0.1:{mock_port}/anthropic", "enabled": True, "priority": 10, "weight": 1}],
+                        "keys": [{"name": "Key A", "secret": "sk-messages-mock", "enabled": True, "priority": 10, "weight": 1}],
+                    },
+                )
                 p_gemini = api(
                     base,
                     "POST",
@@ -253,8 +277,9 @@ def main():
                         ],
                     },
                 )
-                api(base, "POST", f"/upstreams/{p_openai['id']}/models/sync", {})
-                api(base, "POST", f"/upstreams/{p_gemini['id']}/models/sync", {})
+                providers = [p_openai, p_anthropic, p_gemini, p_responses]
+                for provider in providers:
+                    api(base, "POST", f"/upstreams/{provider['id']}/models/sync", {})
 
                 created_key = api(
                     base,
@@ -264,7 +289,7 @@ def main():
                         "name": "e2e-cli-device",
                         "enabled": True,
                         "log_enabled": True,
-                        "allowed_provider_ids": [p_openai["id"], p_gemini["id"]],
+                        "allowed_provider_ids": [p["id"] for p in providers],
                     },
                 )
                 client_key = created_key["api_key"]
@@ -288,7 +313,7 @@ def main():
                 status_json = json.loads(res.stdout)
                 assert status_json["authenticated"] is True, status_json
                 assert status_json["key"]["name"] == "e2e-cli-device", status_json
-                assert status_json["model_count"] == 2, status_json
+                assert status_json["model_count"] == 4, status_json
 
                 res = run_cli(faro_bin, ["auth", "token"], cli_env)
                 assert res.returncode == 0 and res.stdout == client_key, (res.stdout, res.stderr)
@@ -305,7 +330,7 @@ def main():
                 # 4. Dry-run checks for claude, codex, agy, opencode (v1 & v2)
                 res = run_cli(
                     faro_bin,
-                    ["claude", "--dry-run", "--model", "gpt-5.4", "--", "-p", "hello"],
+                    ["claude", "--dry-run", "--model", "messages-only", "--", "-p", "hello"],
                     cli_env,
                 )
                 assert res.returncode == 0, (res.stdout, res.stderr)
@@ -315,7 +340,7 @@ def main():
 
                 res = run_cli(
                     faro_bin,
-                    ["codex", "--dry-run", "--model", "gpt-5.4", "--no-ws"],
+                    ["codex", "--dry-run", "--model", "responses-only", "--no-ws"],
                     cli_env,
                 )
                 assert res.returncode == 0, (res.stdout, res.stderr)
@@ -343,6 +368,10 @@ def main():
                     assert res.returncode == 0, (major, res.stdout, res.stderr)
                     assert expected_key in res.stdout, (major, res.stdout)
 
+                for agent in ("claude", "agy", "unreal"):
+                    res = run_cli(faro_bin, [agent, "--dry-run", "--model", "gpt-5.4"], cli_env)
+                    assert res.returncode != 0 and "chat_completions" in res.stderr, res.stderr
+
                 # 4b. Dry-run checks for all 10 M3 adapters (including `prime` alias)
                 m3_cases = [
                     (["grok", "--dry-run", "--model", "gpt-5.4"], ["GROK_CONFIG_PATH=", "Env unset: GROK_CONFIG"]),
@@ -354,7 +383,7 @@ def main():
                     (["kilo", "--dry-run", "--model", "gpt-5.4"], ["KILO_CONFIG=", "faro/gpt-5.4"]),
                     (["omp", "--dry-run", "--model", "gpt-5.4"], ["OMP_SKIP_SETUP=1", "models.yml", "faro/gpt-5.4"]),
                     (["zcode", "--dry-run", "--model", "gpt-5.4"], ["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=", "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=", "defaultModelSelection"]),
-                    (["unreal", "--dry-run", "--model", "gpt-5.4"], ["UNREAL_HARNESS_LLM_PROVIDER=openai", "UNREAL_HARNESS_LLM_MODEL=gpt-5.4"]),
+                    (["unreal", "--dry-run", "--model", "responses-only"], ["UNREAL_HARNESS_LLM_PROVIDER=openai", "UNREAL_HARNESS_LLM_MODEL=responses-only"]),
                     (["unreal", "--dry-run", "--model", "claude-sonnet-4-5"], ["UNREAL_HARNESS_LLM_PROVIDER=anthropic"]),
                     (["crush", "--dry-run", "--model", "gpt-5.4"], ["CRUSH_GLOBAL_CONFIG=", "CRUSH_GLOBAL_DATA=", "CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1"]),
                     (["droid", "--dry-run", "--model", "gpt-5.4"], ["--settings", "custom:faro/gpt-5.4", "${FARO_API_KEY}"]),
@@ -392,6 +421,16 @@ def main():
                 setup_env["FACTORY_CONFIG_DIR"] = str(factory_dir)
                 setup_env["DSH_HOME"] = str(dsh_home)
 
+                # A stale preference must not leave a receipt that later removes an unrelated file.
+                res = run_cli(faro_bin, ["models", "claude", "responses-only"], setup_env)
+                assert res.returncode == 0, res.stderr
+                res = run_cli(faro_bin, ["setup", "claude"], setup_env)
+                assert res.returncode != 0 and "no preferred Claude model" in res.stderr, res.stderr
+                assert not (cli_cfg_dir / "receipts" / "claude.json").exists()
+                assert not (claude_dir / "settings.json").exists()
+                res = run_cli(faro_bin, ["models", "claude", "responses-only,messages-only"], setup_env)
+                assert res.returncode == 0, res.stderr
+
                 for target in ("codex", "claude", "pi", "droid", "dsh"):
                     res = run_cli(faro_bin, ["setup", target], setup_env)
                     assert res.returncode == 0, (target, res.stdout, res.stderr)
@@ -405,13 +444,28 @@ def main():
                 assert '"apiKeyHelper"' in claude_text, claude_text
                 assert f'"ANTHROPIC_BASE_URL": "{base}"' in claude_text, claude_text
                 assert client_key not in claude_text, "plaintext key written to claude settings!"
+                claude = json.loads(claude_text)
+                assert claude["model"] == "messages-only"
+                assert [row["model"] for row in claude["modelPicker"]["options"]] == ["messages-only"]
+                assert "--profile default auth token" in claude["apiKeyHelper"]
+                res = run_cli(faro_bin, ["models", "claude", "--reset"], setup_env)
+                assert res.returncode == 0 and not (cli_cfg_dir / "claude-models.json").exists()
 
                 pi_text = (pi_dir / "models.json").read_text(encoding="utf-8")
                 assert f'"baseUrl": "{base}/v1"' in pi_text, pi_text
                 assert client_key not in pi_text, "plaintext key written to pi models.json!"
+                pi = json.loads(pi_text)["providers"]["faro"]
+                assert pi["apiKey"].startswith("!") and "--profile default auth token" in pi["apiKey"]
+                assert {model["id"]: model["api"] for model in pi["models"]} == {
+                    "gpt-5.4": "openai-completions",
+                    "responses-only": "openai-responses",
+                    "messages-only": "anthropic-messages",
+                    "gemini-2.5-pro": "google-generative-ai",
+                }
 
                 droid_text = (factory_dir / "settings.json").read_text(encoding="utf-8")
                 assert '"custom:mine/m1"' in droid_text and '"custom:faro/gpt-5.4"' in droid_text, droid_text
+                assert '"apiKeyHelper"' in droid_text and "FARO_API_KEY" not in droid_text
                 assert client_key not in droid_text, "plaintext key written to droid settings!"
 
                 dsh_text = (dsh_home / "cordis.patch.yml").read_text(encoding="utf-8")

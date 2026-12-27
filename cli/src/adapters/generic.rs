@@ -19,17 +19,8 @@ pub fn prepare_generic_run(
         Err(err) => return Err(err),
     };
 
-    let origin = gateway_url.trim().trim_end_matches('/');
-    let openai_v1 = if origin.ends_with("/v1") {
-        origin.to_string()
-    } else {
-        format!("{origin}/v1")
-    };
-    let root_origin = origin
-        .strip_suffix("/v1")
-        .unwrap_or(origin)
-        .trim_end_matches('/')
-        .to_string();
+    let root_origin = crate::config::gateway_root(gateway_url).to_string();
+    let openai_v1 = format!("{root_origin}/v1");
 
     Ok(LaunchPlan {
         program,
@@ -47,6 +38,10 @@ pub fn prepare_generic_run(
         ],
         env_remove: vec![
             "AGY_ADC_AUTH".to_string(),
+            "GOOGLE_API_KEY".to_string(),
+            "GOOGLE_GENAI_USE_VERTEXAI".to_string(),
+            "GOOGLE_GENAI_USE_GCA".to_string(),
+            "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
             "CLAUDE_CODE_USE_BEDROCK".to_string(),
             "CLAUDE_CODE_USE_VERTEX".to_string(),
             "CLAUDE_CODE_USE_FOUNDRY".to_string(),

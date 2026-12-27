@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
+use crate::adapters::{AgentAdapter, LaunchContext, model_routes, resolve_program};
 use crate::error::CliResult;
 use crate::runner::{EphemeralFilePreview, LaunchPlan};
 
@@ -21,31 +21,21 @@ impl AgentAdapter for AgyAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let origin = ctx.gateway_url.trim().trim_end_matches('/').to_string();
-
-        let mut gemini_models: Vec<String> = Vec::new();
-        if let Some(requested) = ctx.requested_model {
-            gemini_models.push(requested.to_string());
-        }
-        if let Some(bootstrap) = ctx.bootstrap {
-            for model in &bootstrap.models {
-                if model.protocols.iter().any(|p| p == "gemini")
-                    && !gemini_models.iter().any(|m| m == &model.id)
-                {
-                    gemini_models.push(model.id.clone());
-                }
-            }
-        }
-        if gemini_models.is_empty() {
-            gemini_models.push("gemini-2.5-pro".to_string());
-        }
+        let origin = crate::config::gateway_root(ctx.gateway_url).to_string();
+        let models = model_routes(
+            ctx.bootstrap,
+            ctx.requested_model,
+            &["gemini"],
+            "gemini-2.5-pro",
+        )?;
 
         // Verified against real `agy 1.5.30`: `customModelsConfig.customModels` is a JSON map keyed
         // by modelId using `gemini-api://<modelId>` and `apiProvider: "API_PROVIDER_GOOGLE_GEMINI"`.
         let mut custom_models = Map::new();
-        for model_id in &gemini_models {
+        for model in &models {
+            let model_id = model.id;
             custom_models.insert(
-                model_id.clone(),
+                model_id.to_string(),
                 json!({
                     "modelId": model_id,
                     "modelName": format!("gemini-api://{model_id}"),
@@ -70,7 +60,10 @@ impl AgentAdapter for AgyAdapter {
             "--settings".to_string(),
             settings_path.to_string_lossy().into_owned(),
         ];
-        if let Some(requested) = ctx.requested_model {
+        if let Some(requested) = ctx
+            .requested_model
+            .or_else(|| ctx.bootstrap.map(|_| models[0].id))
+        {
             args.push("--model".to_string());
             args.push(requested.to_string());
         }
@@ -85,6 +78,9 @@ impl AgentAdapter for AgyAdapter {
             ],
             env_remove: vec![
                 "AGY_ADC_AUTH".to_string(),
+                "AGY_LLM_GATEWAY_URL".to_string(),
+                "AGY_LLM_GATEWAY_API_KEY".to_string(),
+                "AGY_LLM_GATEWAY_HEADERS".to_string(),
                 "GOOGLE_API_KEY".to_string(),
                 "GOOGLE_GENAI_USE_VERTEXAI".to_string(),
                 "GOOGLE_GENAI_USE_GCA".to_string(),

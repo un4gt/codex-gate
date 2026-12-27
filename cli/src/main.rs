@@ -2,6 +2,7 @@ mod adapters;
 mod alias;
 mod auth;
 mod client;
+mod codex_catalog;
 mod config;
 mod doctor;
 mod error;
@@ -66,6 +67,8 @@ enum Commands {
 
     /// List models authorized for the active Faro API key
     Models {
+        #[command(subcommand)]
+        picker: Option<Picker>,
         /// Filter models by protocol (chat_completions, responses, messages, gemini)
         #[arg(long)]
         protocol: Option<String>,
@@ -156,6 +159,24 @@ enum Commands {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum Picker {
+    /// Show or set the local Codex picker order. This never changes gateway permissions.
+    Codex(PickerArgs),
+    /// Show or set the local Claude Code picker order.
+    Claude(PickerArgs),
+}
+
+#[derive(Args, Debug)]
+struct PickerArgs {
+    /// Model IDs in display order (space or comma separated)
+    #[arg(value_delimiter = ',')]
+    models: Vec<String>,
+    /// Use all visible models authorized by the gateway
+    #[arg(long, conflicts_with = "models")]
+    reset: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -374,8 +395,18 @@ fn run() -> CliResult<i32> {
             }
             Ok(0)
         }
-        Commands::Models { protocol, json } => {
-            doctor::run_models(profile, gateway, protocol.as_deref(), json)?;
+        Commands::Models {
+            protocol,
+            json,
+            picker,
+        } => {
+            match picker {
+                Some(Picker::Codex(args)) => config::preferences("codex", args.models, args.reset)?,
+                Some(Picker::Claude(args)) => {
+                    config::preferences("claude", args.models, args.reset)?
+                }
+                None => doctor::run_models(profile, gateway, protocol.as_deref(), json)?,
+            }
             Ok(0)
         }
         Commands::Doctor => {

@@ -194,6 +194,9 @@ class ContractMockUpstream(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if "/responses-only/" in self.path and self.path.endswith("/models"):
+            self.send_json(200, {"object": "list", "data": [{"id": "responses-only", "object": "model"}]})
+            return
         if "/v1beta/models" in self.path:
             self.send_json(
                 200,
@@ -210,7 +213,7 @@ class ContractMockUpstream(BaseHTTPRequestHandler):
         if "/anthropic/" in self.path and self.path.endswith("/models"):
             self.send_json(
                 200,
-                {"data": [{"id": "claude-sonnet-4-5", "type": "model"}]},
+                {"data": [{"id": "claude-sonnet-4-5", "type": "model"}, {"id": "messages-only", "type": "model"}]},
             )
             return
         if self.path.endswith("/models"):
@@ -481,6 +484,15 @@ def main():
                         ],
                     },
                 )
+                p_responses = api(
+                    base, "POST", "/upstreams",
+                    {
+                        "name": "Responses only",
+                        "provider_type": "openai_compatible_responses",
+                        "endpoints": [{"name": "Primary", "base_url": f"http://127.0.0.1:{mock_port}/responses-only/v1", "enabled": True, "priority": 10, "weight": 1}],
+                        "keys": [{"name": "Key R", "secret": "sk-responses-mock", "enabled": True, "priority": 10, "weight": 1}],
+                    },
+                )
                 p_gemini = api(
                     base,
                     "POST",
@@ -508,8 +520,9 @@ def main():
                         ],
                     },
                 )
-                for pid in (p_openai["id"], p_anthropic["id"], p_gemini["id"]):
-                    api(base, "POST", f"/upstreams/{pid}/models/sync", {})
+                providers = [p_openai, p_anthropic, p_gemini, p_responses]
+                for provider in providers:
+                    api(base, "POST", f"/upstreams/{provider['id']}/models/sync", {})
 
                 created_key = api(
                     base,
@@ -519,7 +532,7 @@ def main():
                         "name": "spy-contract-device",
                         "enabled": True,
                         "log_enabled": True,
-                        "allowed_provider_ids": [p_openai["id"], p_anthropic["id"], p_gemini["id"]],
+                        "allowed_provider_ids": [p["id"] for p in providers],
                     },
                 )
                 client_key = created_key["api_key"]
@@ -568,7 +581,7 @@ def main():
                         "claude",
                         "--no-telemetry",
                         "--model",
-                        "gpt-5.4",
+                        "messages-only",
                         "--",
                         "--settings",
                         '{"theme":"dark","env":{"CUSTOM_FLAG":"yes"}}',
@@ -588,12 +601,13 @@ def main():
                 assert cfg["theme"] == "dark" and cfg["env"]["CUSTOM_FLAG"] == "yes"
                 assert cfg["env"]["ANTHROPIC_BASE_URL"] == base
                 assert cfg["env"]["ENABLE_TOOL_SEARCH"] == "false"
+                assert {row["model"] for row in cfg["modelPicker"]["options"]} == {"messages-only", "claude-sonnet-4-5"}
                 print("  [PASS] claude")
 
                 # 2. codex (Windows .cmd single-quote TOML survival + OPENAI_BASE_URL scrub)
                 r = run_faro_spy(
                     faro_bin,
-                    ["codex", "--no-ws", "--model", "gpt-5.4", "--", "exec", "hello"],
+                    ["codex", "--no-ws", "--model", "responses-only", "--", "exec", "hello"],
                     spy_env,
                     capture_file,
                 )
@@ -655,9 +669,19 @@ def main():
                 )
                 assert r["argv"] == ["debug", "config"], r["argv"]
                 cfg = json.loads(r["ephemeral_snapshots"][0]["content"])
-                assert cfg["provider"]["faro"]["package"] == "@opencode/ai/providers/openai-compatible"
+                assert cfg["providers"]["faro"]["package"] == "@opencode/ai/providers/openai-compatible"
                 assert "OPENCODE_CLI_CONFIG_CONTENT" in r["env"]
-                print("  [PASS] opencode (v2 probe + debug passthrough)")
+                models = cfg["providers"]["faro"]["models"]
+                assert models["responses-only"]["package"] == "@opencode/ai/providers/openai"
+                assert models["messages-only"]["package"] == "@opencode/ai/providers/anthropic"
+                assert models["gemini-2.5-pro"]["settings"]["baseURL"] == f"{base}/v1beta"
+                assert "OPENCODE_CONFIG_CONTENT" not in r["env"]
+                r = run_faro_spy(
+                    faro_bin, ["opencode", "-m", "responses-only", "--", "run", "hello"],
+                    spy_env, capture_file, extra_env={"FARO_SPY_FAKE_VERSION": "opencode v2.6.6"},
+                )
+                assert r["argv"] == ["run", "-m", "faro/responses-only", "--standalone", "hello"]
+                print("  [PASS] opencode (v2 probe + debug passthrough + run)")
 
                 # 5. grok
                 r = run_faro_spy(
@@ -703,6 +727,13 @@ def main():
                 assert client_key not in models_json_text
                 models_json = json.loads(models_json_text)
                 assert models_json["providers"]["faro"]["apiKey"] == "$FARO_API_KEY"
+                pi_models = {m["id"]: m for m in models_json["providers"]["faro"]["models"]}
+                assert pi_models["gpt-5.4"]["api"] == "openai-completions"
+                assert pi_models["responses-only"]["api"] == "openai-responses"
+                assert pi_models["messages-only"]["baseUrl"] == base
+                assert pi_models["gemini-2.5-pro"]["baseUrl"] == f"{base}/v1beta"
+                r = run_faro_spy(faro_bin, ["pi"], spy_env, capture_file)
+                assert r["argv"][r["argv"].index("--model") + 1] in pi_models
                 print("  [PASS] pi")
 
                 # 8. prime-agent via `prime` alias
@@ -752,6 +783,9 @@ def main():
                 state = json.loads(snap_files["data/globalState.json"])
                 assert state["openAiBaseUrl"] == f"{base}/v1"
                 assert state["openAiModelId"] == "gpt-5.4"
+                store = json.loads(snap_files["data/settings/providers.json"])
+                settings = store["providers"]["openai-compatible"]["settings"]
+                assert settings["baseUrl"] == f"{base}/v1" and settings["protocol"] == "openai-chat"
                 print("  [PASS] cline")
 
                 # 11. kilo (`run` order + KILO_CONFIG & OPENCODE_CONFIG dual compatibility, poison overwritten)
@@ -784,13 +818,15 @@ def main():
                 builtin_cfg = json.loads(r["ephemeral_snapshots"][0]["content"])
                 personal_cfg = json.loads(r["ephemeral_snapshots"][1]["content"])
                 assert builtin_cfg["schemaVersion"] == 1
-                assert personal_cfg["defaultModelSelection"]["modelId"] == "gpt-5.4"
+                assert personal_cfg["config"]["defaultModelSelection"]["modelId"] == "gpt-5.4"
+                rule = personal_cfg["config"]["providerConfigRules"]["providerRules"][0]
+                assert rule["config"]["personalModelIds"] == ["gpt-5.4"]
                 print("  [PASS] zcode")
 
                 # 13. unreal (openai responses + anthropic messages + FARO_UNREAL_BIN headless runner)
                 r_oa = run_faro_spy(
                     faro_bin,
-                    ["unreal", "--model", "gpt-5.4"],
+                    ["unreal", "--model", "responses-only"],
                     spy_env,
                     capture_file,
                 )
@@ -863,12 +899,15 @@ def main():
                 assert "name: '@deepseek-ai/dsh-llm-pi-ai/provider'" in patch_yml
                 assert "apiKeyEnv: FARO_API_KEY" in patch_yml
                 assert f'baseURL: "{base}/v1"' in patch_yml
+                rows = patch_yml.split("- id: llm-pi-ai-")[1:]
+                assert len(rows) == 4
+                assert any("api: openai-responses" in row and '"responses-only"' in row and '"gpt-5.4"' not in row for row in rows)
                 print("  [PASS] dsh")
 
                 # 15. Non-zero exit code propagation & guaranteed EphemeralDir cleanup
                 r_fail = run_faro_spy(
                     faro_bin,
-                    ["claude", "--model", "gpt-5.4"],
+                    ["claude", "--model", "messages-only"],
                     spy_env,
                     capture_file,
                     extra_env={"FARO_SPY_EXIT_CODE": "42"},

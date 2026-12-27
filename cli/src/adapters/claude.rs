@@ -1,58 +1,57 @@
-use std::fs;
-use std::path::Path;
-
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
-use crate::error::CliResult;
+use crate::client::BootstrapInfo;
+use crate::config::{gateway_root, read_preferences};
+use crate::error::{CliError, CliResult};
 use crate::runner::{EphemeralFilePreview, LaunchPlan};
 
 pub struct ClaudeAdapter;
 
-fn normalize_anthropic_origin(gateway_url: &str) -> String {
-    let trimmed = gateway_url.trim().trim_end_matches('/');
-    trimmed
-        .strip_suffix("/v1")
-        .unwrap_or(trimmed)
-        .trim_end_matches('/')
-        .to_string()
-}
-
-fn extract_user_settings(args: &[String]) -> (Option<Value>, Vec<String>) {
-    let mut passthrough = Vec::with_capacity(args.len());
-    let mut user_settings_raw: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--settings" {
-            if let Some(next) = args.get(i + 1) {
-                user_settings_raw = Some(next.clone());
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = arg.strip_prefix("--settings=") {
-            user_settings_raw = Some(rest.to_string());
-            i += 1;
-            continue;
+/// Claude Code's native chooser accepts ordered rows independent of model permissions.
+pub fn apply_picker(
+    settings: &mut Map<String, Value>,
+    bootstrap: Option<&BootstrapInfo>,
+    requested: Option<&str>,
+) -> CliResult<Option<String>> {
+    let Some(info) = bootstrap.filter(|info| info.has_protocol_metadata()) else {
+        return Ok(None);
+    };
+    let routes = super::model_routes(Some(info), requested, &["messages"], "claude-sonnet-4-5")?;
+    let preferences = read_preferences("claude")?;
+    let mut listed: Vec<_> = routes
+        .iter()
+        .filter(|route| Some(route.id) != requested || info.models.iter().any(|m| m.id == route.id))
+        .map(|route| route.id)
+        .collect();
+    if !preferences.is_empty() {
+        listed = preferences
+            .iter()
+            .map(String::as_str)
+            .filter(|id| listed.contains(id))
+            .collect();
+        if listed.is_empty() && requested.is_none() {
+            return Err(CliError::new(
+                "no preferred Claude model supports Messages for this credential. Run `faro models claude --reset` or choose other models.",
+            ));
         }
-        passthrough.push(arg.clone());
-        i += 1;
     }
-
-    let parsed = user_settings_raw.and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.starts_with('{') {
-            serde_json::from_str::<Value>(trimmed).ok()
-        } else if Path::new(trimmed).is_file() {
-            fs::read_to_string(trimmed)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        } else {
-            None
-        }
-    });
-
-    (parsed, passthrough)
+    let selected = requested.or_else(|| listed.first().copied());
+    if let Some(model) = selected {
+        settings.insert("model".into(), json!(model));
+    }
+    let options: Vec<_> = listed
+        .iter()
+        .map(|id| json!({ "model": id, "label": id, "description": "Faro" }))
+        .collect();
+    settings.insert(
+        "modelPicker".into(),
+        json!({
+            "replaceBuiltInOptions": true,
+            "options": options,
+        }),
+    );
+    Ok(selected.map(str::to_owned))
 }
 
 impl AgentAdapter for ClaudeAdapter {
@@ -70,13 +69,15 @@ impl AgentAdapter for ClaudeAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let origin = normalize_anthropic_origin(ctx.gateway_url);
+        let origin = gateway_root(ctx.gateway_url).to_string();
 
-        let (user_settings, passthrough) = extract_user_settings(ctx.passthrough_args);
+        let (user_settings, passthrough) = super::extract_settings(ctx.passthrough_args)?;
         let mut root = match user_settings {
             Some(Value::Object(map)) => map,
             _ => Map::new(),
         };
+        root.remove("apiKeyHelper");
+        let selected = apply_picker(&mut root, ctx.bootstrap, ctx.requested_model)?;
         let mut env_obj = match root.remove("env") {
             Some(Value::Object(map)) => map,
             _ => Map::new(),
@@ -88,7 +89,7 @@ impl AgentAdapter for ClaudeAdapter {
             ("ANTHROPIC_API_KEY".to_string(), String::new()),
             (
                 "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".to_string(),
-                "1".to_string(),
+                if selected.is_some() { "0" } else { "1" }.to_string(),
             ),
             (
                 "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK".to_string(),
@@ -99,7 +100,7 @@ impl AgentAdapter for ClaudeAdapter {
             ("CLAUDE_CODE_USE_FOUNDRY".to_string(), String::new()),
         ];
 
-        if let Some(model) = ctx.requested_model
+        if let Some(model) = ctx.requested_model.or(selected.as_deref())
             && !model.to_ascii_lowercase().contains("claude")
             && !env_obj.contains_key("ENABLE_TOOL_SEARCH")
         {
@@ -112,6 +113,7 @@ impl AgentAdapter for ClaudeAdapter {
             ));
         }
 
+        env_obj.remove("CLAUDE_CODE_OAUTH_TOKEN");
         for (k, v) in &env_pairs {
             env_obj.insert(k.clone(), Value::String(v.clone()));
         }
@@ -133,6 +135,7 @@ impl AgentAdapter for ClaudeAdapter {
         args.extend(passthrough);
 
         let env_remove = vec![
+            "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
             "CLAUDE_CODE_USE_BEDROCK".to_string(),
             "CLAUDE_CODE_USE_VERTEX".to_string(),
             "CLAUDE_CODE_USE_FOUNDRY".to_string(),

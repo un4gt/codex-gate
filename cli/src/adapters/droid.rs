@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
@@ -10,81 +10,48 @@ use crate::runner::{EphemeralFilePreview, LaunchPlan};
 
 pub struct DroidAdapter;
 
-pub fn select_droid_provider(
-    model_id: &str,
-    gateway_url: &str,
-    bootstrap: Option<&BootstrapInfo>,
-) -> (&'static str, String) {
-    let base = gateway_url.trim().trim_end_matches('/');
-    let root = base
-        .strip_suffix("/v1")
-        .unwrap_or(base)
-        .trim_end_matches('/');
-    let base_v1 = format!("{root}/v1");
-
-    if let Some(info) = bootstrap
-        && let Some(found) = info.models.iter().find(|m| m.id == model_id)
-    {
-        if found.protocols.iter().any(|p| p == "messages") {
-            // Factory Droid appends `/v1/messages` to `anthropic` baseUrl.
-            return ("anthropic", root.to_string());
-        }
-        if found.protocols.iter().any(|p| p == "responses") {
-            return ("openai", base_v1);
-        }
-        if found.protocols.iter().any(|p| p == "chat_completions") {
-            return ("generic-chat-completion-api", base_v1);
-        }
-    }
-
-    if model_id.to_ascii_lowercase().contains("claude") {
-        ("anthropic", root.to_string())
-    } else {
-        ("openai", base_v1)
-    }
-}
-
 pub fn build_droid_custom_models(
     gateway_url: &str,
     requested_model: Option<&str>,
     bootstrap: Option<&BootstrapInfo>,
-) -> Vec<Value> {
-    let mut model_ids: Vec<String> = Vec::new();
-    if let Some(requested) = requested_model {
-        model_ids.push(requested.to_string());
-    }
-    if let Some(info) = bootstrap {
-        for m in &info.models {
-            if m.protocols
-                .iter()
-                .any(|p| matches!(p.as_str(), "messages" | "responses" | "chat_completions"))
-                && !model_ids.iter().any(|existing| existing == &m.id)
-            {
-                model_ids.push(m.id.clone());
-            }
-        }
-    }
-    if model_ids.is_empty() {
-        model_ids.push("gpt-5.4".to_string());
-    }
-
-    model_ids
+    helper: Option<&str>,
+) -> CliResult<Vec<Value>> {
+    let root = crate::config::gateway_root(gateway_url);
+    let base_v1 = format!("{root}/v1");
+    let routes = super::model_routes(
+        bootstrap,
+        requested_model,
+        &["responses", "messages", "chat_completions"],
+        "gpt-5.4",
+    )?;
+    Ok(routes
         .iter()
         .enumerate()
-        .map(|(idx, model_id)| {
-            let (provider, base_url) = select_droid_provider(model_id, gateway_url, bootstrap);
-            json!({
+        .map(|(idx, route)| {
+            let model_id = route.id;
+            let (provider, base_url) = match route.protocol {
+                "messages" => ("anthropic", root),
+                "responses" => ("openai", base_v1.as_str()),
+                _ => ("generic-chat-completion-api", base_v1.as_str()),
+            };
+            let mut custom = json!({
                 "model": model_id,
                 "id": format!("custom:faro/{model_id}"),
                 "index": idx,
                 "baseUrl": base_url,
-                "apiKey": "${FARO_API_KEY}",
                 "displayName": format!("Faro / {model_id}"),
                 "provider": provider,
                 "maxOutputTokens": 32_768,
-            })
+            });
+            if let Some(cmd) = helper {
+                custom["apiKeyHelper"] = json!(cmd);
+                custom["apiKeyHelperTtlMs"] = json!(60_000);
+            } else {
+                custom["apiKey"] = json!("${FARO_API_KEY}");
+            }
+            custom
         })
-        .collect()
+        .collect())
 }
 
 pub fn merge_droid_settings_object(
@@ -110,6 +77,10 @@ pub fn merge_droid_settings_object(
             .collect(),
         _ => Vec::new(),
     };
+    // Keep the initial session on Faro even when Factory has a saved first-party model.
+    if let Some(id) = faro_models.first().and_then(|model| model.get("id")) {
+        root.insert("model".into(), id.clone());
+    }
     let start_index = merged_models.len();
     for (offset, mut model) in faro_models.into_iter().enumerate() {
         if let Some(obj) = model.as_object_mut() {
@@ -134,43 +105,6 @@ fn default_factory_settings_path() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".factory").join("settings.json"))
 }
 
-fn extract_user_settings_arg(args: &[String]) -> (Option<Value>, Vec<String>) {
-    let mut passthrough = Vec::with_capacity(args.len());
-    let mut raw_override: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--settings" {
-            if let Some(next) = args.get(i + 1) {
-                raw_override = Some(next.clone());
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = arg.strip_prefix("--settings=") {
-            raw_override = Some(rest.to_string());
-            i += 1;
-            continue;
-        }
-        passthrough.push(arg.clone());
-        i += 1;
-    }
-
-    let parsed = raw_override.and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.starts_with('{') {
-            serde_json::from_str::<Value>(trimmed).ok()
-        } else if Path::new(trimmed).is_file() {
-            fs::read_to_string(trimmed)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        } else {
-            None
-        }
-    });
-
-    (parsed, passthrough)
-}
-
 impl AgentAdapter for DroidAdapter {
     fn id(&self) -> &'static str {
         "droid"
@@ -186,7 +120,7 @@ impl AgentAdapter for DroidAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let (cli_settings, passthrough) = extract_user_settings_arg(ctx.passthrough_args);
+        let (cli_settings, passthrough) = super::extract_settings(ctx.passthrough_args)?;
 
         // Non-destructively merge existing ~/.factory/settings.json (if any) into an ephemeral
         // `--settings` JSON so the user's real settings file is never modified.
@@ -197,7 +131,7 @@ impl AgentAdapter for DroidAdapter {
         });
 
         let faro_models =
-            build_droid_custom_models(ctx.gateway_url, ctx.requested_model, ctx.bootstrap);
+            build_droid_custom_models(ctx.gateway_url, ctx.requested_model, ctx.bootstrap, None)?;
         let merged = merge_droid_settings_object(base_settings, faro_models, ctx.no_telemetry);
         let settings_pretty = serde_json::to_string_pretty(&merged)?;
         let settings_path = ctx

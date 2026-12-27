@@ -1,4 +1,4 @@
-use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
+use crate::adapters::{AgentAdapter, LaunchContext, model_routes, resolve_program};
 use crate::error::CliResult;
 use crate::runner::LaunchPlan;
 
@@ -19,12 +19,13 @@ impl AgentAdapter for HermesAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let base = ctx.gateway_url.trim().trim_end_matches('/');
-        let base_v1 = if base.ends_with("/v1") {
-            base.to_string()
-        } else {
-            format!("{base}/v1")
-        };
+        let base_v1 = format!("{}/v1", crate::config::gateway_root(ctx.gateway_url));
+        let models = model_routes(
+            ctx.bootstrap,
+            ctx.requested_model,
+            &["chat_completions"],
+            "gpt-5.4",
+        )?;
 
         // Note: Hermes aliases `--provider openai` to OpenRouter internally (`hermes_cli/providers.py`).
         // Always pass `--provider custom` with OPENAI_BASE_URL + OPENAI_API_KEY so traffic routes
@@ -39,7 +40,10 @@ impl AgentAdapter for HermesAdapter {
         };
         args.push("--provider".to_string());
         args.push("custom".to_string());
-        if let Some(model) = ctx.requested_model {
+        if let Some(model) = ctx
+            .requested_model
+            .or_else(|| ctx.bootstrap.map(|_| models[0].id))
+        {
             args.push("--model".to_string());
             args.push(model.to_string());
         }
@@ -49,6 +53,7 @@ impl AgentAdapter for HermesAdapter {
             program,
             args,
             env_set: vec![
+                ("CUSTOM_BASE_URL".to_string(), base_v1.clone()),
                 ("OPENAI_BASE_URL".to_string(), base_v1),
                 ("OPENAI_API_KEY".to_string(), ctx.api_key.to_string()),
                 ("FARO_API_KEY".to_string(), ctx.api_key.to_string()),

@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::adapters::{AgentAdapter, LaunchContext, resolve_program};
+use crate::adapters::{AgentAdapter, LaunchContext, model_routes, resolve_program};
 use crate::error::CliResult;
 use crate::runner::{EphemeralFilePreview, LaunchPlan};
 
@@ -21,34 +21,50 @@ impl AgentAdapter for ClineAdapter {
 
     fn prepare(&self, ctx: &LaunchContext<'_>) -> CliResult<LaunchPlan> {
         let program = resolve_program(self, ctx.dry_run)?;
-        let base = ctx.gateway_url.trim().trim_end_matches('/');
-        let base_v1 = if base.ends_with("/v1") {
-            base.to_string()
-        } else {
-            format!("{base}/v1")
+        let base_v1 = format!("{}/v1", crate::config::gateway_root(ctx.gateway_url));
+        let routes = model_routes(
+            ctx.bootstrap,
+            ctx.requested_model,
+            &["chat_completions", "responses", "messages"],
+            "gpt-5.4",
+        )?;
+        let model_id = routes[0].id;
+        let (provider, client, protocol) = match routes[0].protocol {
+            "responses" => ("openai-compatible", "openai", "openai-responses"),
+            "messages" => ("anthropic", "anthropic", "anthropic"),
+            _ => ("openai-compatible", "openai-compatible", "openai-chat"),
         };
-
-        let model_id = ctx
-            .requested_model
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                ctx.bootstrap.and_then(|info| {
-                    info.models
-                        .iter()
-                        .find(|m| {
-                            m.protocols
-                                .iter()
-                                .any(|p| p == "chat_completions" || p == "responses")
-                        })
-                        .map(|m| m.id.clone())
-                })
-            })
-            .unwrap_or_else(|| "gpt-5.4".to_string());
 
         // IMPORTANT: Cline's root `-k/--key` persists the API key to disk, so we ALWAYS
         // isolate CLINE_DIR + --config + --data-dir inside an ephemeral 0700 directory so
         // the user's real ~/.cline is never modified.
         let data_dir = ctx.ephemeral.path().join("data");
+        // Cline 3 reads this store before environment credentials. This private,
+        // one-shot store has no prior update, so use the Unix epoch for its required timestamp.
+        let store = json!({
+            "version": 1,
+            "lastUsedProvider": provider,
+            "providers": {
+                (provider): {
+                    "settings": {
+                        "provider": provider,
+                        "client": client,
+                        "protocol": protocol,
+                        "model": model_id,
+                        "baseUrl": base_v1,
+                        "apiKey": ctx.api_key,
+                    },
+                    "tokenSource": "manual",
+                    "updatedAt": "1970-01-01T00:00:00Z",
+                }
+            }
+        });
+        let store_content = serde_json::to_string_pretty(&store)?;
+        let store_path = ctx
+            .ephemeral
+            .write_secret_file("data/settings/providers.json", store_content.as_bytes())?;
+
+        // Keep the legacy state for older CLI builds.
         let settings = json!({
             "apiProvider": "openai",
             "openAiBaseUrl": base_v1,
@@ -71,9 +87,9 @@ impl AgentAdapter for ClineAdapter {
             "--data-dir".to_string(),
             data_dir.to_string_lossy().into_owned(),
             "-P".to_string(),
-            "openai-compatible".to_string(),
+            provider.to_string(),
             "-m".to_string(),
-            model_id,
+            model_id.to_string(),
         ];
         args.extend(ctx.passthrough_args.iter().cloned());
 
@@ -89,11 +105,17 @@ impl AgentAdapter for ClineAdapter {
                 ("OPENAI_API_KEY".to_string(), ctx.api_key.to_string()),
                 ("FARO_API_KEY".to_string(), ctx.api_key.to_string()),
             ],
-            env_remove: Vec::new(),
-            generated_files: vec![EphemeralFilePreview {
-                path: settings_path,
-                content: settings_pretty,
-            }],
+            env_remove: vec!["CLINE_DATA_DIR".into()],
+            generated_files: vec![
+                EphemeralFilePreview {
+                    path: settings_path,
+                    content: settings_pretty,
+                },
+                EphemeralFilePreview {
+                    path: store_path,
+                    content: store_content,
+                },
+            ],
         })
     }
 }
