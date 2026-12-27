@@ -1,22 +1,22 @@
 [Unit]
-Description=Little Gate
+Description=Faro
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=little-gate
-Group=little-gate
-WorkingDirectory=/opt/little-gate
-EnvironmentFile=/etc/little-gate/little-gate.env
-ExecStart=/opt/little-gate/little-gate
+User=faro
+Group=faro
+WorkingDirectory=/opt/faro
+EnvironmentFile=/etc/faro/faro.env
+ExecStart=/opt/faro/faro-server
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
-ReadWritePaths=/opt/little-gate/data
+ReadWritePaths=/opt/faro/data
 
 [Install]
 WantedBy=multi-user.target

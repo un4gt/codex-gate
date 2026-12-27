@@ -30,14 +30,11 @@ if ([string]::IsNullOrWhiteSpace($env:LISTEN_ADDR)) {
 if ([string]::IsNullOrWhiteSpace($env:STATIC_DIR)) {
   $env:STATIC_DIR = './static'
 }
-if ([string]::IsNullOrWhiteSpace($env:DB_DSN)) {
-  $env:DB_DSN = 'sqlite://./data/little_gate.sqlite'
-}
 if ([string]::IsNullOrWhiteSpace($env:RUST_LOG)) {
   $env:RUST_LOG = 'info'
 }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'data') | Out-Null
 
-& (Join-Path $PSScriptRoot 'little-gate.exe')
+& (Join-Path $PSScriptRoot 'faro-server.exe')
 exit $LASTEXITCODE

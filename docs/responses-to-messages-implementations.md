@@ -1,6 +1,6 @@
 # Responses → Messages 实现对照
 
-这里的链路从 Claude 客户端的 `POST /v1/messages` 开始，网关把请求转成 Responses，收到上游响应后再转回 Anthropic JSON 或 SSE。对照基于固定提交的生产路径和现有测试。Little Gate 已实测的是本地 Responses mock 和真实 Claude Code 的顺序工具调用。 [协议对照与本地验收](responses-to-messages.md)
+这里的链路从 Claude 客户端的 `POST /v1/messages` 开始，网关把请求转成 Responses，收到上游响应后再转回 Anthropic JSON 或 SSE。对照基于固定提交的生产路径和现有测试。Faro 已实测的是本地 Responses mock 和真实 Claude Code 的顺序工具调用。 [协议对照与本地验收](responses-to-messages.md)
 
 ## CLIProxyAPI
 
@@ -37,14 +37,14 @@
 - **多模态。** 支持 URL/base64 图像。文档 URL 变成 `file_url`，文本和 base64 文档可用 `file_data`，内联 PDF 补文件名。工具结果复用同一媒体转换。跨上游文件 ID 或无法表示的媒体由有损策略处理。 [图像来源][sy-image] · [文档来源][sy-pdf] · [工具媒体测试][sy-result-media] · [媒体回退][sy-media-fallback]
 - **计数与用量。** `/v1/messages/count_tokens` 选择原生 Anthropic 计数目标，仅有 Responses 目标时返回 400 `count_tokens_unsupported`。 `/v1/responses/input_tokens` 是独立入口。IR 保留缺失和显式零，Messages JSON 缺值时补零，SSE 终态完全没有上游 usage 时用文本 delta 次数填充输出计数。该次数是事件数。 [计数入口][sy-count] · [计数操作][sy-count-ops] · [IR usage][sy-usage-ir] · [JSON 缺值][sy-usage-buffer] · [文本事件计数][sy-usage-increment] · [SSE 兜底][sy-usage-stream]
 
-## 与 Little Gate 对照
+## 与 Faro 对照
 
-- **生产路由。** 现分支的 `messages_via_responses_enabled` 对 `openai` 和 `openai_compatible_responses` 模型按需开启。Codex OAuth 在该路由表中只有原生 Responses 入口。Sub2API 的普通 API Key 分支和 Switchyard 的 `openai_responses` 目标适合对照直连 Responses。CLIProxyAPI 的 Codex 转换另外依赖自己的上游约定。 [Little Gate 路由](../backend/src/proxy.rs#L2449)
+- **生产路由。** 现分支的 `messages_via_responses_enabled` 对 `openai` 和 `openai_compatible_responses` 模型按需开启。Codex OAuth 在该路由表中只有原生 Responses 入口。Sub2API 的普通 API Key 分支和 Switchyard 的 `openai_responses` 目标适合对照直连 Responses。CLIProxyAPI 的 Codex 转换另外依赖自己的上游约定。 [Faro 路由](../backend/src/proxy.rs#L2449)
 - **并行工具。** 现有转换以 `output_index` 路由参数，见到调用就发 `content_block_start`。对照 CLIProxyAPI，可让每个上游调用独立积累参数、按出现顺序交付，并回归 A 和 B 交错、B 先完成、终态补齐和参数截断。验收同时检查块生命周期和下一轮的 `call_id`。 [增量定位](../backend/src/messages_via_responses.rs#L516) · [下游开块](../backend/src/messages_via_responses.rs#L573) · [交错用例][cli-tool-test] · [Switchyard 工具暂存][sy-queue]
-- **Thinking 和服务端工具。** 当前请求侧接收文本、图像和客户端函数工具历史。两套 Go 实现将供应商的推理密文限在可回放的路由内，并为 Web Search 定义专用的请求和结果块。由此可分别验证密文来源匹配、切换路由时的处理，以及搜索工具的 ID 和结果关联。 [Little Gate 入站处理](../backend/src/messages_via_responses.rs#L45) · [签名家族][cli-signature-family] · [服务端搜索][sub-web-search]
+- **Thinking 和服务端工具。** 当前请求侧接收文本、图像和客户端函数工具历史。两套 Go 实现将供应商的推理密文限在可回放的路由内，并为 Web Search 定义专用的请求和结果块。由此可分别验证密文来源匹配、切换路由时的处理，以及搜索工具的 ID 和结果关联。 [Faro 入站处理](../backend/src/messages_via_responses.rs#L45) · [签名家族][cli-signature-family] · [服务端搜索][sub-web-search]
 - **多模态。** 现分支已能转用户和工具结果中的 URL/base64 图像。CLIProxyAPI 的文档分支提供文本展开、内联 PDF 和 URL 文件映射的对照。Switchyard 的 PDF 用例覆盖 HTTP 两端及 JSON 和 SSE。复现时分别观察出站媒体形状和下一轮工具回传保留的内容。 [现有图像与结果映射](../backend/src/messages_via_responses.rs#L200) · [文档来源][cli-media-source] · [PDF 集成测试][sy-integration]
-- **上下文计数。** Little Gate 优先使用原生 Messages 计数，其次查询具备计数能力的 Responses 端点。Sub2API 展示了显式支持端点的账号如何做远端计数，CLIProxyAPI 展示了将转换后的有效输入送给模型 tokenizer 的本地方式。 [远端计数][sub-count-request] · [本地 tokenizer][cli-count]
-- **缺失 usage。** Little Gate 的原始用量解析已经返回 `Option<Usage>`，转换器在编码消息时补入数值零，随后流式日志又从转换后的事件识别统计。保留原始计量的存在状态即可单独表示缺失和实测为零，Anthropic 输出可继续使用协议需要的数值字段。 [原始解析](../backend/src/response_events.rs#L281) · [转换默认值](../backend/src/messages_via_responses.rs#L280) · [日志观察](../backend/src/response_events.rs#L438) · [Switchyard 内部表示][sy-usage-ir]
+- **上下文计数。** Faro 优先使用原生 Messages 计数，其次查询具备计数能力的 Responses 端点。Sub2API 展示了显式支持端点的账号如何做远端计数，CLIProxyAPI 展示了将转换后的有效输入送给模型 tokenizer 的本地方式。 [远端计数][sub-count-request] · [本地 tokenizer][cli-count]
+- **缺失 usage。** Faro 的原始用量解析已经返回 `Option<Usage>`，转换器在编码消息时补入数值零，随后流式日志又从转换后的事件识别统计。保留原始计量的存在状态即可单独表示缺失和实测为零，Anthropic 输出可继续使用协议需要的数值字段。 [原始解析](../backend/src/response_events.rs#L281) · [转换默认值](../backend/src/messages_via_responses.rs#L280) · [日志观察](../backend/src/response_events.rs#L438) · [Switchyard 内部表示][sy-usage-ir]
 
 [cli-register]: https://github.com/router-for-me/CLIProxyAPI/blob/85225381d89915595598ed13766cd79890c03a84/internal/translator/codex/claude/init.go#L12-L27
 [cli-route]: https://github.com/router-for-me/CLIProxyAPI/blob/85225381d89915595598ed13766cd79890c03a84/internal/runtime/executor/codex_executor_stream.go#L46-L70

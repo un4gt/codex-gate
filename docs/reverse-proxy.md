@@ -1,6 +1,6 @@
 # Nginx 与 Cloudflare 反向代理
 
-Little Gate 的 HTTP Responses 和 Responses WebSocket 共用 `/v1/responses`：普通请求使用 `POST`，WebSocket 握手使用带 Upgrade 头的 `GET`。反向代理必须保留 WebSocket Upgrade 语义，否则后端只会收到普通 GET，无法建立连接。
+Faro 的 HTTP Responses 和 Responses WebSocket 共用 `/v1/responses`：普通请求使用 `POST`，WebSocket 握手使用带 Upgrade 头的 `GET`。反向代理必须保留 WebSocket Upgrade 语义，否则后端只会收到普通 GET，无法建立连接。
 
 OpenAI 官方的 [Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode) 也使用这个路径。单个连接最长持续 60 分钟，因此反向代理超时不能沿用较短的普通 API 超时。
 
@@ -41,7 +41,7 @@ server {
 }
 ```
 
-可直接从 [deploy/nginx/little-gate.conf.example](../deploy/nginx/little-gate.conf.example) 复制完整示例。Nginx 默认会继续转发 `Authorization`、`Content-Type`、`Accept` 和 `User-Agent`，无需逐个重复设置。
+可直接从 [deploy/nginx/faro.conf.example](../deploy/nginx/faro.conf.example) 复制完整示例。Nginx 默认会继续转发 `Authorization`、`Content-Type`、`Accept` 和 `User-Agent`，无需逐个重复设置。
 
 不要使用下面的配置，它会明确删除 WebSocket 握手所需的连接头：
 
@@ -75,7 +75,7 @@ curl --http1.1 --include --max-time 5 https://api.example.com/v1/responses \
   -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='
 ```
 
-再使用 Little Gate 中创建的有效客户端 API Key 做端到端验证：
+再使用 Faro 中创建的有效客户端 API Key 做端到端验证：
 
 ```bash
 export CLIENT_API_KEY='replace-with-client-api-key'
@@ -106,4 +106,4 @@ upgrade: websocket
 | `426`，提示缺少 Upgrade 头 | 后端路径正确，但反向代理仍未转发 `Upgrade` 和 `Connection`。 |
 | `401` | Upgrade 已到达后端，但客户端 API Key 缺失或无效。 |
 | `426`，提示没有 WebSocket 上游 | 握手正常，Provider 的 WebSocket/HTTP bridge 配置未启用。 |
-| `101 Switching Protocols` | 客户端到 Little Gate 的 WebSocket 握手成功。 |
+| `101 Switching Protocols` | 客户端到 Faro 的 WebSocket 握手成功。 |

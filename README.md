@@ -1,10 +1,22 @@
-# little-gate
+# Faro
 
 轻量级 OpenAI 兼容网关代理，提供多上游路由、用户密钥管理、统计与基础可观测能力。
 
 管理台的“通知”模块支持按 Cron 定时发送服务器状态与上游 Provider/客户端访问 Key 用量报表，也支持 CPU、内存、上游健康、请求、错误率、Token 和估算成本阈值告警。投递通道包括 SMTP 邮件、带 HMAC-SHA256 签名的通用 Webhook，以及飞书、企业微信、钉钉、Slack、Discord 机器人消息格式，配置与安全说明见 [docs/notifications.md](docs/notifications.md)。
 
 上游配置、模型路由与直接授权已重组；升级前请阅读 [迁移、接口与验收说明](docs/upstream-refactor.md)，并备份数据库。
+
+从 Little Gate 升级时，请把 Prometheus 查询和告警规则中的指标前缀 `little_gate_` 改为 `faro_`。使用通用 Webhook 的接收端也需要读取新的 [`X-Faro-*` 请求头](docs/notifications.md)，签名计算方式保持不变。
+
+## 安装 Faro CLI
+
+CLI 目前仅提供源码。安装 [Rust 和 Cargo](https://rustup.rs/)（Rust 1.88 或更高版本）后，运行以下命令从 GitHub 构建并安装 `faro`。
+
+```bash
+cargo install --git https://github.com/un4gt/codex-gate.git --locked faro-cli
+```
+
+用 `faro login http://127.0.0.1:8080` 登录本地网关。使用远程网关时，请换成实际的 HTTPS 地址。更多用法见 [CLI 使用说明](cli/README.md)。
 
 ## 部署方式
 
@@ -15,9 +27,9 @@
 #### 第一步：下载 `docker-compose.yml`
 
 ```bash
-mkdir -p little-gate && cd little-gate
-curl -fsSLO https://raw.githubusercontent.com/un4gt/little-gate/main/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/un4gt/little-gate/main/.env.example
+mkdir -p faro && cd faro
+curl -fsSLO https://raw.githubusercontent.com/un4gt/codex-gate/main/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/un4gt/codex-gate/main/.env.example
 ```
 
 如果服务器没有 `curl`，也可以改用 `wget`。
@@ -32,13 +44,13 @@ curl -fsSLo .env https://raw.githubusercontent.com/un4gt/little-gate/main/.env.e
 build:
   context: .
   dockerfile: Dockerfile
-image: little-gate:local
+image: faro:local
 ```
 
 改成：
 
 ```yaml
-image: ghcr.io/un4gt/little-gate:v1.0.0
+image: ghcr.io/un4gt/codex-gate:v1.0.0
 ```
 
 说明：
@@ -53,7 +65,7 @@ image: ghcr.io/un4gt/little-gate:v1.0.0
 ```bash
 ADMIN_TOKEN=replace-with-strong-admin-token
 MASTER_KEY=replace-with-strong-master-key
-LITTLE_GATE_PORT=8080
+FARO_PORT=8080
 CODEX_OAUTH_CALLBACK_LISTEN_ADDR=0.0.0.0:1455
 RUST_LOG=info
 ```
@@ -62,7 +74,7 @@ RUST_LOG=info
 
 - `ADMIN_TOKEN`：后台管理鉴权口令，必填
 - `MASTER_KEY`：用于密钥加密，强烈建议单独设置
-- `LITTLE_GATE_PORT`：宿主机映射端口，默认 `8080`
+- `FARO_PORT`：宿主机映射端口，默认 `8080`
 - `CODEX_OAUTH_CALLBACK_LISTEN_ADDR`：容器内 Codex OAuth 回调监听地址，Docker 中保持为 `0.0.0.0:1455`
 
 #### 第四步：拉取镜像并启动
@@ -76,7 +88,7 @@ docker compose up -d
 
 ```bash
 docker compose ps
-docker compose logs -f little-gate
+docker compose logs -f faro
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8080/readyz
 ```
@@ -105,7 +117,9 @@ docker compose down
 docker compose down -v
 ```
 
-数据默认存储在 Docker 卷 `little-gate-data`。如果开启归档，路径为容器内 `/app/data/archive/request_logs`。
+数据默认存储在 Docker 卷 `<项目名>_faro-data`。如果开启归档，路径为容器内 `/app/data/archive/request_logs`。
+
+从 Little Gate 升级时，先用 `docker volume ls` 确认原数据卷的完整名称，备份后停止旧容器。在原有 `.env` 中设置 `FARO_DATA_VOLUME=<项目名>_little-gate-data`，沿用原来的 `MASTER_KEY` 和数据库配置。未指定 `DB_DSN` 时，网关优先使用 `faro.sqlite`，也能识别已有的 `little_gate.sqlite`。
 
 如果在 Docker 前使用 Nginx、Cloudflare 或其他反向代理，Responses WebSocket 还要求代理透传 `Upgrade` 和 `Connection`，并使用足够长的空闲超时。完整配置和 `101 Switching Protocols` 验证命令见 [Nginx 与 Cloudflare 反向代理](docs/reverse-proxy.md)。
 
@@ -115,8 +129,8 @@ docker compose down -v
 
 OpenAI Codex 客户端的 redirect URI 固定为 `http://localhost:1455/auth/callback`，因此回调监听端口必须是 `1455`：
 
-- 浏览器与 little-gate 在同一台机器时，登录完成后 `localhost:1455` 会自动接收回调。
-- 浏览器访问的是远程 little-gate 时，浏览器中的 `localhost` 指向操作者电脑，无法直接到达服务器。保留跳转失败后的地址栏内容，将完整 callback URL 粘贴到登录对话框即可完成登录。
+- 浏览器与 faro 在同一台机器时，登录完成后 `localhost:1455` 会自动接收回调。
+- 浏览器访问的是远程 faro 时，浏览器中的 `localhost` 指向操作者电脑，无法直接到达服务器。保留跳转失败后的地址栏内容，将完整 callback URL 粘贴到登录对话框即可完成登录。
 - Docker Compose 只把 `1455` 映射到宿主机 `127.0.0.1`，不会把回调监听器暴露到公网。
 - 如果宿主机 `1455` 已被占用，可以删除 Compose 中的 `127.0.0.1:1455:1455` 映射并使用手工 callback；独立二进制监听失败时同样会保留手工提交能力。
 
@@ -144,16 +158,17 @@ bash scripts/docker-compose-up.sh -d --build
 
 这条路径适合不能使用 Docker 的服务器。每个 tag 发布后，GitHub Actions 会生成：
 
-- `little-gate-vX.Y.Z-linux-x86_64.tar.gz`
-- `little-gate-vX.Y.Z-windows-x86_64.zip`
+- `faro-server-vX.Y.Z-linux-x86_64.tar.gz`
+- `faro-server-vX.Y.Z-windows-x86_64.zip`
+- `SHA256SUMS`，用于校验上述两个服务端压缩包
 
 发布包内包含后端二进制、管理后台静态资源、二进制部署专用 `.env.example` 和启动脚本。应用本身不会自动读取 `.env` 文件；包内启动脚本会读取同目录 `.env` 并注入当前进程。
 
 #### Linux
 
 ```bash
-tar -xzf little-gate-vX.Y.Z-linux-x86_64.tar.gz
-cd little-gate-vX.Y.Z-linux-x86_64
+tar -xzf faro-server-vX.Y.Z-linux-x86_64.tar.gz
+cd faro-server-vX.Y.Z-linux-x86_64
 cp .env.example .env
 ```
 
@@ -165,21 +180,20 @@ MASTER_KEY=replace-with-strong-master-key
 LISTEN_ADDR=0.0.0.0:8080
 CODEX_OAUTH_CALLBACK_LISTEN_ADDR=127.0.0.1:1455
 STATIC_DIR=./static
-DB_DSN=sqlite://./data/little_gate.sqlite
 ```
 
 启动：
 
 ```bash
-chmod +x ./little-gate ./run-little-gate.sh
-./run-little-gate.sh
+chmod +x ./faro-server ./run-faro.sh
+./run-faro.sh
 ```
 
 #### Windows
 
 ```powershell
-Expand-Archive .\little-gate-vX.Y.Z-windows-x86_64.zip -DestinationPath .
-Set-Location .\little-gate-vX.Y.Z-windows-x86_64
+Expand-Archive .\faro-server-vX.Y.Z-windows-x86_64.zip -DestinationPath .
+Set-Location .\faro-server-vX.Y.Z-windows-x86_64
 Copy-Item .env.example .env
 ```
 
@@ -191,13 +205,12 @@ MASTER_KEY=replace-with-strong-master-key
 LISTEN_ADDR=0.0.0.0:8080
 CODEX_OAUTH_CALLBACK_LISTEN_ADDR=127.0.0.1:1455
 STATIC_DIR=./static
-DB_DSN=sqlite://./data/little_gate.sqlite
 ```
 
 启动：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\run-little-gate.ps1
+powershell -ExecutionPolicy Bypass -File .\run-faro.ps1
 ```
 
 #### 验证
@@ -216,7 +229,7 @@ Invoke-WebRequest http://127.0.0.1:8080/healthz
 Invoke-WebRequest http://127.0.0.1:8080/readyz
 ```
 
-Linux 生产环境可参考发布包中的 `little-gate.service` 配置 systemd；Windows 如需服务化运行，建议用 NSSM 或 WinSW 包装 `little-gate.exe`。更完整说明见 [docs/binary-deployment.md](docs/binary-deployment.md)。
+Linux 生产环境可参考发布包中的 `faro.service` 配置 systemd；Windows 如需服务化运行，建议用 NSSM 或 WinSW 包装 `faro-server.exe`。更完整说明见 [docs/binary-deployment.md](docs/binary-deployment.md)。
 
 ### 4) 从源码构建二进制（开发/自托管）
 
@@ -228,11 +241,11 @@ Linux/macOS：
 npm --prefix frontend ci
 bash scripts/run-prek-checks.sh pre-push
 cargo build --release --locked --manifest-path backend/Cargo.toml
-mkdir -p dist/little-gate-local/static
-cp backend/target/release/backend dist/little-gate-local/little-gate
-cp -R frontend/dist/* dist/little-gate-local/static/
-cp deploy/binary.env.example dist/little-gate-local/.env.example
-cp deploy/linux/run-little-gate.sh dist/little-gate-local/
+mkdir -p dist/faro-local/static
+cp backend/target/release/backend dist/faro-local/faro-server
+cp -R frontend/dist/* dist/faro-local/static/
+cp deploy/binary.env.example dist/faro-local/.env.example
+cp deploy/linux/run-faro.sh dist/faro-local/
 ```
 
 Windows：
@@ -241,11 +254,11 @@ Windows：
 npm --prefix frontend ci
 uvx --from "prek==0.3.9" prek run --stage pre-push --all-files --show-diff-on-failure --fail-fast
 cargo build --release --locked --manifest-path backend/Cargo.toml
-New-Item -ItemType Directory -Force -Path dist\little-gate-local\static | Out-Null
-Copy-Item backend\target\release\backend.exe dist\little-gate-local\little-gate.exe
-Copy-Item frontend\dist\* dist\little-gate-local\static -Recurse
-Copy-Item deploy\binary.env.example dist\little-gate-local\.env.example
-Copy-Item deploy\windows\run-little-gate.ps1 dist\little-gate-local\
+New-Item -ItemType Directory -Force -Path dist\faro-local\static | Out-Null
+Copy-Item backend\target\release\backend.exe dist\faro-local\faro-server.exe
+Copy-Item frontend\dist\* dist\faro-local\static -Recurse
+Copy-Item deploy\binary.env.example dist\faro-local\.env.example
+Copy-Item deploy\windows\run-faro.ps1 dist\faro-local\
 ```
 
 复制 `.env.example` 为 `.env`，设置 `ADMIN_TOKEN` 和 `MASTER_KEY` 后，按上面的 Linux/Windows 启动方式运行。
@@ -285,6 +298,8 @@ bash scripts/run-prek-checks.sh pre-push
 
 Anthropic 上游只有一个 Provider 类型 `anthropic`，且上游鉴权固定使用 `x-api-key`。网关客户端入站仍接受 `x-api-key` 或 `Authorization: Bearer`（Claude Code 的 `ANTHROPIC_AUTH_TOKEN` 走后者），两者是不同层次。网关支持原生 `/v1/messages`、原生 `/v1/messages/count_tokens` 透传，以及 `openai_compatible` 模型的 Chat → Messages 转换。`anthropic-version` / `anthropic-beta` 会透传，缺失版本时补 `2023-06-01`。
 
+Google Gemini 上游使用 Provider 类型 `gemini`（默认地址 `https://generativelanguage.googleapis.com/v1beta`，裸域名自动补 `/v1beta`），上游鉴权固定使用 `x-goog-api-key`。客户端入站支持 `x-goog-api-key`、`?key=...`、`x-api-key` 或 `Authorization: Bearer`，网关转发上游前会自动剥离 Query 中的 `key`。支持原生 `/v1beta/models`、`/v1beta/models/{model}`、`:generateContent`、`:streamGenerateContent`（SSE 与 JSON 数组流）和 `:countTokens`，详见 [docs/gemini.md](docs/gemini.md)。
+
 `Chat → Messages` 的含义与 `Chat → Responses` 一致：上游是 Chat Completions，本地客户端用 `/v1/messages`。在模型详情中勾选 `Chat → Messages` 后，Claude / Anthropic SDK 才能通过该 `openai_compatible` 模型使用 `/v1/messages`。该模型的 `/v1/messages/count_tokens` 由网关本地估算，不请求 Chat 上游。
 
 排查 `Chat → Responses` 流式请求时，HTTP 200 只表示响应头已发出。正常结束看 `response.completed`；上游因长度或内容过滤截断时看 `response.incomplete` 和 `incomplete_details.reason`。收到上游读取错误、缺少 `[DONE]` 的 EOF、非法 JSON 或网关读取超时时，如果下游连接仍可写，网关发送 `response.failed`，不会重放已输出的工具调用。客户端不要执行失败或截断的工具参数；如果连终止事件都没收到，还需要核对反代及客户端链路。自定义工具的自由文本输入从 Chat 的 JSON 包装中解码后发送，普通函数参数仍逐片传输。
@@ -300,7 +315,7 @@ Prompt cache 的关键规则：
 
 ### Provider 请求覆写
 
-新建 Provider 的可选高级区和 Provider 详情页都提供“请求覆写”编辑器，可按 `all`、`chat_completions`、`responses`、`messages` 作用域对发往该上游的 Header 和 JSON Body 执行 `set` / `remove`。Body 路径使用点路径，例如 `client_metadata.x-codex-window-id`；不存在的中间对象会自动创建。匹配具体协议的规则会在 `all` 规则之后执行，因此可用于覆盖通用值。
+新建 Provider 的可选高级区和 Provider 详情页都提供“请求覆写”编辑器，可按 `all`、`chat_completions`、`responses`、`messages`、`gemini` 作用域对发往该上游的 Header 和 JSON Body 执行 `set` / `remove`。Body 路径使用点路径，例如 `client_metadata.x-codex-window-id`；不存在的中间对象会自动创建。匹配具体协议的规则会在 `all` 规则之后执行，因此可用于覆盖通用值。
 
 覆写发生在模型改写、Responses→Chat 转换、Codex 请求规范化和 `include_usage` 注入之后，并在网关完成上游鉴权 Header 构造后执行，因此最终发送内容与管理台预览一致。HTTP Responses、Responses WebSocket 原生转发和 HTTP bridge 都会应用规则；`all` Header 规则也会用于普通兼容 Provider 的 `/models` 同步请求。
 
@@ -370,11 +385,13 @@ Codex 预设只解决客户端身份与引擎指纹门禁，不会强制覆盖 `
 | --- | --- | --- |
 | `ADMIN_TOKEN` | 无（必填） | 管理后台 API 鉴权令牌。 |
 | `MASTER_KEY` | 空时回退 `ADMIN_TOKEN` | 加密上游密钥、哈希用户 API Key。 |
-| `LITTLE_GATE_PORT` | `8080` | Docker 对外映射端口。 |
+| `FARO_PORT` | `8080` | Docker 对外映射端口。 |
+| `FARO_DATA_VOLUME` | `<项目名>_faro-data` | Compose 挂载到 `/app/data` 的完整卷名。 |
+| `OUTBOUND_PROXY_URL` | 空 | 全局出站代理，支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H。 |
 | `LISTEN_ADDR` | `0.0.0.0:8080` | 网关监听地址。 |
 | `CODEX_OAUTH_CALLBACK_LISTEN_ADDR` | 二进制 `127.0.0.1:1455`；容器 `0.0.0.0:1455` | Codex OAuth 本机回调监听地址；端口必须为 `1455`。 |
 | `STATIC_DIR` | `/app/static`（容器） | 前端静态文件目录。 |
-| `DB_DSN` | `sqlite:///app/data/little_gate.sqlite` | 数据库连接串（SQLite/Postgres）。 |
+| `DB_DSN` | 自动识别 | 新实例使用 `./data/faro.sqlite`。该文件不存在时会沿用已有的 `./data/little_gate.sqlite`。可指定其他 SQLite 路径或 PostgreSQL 连接串。 |
 | `DB_MAX_CONNECTIONS` | `2` | 数据库连接池上限。 |
 | `RUST_LOG` | `info` | Rust 日志级别。 |
 
@@ -440,7 +457,7 @@ Codex 预设只解决客户端身份与引擎指纹门禁，不会强制覆盖 `
 
 所有候选暂时不可用时立即返回 `503 all_upstreams_temporarily_unavailable`、最早可重试时间与 `Retry-After`，不排队等恢复。客户端应遵守 `Retry-After`；客户端继续请求仍会产生访问日志，但冷却中的目标不会被转发。日志中的实际尝试次数可区分这两种情况。客户端断开后不再发起新重试；已经收到输出或用量的 HTTP/SSE/WS 请求不会重放。
 
-一个上游代表一家服务，多个服务地址共享该服务的 Key。地址按优先级主备使用；Key 默认轮流使用，也可选择“主备顺序”，旧加权配置继续兼容。新建服务、地址和加密 Key 在一个数据库事务中保存；模型同步失败不会留下半套配置，可独立重试同步。地址和 Key 排序也整批保存。手动“重置故障状态”会重置服务、地址和 Key 的健康状态，**仍保留上游限流 / 额度等待窗口**。
+一个上游代表一家服务，多个服务地址共享该服务的 Key。地址按优先级主备使用；Key 默认“按请求轮询”（即使在同一会话内也轮换 Key），也可切换为“按会话轮询（同会话复用）”或“主备顺序”，旧加权配置继续兼容。新建服务、地址和加密 Key 在一个数据库事务中保存；已有上游支持多行批量导入并自动去重、行内开关、脱敏尾号、单 Key 用量与鉴权测活。地址和 Key 排序也整批保存。手动“重置故障状态”会重置服务、地址和 Key 的健康状态，**仍保留上游限流 / 额度等待窗口**。
 
 离线验证：`python3 scripts/run_resilience_regression.py`（先编译后端），覆盖真实请求数量、退避间隔、冷却期间并发拦截、长 Retry-After、地址 / Key 组合切换、流开始后不重放、WebSocket、OAuth 401 重放预算和断开取消。全部使用本地模拟上游与临时数据库。
 
@@ -486,25 +503,30 @@ Codex OAuth 的客户端画像、installation id 和授权 surface 设计参考�
 - **加密内容恢复（Beta）**：默认关闭，可在「设置 → 高级设置 → Beta 功能」开启。遇到 `invalid_encrypted_content` 时尝试清理加密历史并有限重试，支持 HTTP/SSE、WebSocket 及 Codex OAuth。清理加密压缩项可能丢失早期上下文，详见[恢复行为与边界](docs/encrypted-content-recovery.md)。
 - `python3 scripts/run_encrypted_content_regression.py`：使用真实网关和 Python 模拟上游验证加密内容恢复，所有测试账号及数据库均为临时数据。
 - `python3 scripts/run_messages_regression.py`：验证原生 `/v1/messages`、`/v1/messages/count_tokens` 与 Chat → Messages 转换、SSE、usage 和缓存断点
-- `python3 scripts/mock_upstream.py`：本地模拟上游（支持带任意 API 前缀的 chat/responses/messages/models）
+- `python3 scripts/run_gemini_regression.py`：验证原生 `/v1beta/models`、`:generateContent`、`:streamGenerateContent`（SSE 与 JSON 数组流）、`:countTokens`、别名路径改写与 `usageMetadata` 计量
+- `python3 scripts/run_multikey_rotation_regression.py`：验证同会话内按请求轮询 Key、按会话固定 Key、批量导入与去重、脱敏尾号、单 Key 用量统计、单 Key 鉴权测活与跨上游 `round_robin` 路由
+- `python3 scripts/run_model_fallback_regression.py`：验证同上游多模型链（如 `gpt-5.4 → gpt-5.3`）、跨模型自动回退手动开关（默认关闭 / 开启后 429·503·404 自动同上游回退及恢复）、主用一键切换与通配符路由匹配
+- `python3 scripts/run_cli_auth_regression.py` 验证 Faro CLI 的 PKCE S256 登录审批、一次性授权码防重放、`/v1/faro/bootstrap` 引导和 Claude Code 双头模型发现。
+- `python3 scripts/run_faro_cli_regression.py`：联合真实编译的 `faro` CLI 与 `faro-server` 网关，端到端验证登录、凭证管理、模型查询、`doctor`、`claude`/`codex`/`agy`/`opencode` 零配置启动计划与 `faro run` 实调代理链路
+- `python3 scripts/mock_upstream.py`：本地模拟上游（支持带任意 API 前缀的 chat/responses/messages/gemini/models）
 - `python3 scripts/bench_gateway.py ...`：基础并发 / 长压 / RSS 采样
 - `python3 scripts/bench_failover.py ...`：endpoint / key failover 基线
 - `python3 scripts/run_regression.py --archive-compress`：一键跑 build / 长压 / failover / archive 回归
 
 排查“请求越多、容器内存越高”时，不要只比较冷启动与负载峰值。先在停止请求且
-`little_gate_inflight_requests` 回到 `0` 后，连续比较多轮相同负载的稳定基线：
+`faro_inflight_requests` 回到 `0` 后，连续比较多轮相同负载的稳定基线：
 
 ```bash
 curl -fsSL http://127.0.0.1:8080/metrics \
-  | grep -E 'little_gate_(process_resident_memory_bytes|system_memory|inflight_requests|telemetry_dropped_total)'
-docker stats --no-stream little-gate
-docker exec little-gate sh -c \
+  | grep -E 'faro_(process_resident_memory_bytes|system_memory|inflight_requests|telemetry_dropped_total)'
+docker stats --no-stream faro
+docker exec faro sh -c \
   'cat /sys/fs/cgroup/memory.current; grep -E "^(anon|file|inactive_file|active_file|slab) " /sys/fs/cgroup/memory.stat'
 ```
 
-`little_gate_process_resident_memory_bytes` 是网关进程 RSS；
-`little_gate_system_memory_working_set_bytes` 与管理台内存用量会排除可回收的
-`inactive_file`；`little_gate_system_memory_current_bytes` 保留原始 cgroup charge，后者还包含
+`faro_process_resident_memory_bytes` 是网关进程 RSS；
+`faro_system_memory_working_set_bytes` 与管理台内存用量会排除可回收的
+`inactive_file`；`faro_system_memory_current_bytes` 保留原始 cgroup charge，后者还包含
 SQLite/WAL 文件页缓存。数据库随请求日志增长时，`current`、`file` 和 `inactive_file`
 上升并不等同于 Rust 堆泄漏。真正需要继续分析的是：相同负载每轮结束、等待超过
 `UPSTREAM_POOL_IDLE_TIMEOUT_MS` 后，RSS 与 working set 仍持续阶梯式增长，且没有进入平台。

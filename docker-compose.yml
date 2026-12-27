@@ -1,13 +1,13 @@
 services:
-  little-gate:
+  faro:
     build:
       context: .
       dockerfile: Dockerfile
-    image: little-gate:local
-    container_name: little-gate
+    image: faro:local
+    container_name: faro
     restart: unless-stopped
     ports:
-      - "${LITTLE_GATE_PORT:-8080}:8080"
+      - "${FARO_PORT:-${LITTLE_GATE_PORT:-8080}}:8080"
       - "127.0.0.1:1455:1455"
     environment:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
@@ -15,7 +15,8 @@ services:
       LISTEN_ADDR: ${LISTEN_ADDR:-0.0.0.0:8080}
       CODEX_OAUTH_CALLBACK_LISTEN_ADDR: ${CODEX_OAUTH_CALLBACK_LISTEN_ADDR:-0.0.0.0:1455}
       STATIC_DIR: ${STATIC_DIR:-/app/static}
-      DB_DSN: ${DB_DSN:-sqlite:///app/data/little_gate.sqlite}
+      DB_DSN: ${DB_DSN:-}
+      OUTBOUND_PROXY_URL: ${OUTBOUND_PROXY_URL:-}
       DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-2}
       RUST_LOG: ${RUST_LOG:-info}
       TZ: ${TZ:-Asia/Shanghai}
@@ -56,7 +57,8 @@ services:
       REQUEST_LOG_ARCHIVE_DIR: ${REQUEST_LOG_ARCHIVE_DIR:-/app/data/archive/request_logs}
       REQUEST_LOG_ARCHIVE_COMPRESS: ${REQUEST_LOG_ARCHIVE_COMPRESS:-true}
     volumes:
-      - little-gate-data:/app/data
+      - faro-data:/app/data
 
 volumes:
-  little-gate-data:
+  faro-data:
+    name: ${FARO_DATA_VOLUME:-${COMPOSE_PROJECT_NAME}_faro-data}

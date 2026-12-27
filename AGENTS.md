@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`little-gate` is an OpenAI-compatible gateway with a Rust backend and React/Rsbuild admin console. Backend source lives in `backend/src/`, with cache code in `backend/src/cache/` and colocated tests behind `#[cfg(test)]`. Frontend source lives in `frontend/src/`: feature pages in `components/`, business editors and model identity in `components/console/`, the Material UI theme in `theme.ts`, helpers in `lib/`, and translations in `i18n/`. Operational material lives in `scripts/`, `deploy/`, `docs/`, `Dockerfile`, and `docker-compose.yml`. Treat `backend/target/`, `frontend/dist/`, `frontend/node_modules/`, and local `data/` as generated.
+`faro` is an OpenAI-compatible gateway with a Rust backend and React/Rsbuild admin console. Backend source lives in `backend/src/`, with cache code in `backend/src/cache/` and colocated tests behind `#[cfg(test)]`. Frontend source lives in `frontend/src/`: feature pages in `components/`, business editors and model identity in `components/console/`, the Material UI theme in `theme.ts`, helpers in `lib/`, and translations in `i18n/`. Operational material lives in `scripts/`, `deploy/`, `docs/`, `Dockerfile`, and `docker-compose.yml`. Treat `backend/target/`, `frontend/dist/`, `frontend/node_modules/`, and local `data/` as generated.
 
 ## Build, Test, and Development Commands
 

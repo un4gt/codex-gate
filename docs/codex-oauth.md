@@ -1,6 +1,6 @@
 # Codex OAuth 登录
 
-little-gate 支持通过 OpenAI Codex OAuth 账号访问 ChatGPT Codex Responses API。管理台的“OAuth 登录”页面默认使用浏览器授权码 + PKCE；原有设备码登录保留为回退方式。
+Faro 支持通过 OpenAI Codex OAuth 账号访问 ChatGPT Codex Responses API。管理台的“OAuth 登录”页面默认使用浏览器授权码 + PKCE；原有设备码登录保留为回退方式。
 
 没有 `openai_codex_oauth` Provider 时，管理台可以自动创建默认 Provider 和 `https://chatgpt.com/backend-api/codex` endpoint，并立即发起登录。登录成功后，账号继续使用现有的密钥调度、账号去重、额度检查、模型同步和刷新租约。
 
@@ -10,7 +10,7 @@ little-gate 支持通过 OpenAI Codex OAuth 账号访问 ChatGPT Codex Responses
 
 ```yaml
 ports:
-  - "${LITTLE_GATE_PORT:-8080}:8080"
+  - "${FARO_PORT:-8080}:8080"
   - "127.0.0.1:1455:1455"
 environment:
   LISTEN_ADDR: ${LISTEN_ADDR:-0.0.0.0:8080}
@@ -29,7 +29,7 @@ CODEX_OAUTH_CALLBACK_LISTEN_ADDR=0.0.0.0:1455
 
 ```bash
 docker compose up -d --build
-docker compose logs -f little-gate
+docker compose logs -f faro
 ```
 
 正常日志包含：
@@ -76,7 +76,7 @@ Codex 的额度窗口重置时间可能长达 7 天，而且用户在 OpenAI 侧
 
 ## 远程部署
 
-OAuth redirect 中的 `localhost` 指浏览器所在机器，而不是远程 little-gate 服务器。因此浏览器和服务不在同一台机器时，自动 callback 通常无法到达服务器。
+OAuth redirect 中的 `localhost` 指浏览器所在机器，而不是远程 Faro 服务器。因此浏览器和服务不在同一台机器时，自动 callback 通常无法到达服务器。
 
 登录后即使浏览器显示无法访问 `localhost:1455`，授权结果仍保留在地址栏中。复制完整地址，例如：
 
@@ -143,20 +143,20 @@ openid profile email offline_access api.connectors.read api.connectors.invoke
 在 Codex 的 `config.toml` 中为现有 Provider 增加 `model_catalog_url`，完整示例：
 
 ```toml
-model_provider = "little-gate"
+model_provider = "faro"
 
 [features]
 api_key_model_discovery = true
 
-[model_providers.little-gate]
-name = "little-gate"
+[model_providers.faro]
+name = "Faro"
 base_url = "https://api.tumuer.me/v1"
 model_catalog_url = "https://api.tumuer.me/v1/models"
-env_key = "LITTLE_GATE_API_KEY"
+env_key = "FARO_API_KEY"
 wire_api = "responses"
 ```
 
-将本项目签发的 API Key 放入 `LITTLE_GATE_API_KEY` 环境变量；目录与 Responses 请求使用同一个网关凭据。若已有 Provider，只补充该表中的目录字段即可，不要重复创建 TOML 表。无需手动拼接 `client_version`，CLI 会自动添加。Codex `0.163.0` 的 `api_key_model_discovery` 默认开启，示例显式列出以便检查已有配置。修改配置后重启 CLI；CLI 自身会缓存目录，网关权限变更可能需要客户端刷新才能反映到模型选择器，实际请求仍会校验最新权限。
+将本项目签发的 API Key 放入 `FARO_API_KEY` 环境变量；目录与 Responses 请求使用同一个网关凭据。若已有 Provider，只补充该表中的目录字段即可，不要重复创建 TOML 表。无需手动拼接 `client_version`，CLI 会自动添加。Codex `0.163.0` 的 `api_key_model_discovery` 默认开启，示例显式列出以便检查已有配置。修改配置后重启 CLI；CLI 自身会缓存目录，网关权限变更可能需要客户端刷新才能反映到模型选择器，实际请求仍会校验最新权限。
 
 目录复用网关的 Responses 路由规则，只包含调用方 API Key 授权、Provider/端点/Key 启用、模型库存及白名单允许的模型；OAuth 账号还必须处于可路由状态。仅支持 Chat 且未开启 Responses 转换的模型不会进入 Codex 目录。普通 `/v1/models` 的现有行为不变。
 

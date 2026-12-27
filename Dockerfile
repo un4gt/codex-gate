@@ -11,8 +11,8 @@ FROM rust:1.93-bookworm AS backend-builder
 WORKDIR /work
 ARG APP_VERSION=v0.0.66-beta
 ARG APP_COMMIT=unknown
-ENV LITTLE_GATE_VERSION=${APP_VERSION} \
-    LITTLE_GATE_COMMIT=${APP_COMMIT}
+ENV FARO_VERSION=${APP_VERSION} \
+    FARO_COMMIT=${APP_COMMIT}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config build-essential ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -25,18 +25,17 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk tzdata wget \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home --home-dir /app littlegate
+    && useradd --system --create-home --home-dir /app faro
 WORKDIR /app
 COPY --from=backend-builder /work/backend/target/release/backend /app/backend
 COPY --from=frontend-builder /work/frontend/dist /app/static
 COPY backend/assets/codex/LICENSE backend/assets/codex/NOTICE backend/assets/codex/README.md /app/licenses/openai-codex/
 RUN mkdir -p /app/data \
-    && chown -R littlegate:littlegate /app
-USER littlegate
+    && chown -R faro:faro /app
+USER faro
 ENV LISTEN_ADDR=0.0.0.0:8080 \
     CODEX_OAUTH_CALLBACK_LISTEN_ADDR=0.0.0.0:1455 \
     STATIC_DIR=/app/static \
-    DB_DSN=sqlite:///app/data/little_gate.sqlite \
     RUST_LOG=info \
     TZ=Asia/Shanghai
 VOLUME ["/app/data"]
