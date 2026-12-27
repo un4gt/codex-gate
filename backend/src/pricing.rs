@@ -41,6 +41,29 @@ pub struct PricedCost {
     pub output_usd: Decimal,
 }
 
+impl PricedCost {
+    pub fn scaled(&self, multiplier: Option<Decimal>) -> Self {
+        let Some(m) = multiplier.filter(|m| *m > Decimal::ZERO && *m != Decimal::ONE) else {
+            return *self;
+        };
+        Self {
+            input_usd: self.input_usd * m,
+            output_usd: self.output_usd * m,
+        }
+    }
+}
+
+impl PriceRates {
+    pub fn scaled(&self, multiplier: Decimal) -> Self {
+        Self {
+            input: self.input.map(|v| (v * multiplier).normalize()),
+            output: self.output.map(|v| (v * multiplier).normalize()),
+            cache_read: self.cache_read.map(|v| (v * multiplier).normalize()),
+            cache_write: self.cache_write.map(|v| (v * multiplier).normalize()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PricingStatus {
     Priced,
@@ -229,6 +252,36 @@ impl PriceCard {
         }
         Ok(())
     }
+
+    pub fn scaled(&self, multiplier: Option<Decimal>) -> Self {
+        let Some(m) = multiplier.filter(|m| *m > Decimal::ZERO && *m != Decimal::ONE) else {
+            return self.clone();
+        };
+        Self {
+            base: self.base.scaled(m),
+            tiers: self
+                .tiers
+                .iter()
+                .map(|tier| ContextPriceTier {
+                    over_total_input_tokens: tier.over_total_input_tokens,
+                    rates: tier.rates.scaled(m),
+                })
+                .collect(),
+        }
+    }
+}
+
+pub fn evaluate_price_with_multiplier(
+    usage: &Usage,
+    usage_observed: bool,
+    price: Option<&PriceVersion>,
+    multiplier: Option<Decimal>,
+) -> PricingEvaluation {
+    let mut eval = evaluate_price(usage, usage_observed, price);
+    if let Some(cost) = eval.cost {
+        eval.cost = Some(cost.scaled(multiplier));
+    }
+    eval
 }
 
 pub fn evaluate_price(
@@ -476,6 +529,49 @@ mod tests {
         let evaluation = evaluate_price(&usage(10, 2, 1, 1), true, Some(&price));
 
         assert_eq!(evaluation.status, PricingStatus::Priced);
+    }
+
+    #[test]
+    fn cost_multiplier_scales_priced_cost_and_price_card() {
+        let card = PriceCard::from_json(&json!({
+            "schema_version": 2,
+            "unit": "usd_per_million_tokens",
+            "base": {
+                "input": "2",
+                "output": "6",
+                "cache_read": "0.5",
+                "cache_write": "0"
+            },
+            "tiers": []
+        }))
+        .expect("card");
+        let price = PriceVersion {
+            id: 1,
+            card: card.clone(),
+        };
+        let u = usage(1_000_000, 1_000_000, 0, 0);
+        let base = evaluate_price(&u, true, Some(&price)).cost.unwrap();
+        let half =
+            super::evaluate_price_with_multiplier(&u, true, Some(&price), Some(Decimal::new(5, 1)))
+                .cost
+                .unwrap();
+        let high = super::evaluate_price_with_multiplier(
+            &u,
+            true,
+            Some(&price),
+            Some(Decimal::new(15, 1)),
+        )
+        .cost
+        .unwrap();
+        assert_eq!(base.input_usd, Decimal::from(2));
+        assert_eq!(base.output_usd, Decimal::from(6));
+        assert_eq!(half.input_usd, Decimal::from(1));
+        assert_eq!(half.output_usd, Decimal::from(3));
+        assert_eq!(high.input_usd, Decimal::from(3));
+        assert_eq!(high.output_usd, Decimal::from(9));
+
+        let scaled_card = card.scaled(Some(Decimal::new(5, 1)));
+        assert_eq!(scaled_card.cost_for_usage(&u, 0).unwrap(), half);
     }
 
     #[test]

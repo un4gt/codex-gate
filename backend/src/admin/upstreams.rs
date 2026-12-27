@@ -1,6 +1,7 @@
 use super::*;
 use crate::db::upstream_config::{
-    RoutePolicy, RoutePolicySaveOutcome, RouteTarget, normalize_target_upstream_model,
+    RoutePolicy, RoutePolicySaveOutcome, RouteTarget, is_valid_wildcard_model_name,
+    normalize_target_upstream_model,
 };
 
 pub(super) async fn log_endpoints(state: SharedState) -> HttpResponse {
@@ -76,11 +77,12 @@ pub(super) async fn read(state: SharedState, id: Option<i64>, runtime_only: bool
             &state.upstream_key_health,
             now,
         );
+        let runtime_snap = state.provider_runtime.snapshot(p, now);
         let mut provider = provider_to_json(
             p,
             &[],
             health,
-            state.provider_runtime.snapshot(p, now),
+            runtime_snap.clone(),
             counts.get(&p.id).copied().unwrap_or_default(),
         );
         for field in ["priority", "weight", "groups"] {
@@ -88,6 +90,20 @@ pub(super) async fn read(state: SharedState, id: Option<i64>, runtime_only: bool
         }
         provider["request_timeout_ms"] = serde_json::json!(p.request_timeout_ms);
         provider["endpoint_failover"] = serde_json::json!(p.endpoint_failover);
+        provider["proxy_url"] =
+            serde_json::json!(p.proxy_url.as_deref().map(crate::upstream::mask_proxy_url));
+        provider["cost_multiplier"] =
+            serde_json::json!(p.cost_multiplier.map(|d| d.normalize().to_string()));
+        provider["health_summary"] = serde_json::json!({
+            "state": runtime_snap.state,
+            "available": runtime_snap.available,
+            "latency_ewma_ms": runtime_snap.latency_ewma_ms,
+            "open_until_ms": runtime_snap.open_until_ms,
+            "consecutive_failures": runtime_snap.consecutive_failures,
+            "failure_count": runtime_snap.failure_count,
+            "success_count": runtime_snap.success_count,
+            "last_status": runtime_snap.last_status,
+        });
         provider["max_retries"] = serde_json::json!(p.max_attempts.clamp(1, 3) - 1);
         provider["routing_availability"] =
             serde_json::json!(crate::routing_availability::provider(&state, &snap, p));
@@ -112,6 +128,12 @@ pub(super) async fn read(state: SharedState, id: Option<i64>, runtime_only: bool
                     return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
                 }
             };
+            let usage_by_key = if runtime_only {
+                HashMap::new()
+            } else {
+                upstream_key_usage_totals(&state, p.id).await
+            };
+            let is_codex_oauth = p.provider_type == crate::codex_oauth::PROVIDER_TYPE;
             value["endpoints"] = serde_json::json!(
                 endpoints
                     .iter()
@@ -129,12 +151,16 @@ pub(super) async fn read(state: SharedState, id: Option<i64>, runtime_only: bool
                             priority: k.priority,
                             weight: k.weight,
                         };
+                        let secret_masked =
+                            (!is_codex_oauth).then(|| mask_upstream_secret(&k.secret));
                         let mut v = upstream_key_to_json(
                             &meta,
                             state.upstream_key_health.snapshot(k.id, now),
                             state.quota.snapshot(k.id, now),
-                            p.provider_type == crate::codex_oauth::PROVIDER_TYPE,
+                            is_codex_oauth,
                             accounts.get(&k.id),
+                            secret_masked.as_deref(),
+                            usage_by_key.get(&k.id),
                         );
                         v["configured"] = Value::Bool(true);
                         v["routing_availability"] = serde_json::json!(
@@ -177,7 +203,12 @@ pub(super) async fn read(state: SharedState, id: Option<i64>, runtime_only: bool
             if let Some(items) = value[name].as_array_mut() {
                 for item in items {
                     if let Some(health) = item["health"].as_object_mut() {
-                        health.retain(|name, _| matches!(name.as_str(), "available" | "state"));
+                        health.retain(|name, _| {
+                            matches!(
+                                name.as_str(),
+                                "available" | "state" | "open_until_ms" | "last_status"
+                            )
+                        });
                     }
                     if name == "endpoints" {
                         item.as_object_mut().map(|item| item.remove("weight"));
@@ -247,6 +278,8 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
         mode: String,
         sticky: bool,
         failover: bool,
+        #[serde(default)]
+        model_fallback: bool,
         targets: Vec<RouteTarget>,
     }
     let (_, req_body, _) =
@@ -268,6 +301,7 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
     }
     if model_name == "*"
         && (!req_body.enabled
+            || req_body.model_fallback
             || req_body.targets.iter().any(|t| {
                 t.upstream_model
                     .as_deref()
@@ -276,20 +310,52 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
     {
         return http::json_error(StatusCode::BAD_REQUEST, "invalid default route policy");
     }
-    if model_name.is_empty()
-        || !matches!(req_body.mode.as_str(), "ordered" | "weighted")
-        || (model_name != "*" && req_body.targets.is_empty())
-        || req_body
-            .targets
-            .iter()
-            .any(|t| t.priority < 0 || t.weight < 1)
-        || req_body
+    if model_name != "*" && model_name.contains('*') && !is_valid_wildcard_model_name(&model_name) {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid wildcard model pattern");
+    }
+    if req_body
+        .targets
+        .iter()
+        .any(|t| t.upstream_model.as_deref().is_some_and(|v| v.contains('*')))
+    {
+        return http::json_error(
+            StatusCode::BAD_REQUEST,
+            "upstream_model cannot contain wildcard",
+        );
+    }
+    let has_duplicate_target = if model_name == "*" {
+        req_body
             .targets
             .iter()
             .map(|t| t.provider_id)
             .collect::<std::collections::HashSet<_>>()
             .len()
             != req_body.targets.len()
+    } else {
+        req_body
+            .targets
+            .iter()
+            .map(|t| {
+                (
+                    t.provider_id,
+                    t.effective_upstream_model(&model_name).to_string(),
+                )
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != req_body.targets.len()
+    };
+    if model_name.is_empty()
+        || !matches!(
+            req_body.mode.as_str(),
+            "ordered" | "weighted" | "round_robin"
+        )
+        || (model_name != "*" && req_body.targets.is_empty())
+        || req_body
+            .targets
+            .iter()
+            .any(|t| t.priority < 0 || t.weight < 1)
+        || has_duplicate_target
     {
         return http::json_error(StatusCode::BAD_REQUEST, "invalid model route policy");
     }
@@ -329,6 +395,7 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
         mode: req_body.mode,
         sticky: req_body.sticky,
         failover: req_body.failover,
+        model_fallback: req_body.model_fallback,
         targets,
     };
     match state

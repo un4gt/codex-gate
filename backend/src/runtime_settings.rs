@@ -20,6 +20,7 @@ pub struct RuntimeSettingsSnapshot {
     pub usage_capture_tail_bytes: usize,
     pub request_log_retention_days: u32,
     pub stats_daily_retention_days: u32,
+    pub outbound_proxy_url: Option<String>,
 }
 
 impl RuntimeSettingsSnapshot {
@@ -34,12 +35,22 @@ impl RuntimeSettingsSnapshot {
             usage_capture_tail_bytes: config.usage_capture_tail_bytes,
             request_log_retention_days: config.request_log_retention_days,
             stats_daily_retention_days: config.stats_daily_retention_days,
+            outbound_proxy_url: config.outbound_proxy_url.clone(),
         }
     }
 
-    fn apply_persisted_value(&mut self, key: &str, value: &Value) -> Result<(), String> {
+    fn apply_persisted_value(
+        &mut self,
+        key: &str,
+        value: &Value,
+        master_key: &str,
+    ) -> Result<(), String> {
         if key == crate::codex_version::RUNTIME_SETTING_KEY {
             self.codex_client_version = crate::codex_version::load_persisted_config(value)?;
+            return Ok(());
+        }
+        if key == "outbound_proxy_url" {
+            self.outbound_proxy_url = decode_persisted_outbound_proxy(value, master_key)?;
             return Ok(());
         }
         self.apply_value(key, value)
@@ -91,6 +102,10 @@ impl RuntimeSettingsSnapshot {
             "stats_daily_retention_days" => {
                 self.stats_daily_retention_days = json_u32(value, key)?;
             }
+            "outbound_proxy_url" => {
+                self.outbound_proxy_url =
+                    apply_outbound_proxy_value(self.outbound_proxy_url.as_deref(), value)?;
+            }
             _ => return Err(format!("unsupported runtime setting: {key}")),
         }
         Ok(())
@@ -99,6 +114,7 @@ impl RuntimeSettingsSnapshot {
 
 #[derive(Clone)]
 pub struct RuntimeSettings {
+    master_key: String,
     defaults: RuntimeSettingsSnapshot,
     current: Arc<RwLock<RuntimeSettingsSnapshot>>,
 }
@@ -160,6 +176,13 @@ const SPECS: &[RuntimeSettingSpec] = &[
         requires_restart: false,
     },
     RuntimeSettingSpec {
+        key: "outbound_proxy_url",
+        group: "routing",
+        label: "全局出站代理",
+        editable: true,
+        requires_restart: false,
+    },
+    RuntimeSettingSpec {
         key: "usage_capture_bytes",
         group: "telemetry",
         label: "用量采样",
@@ -214,12 +237,17 @@ impl RuntimeSettings {
         {
             let value: Value = serde_json::from_str(&row.value_json)
                 .map_err(|e| format!("invalid runtime setting {}: {e}", row.key))?;
-            current.apply_persisted_value(&row.key, &value)?;
+            current.apply_persisted_value(&row.key, &value, &config.master_key)?;
         }
         Ok(Self {
+            master_key: config.master_key.clone(),
             defaults,
             current: Arc::new(RwLock::new(current)),
         })
+    }
+
+    pub fn outbound_proxy_url(&self) -> Option<String> {
+        self.current.read().outbound_proxy_url.clone()
     }
 
     pub fn replace_price_sync(&self, config: crate::price_sync::SyncConfig) {
@@ -280,6 +308,15 @@ impl RuntimeSettings {
         next.apply_value(key, &value)?;
         let value_json = if key == crate::codex_version::RUNTIME_SETTING_KEY {
             serde_json::to_string(&next.codex_client_version).map_err(|e| e.to_string())?
+        } else if key == "outbound_proxy_url" {
+            match next.outbound_proxy_url.as_deref() {
+                Some(raw) => {
+                    let encrypted = crate::crypto::encrypt_secret(&self.master_key, raw)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::json!({ "encrypted": encrypted }).to_string()
+                }
+                None => "null".to_string(),
+            }
         } else {
             serde_json::to_string(&value).map_err(|e| e.to_string())?
         };
@@ -334,6 +371,13 @@ fn value_for(key: &str, settings: &RuntimeSettingsSnapshot, config: &Config) -> 
         "endpoint_selector_strategy" => {
             Value::String(format!("{:?}", settings.endpoint_selector_strategy).to_ascii_lowercase())
         }
+        "outbound_proxy_url" => Value::String(
+            settings
+                .outbound_proxy_url
+                .as_deref()
+                .map(crate::upstream::mask_proxy_url)
+                .unwrap_or_default(),
+        ),
         "usage_capture_bytes" => Value::from(settings.usage_capture_bytes as u64),
         "usage_capture_tail_bytes" => Value::from(settings.usage_capture_tail_bytes as u64),
         "request_log_retention_days" => Value::from(settings.request_log_retention_days),
@@ -356,4 +400,92 @@ fn json_u32(value: &Value, key: &str) -> Result<u32, String> {
         .as_u64()
         .ok_or_else(|| format!("{key} must be a positive integer"))?;
     u32::try_from(raw).map_err(|_| format!("{key} is too large"))
+}
+
+fn decode_persisted_outbound_proxy(
+    value: &Value,
+    master_key: &str,
+) -> Result<Option<String>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if let Some(enc) = value.get("encrypted").and_then(Value::as_str) {
+        let decrypted = crate::crypto::decrypt_secret(master_key, enc)
+            .map_err(|e| format!("failed to decrypt outbound_proxy_url: {e}"))?;
+        let validated = crate::upstream::validate_proxy_url(&decrypted)?;
+        if validated
+            .as_deref()
+            .is_some_and(|val| val.eq_ignore_ascii_case("direct"))
+        {
+            return Ok(None);
+        }
+        return Ok(validated);
+    }
+    if let Some(raw) = value.as_str() {
+        let validated = crate::upstream::validate_proxy_url(raw)?;
+        if validated
+            .as_deref()
+            .is_some_and(|val| val.eq_ignore_ascii_case("direct"))
+        {
+            return Ok(None);
+        }
+        return Ok(validated);
+    }
+    Err("outbound_proxy_url must be a string or null".to_string())
+}
+
+fn apply_outbound_proxy_value(
+    current: Option<&str>,
+    value: &Value,
+) -> Result<Option<String>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let raw = value
+        .as_str()
+        .ok_or_else(|| "outbound_proxy_url must be a string".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(existing) = current
+        && crate::upstream::mask_proxy_url(existing) == trimmed
+    {
+        return Ok(Some(existing.to_string()));
+    }
+    match crate::upstream::validate_proxy_url(trimmed)? {
+        Some(val) if val.eq_ignore_ascii_case("direct") => {
+            Err("global outbound_proxy_url cannot be 'direct'; leave empty to disable".to_string())
+        }
+        other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbound_proxy_setting_preserves_secret_on_masked_resubmit() {
+        let initial = apply_outbound_proxy_value(
+            None,
+            &Value::String("socks5h://alice:topsecret@127.0.0.1:1080".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            initial.as_deref(),
+            Some("socks5h://alice:topsecret@127.0.0.1:1080")
+        );
+        let masked = crate::upstream::mask_proxy_url(initial.as_deref().unwrap());
+        assert_eq!(masked, "socks5h://alice:****@127.0.0.1:1080");
+        let preserved =
+            apply_outbound_proxy_value(initial.as_deref(), &Value::String(masked)).unwrap();
+        assert_eq!(preserved, initial);
+        assert_eq!(
+            apply_outbound_proxy_value(initial.as_deref(), &Value::String("   ".to_string()))
+                .unwrap(),
+            None
+        );
+        assert!(apply_outbound_proxy_value(None, &Value::String("direct".to_string())).is_err());
+    }
 }

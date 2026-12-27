@@ -23,7 +23,7 @@ use crate::affinity::extract_affinity_identity;
 use crate::cache::transport_capability::{TransportCapabilityKey, WsCapability};
 use crate::http::{self, HttpResponse};
 use crate::metrics::RequestMetric;
-use crate::pricing::{PricingEvaluation, evaluate_price};
+use crate::pricing::{PricingEvaluation, evaluate_price_with_multiplier};
 use crate::proxy::{self, ResolvedUpstream};
 use crate::request_overrides::RequestOverrideContext;
 use crate::state::SharedState;
@@ -2267,6 +2267,7 @@ where
         &body,
         upstream_uri.clone(),
         remaining,
+        resolved.provider.proxy_url.as_deref(),
     )
     .await;
     let mut oauth_replayed = false;
@@ -2352,6 +2353,7 @@ where
             &body,
             upstream_uri,
             remaining,
+            resolved.provider.proxy_url.as_deref(),
         )
         .await;
         retry_headers.clear();
@@ -2713,10 +2715,11 @@ fn record_turn(
             Some("client disconnected; upstream metering collection finished".into());
         outcome.origin = proxy::OutcomeOrigin::Gateway;
     }
-    let pricing = evaluate_price(
+    let pricing = evaluate_price_with_multiplier(
         &outcome.usage,
         outcome.usage_observed,
         resolved.price.as_ref(),
+        resolved.provider.cost_multiplier,
     );
     let status_i32 = outcome.status.as_u16() as i32;
     let error_type = outcome.error_type.as_deref();

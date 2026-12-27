@@ -34,4 +34,4 @@
 {% endfor %}
 {% endif %}
 
-由 little-gate 自动发送 · 实例 {{ instance.id }}
+由 Faro 自动发送 · 实例 {{ instance.id }}

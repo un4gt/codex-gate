@@ -816,6 +816,8 @@ mod tests {
         UpstreamProvider {
             request_timeout_ms: None,
             endpoint_failover: true,
+            proxy_url: None,
+            cost_multiplier: None,
             id: 7,
             name: "provider-a".to_string(),
             provider_type: "openai".to_string(),

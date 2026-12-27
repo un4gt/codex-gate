@@ -340,7 +340,7 @@ impl Receipt {
         let mut y = 64;
         let _ = write!(
             body,
-            r#"<text x="360" y="{y}" font-size="15" text-anchor="middle" font-weight="600" letter-spacing="2.4" fill="{INK_MUTED}">LITTLE GATE</text>"#
+            r#"<text x="360" y="{y}" font-size="15" text-anchor="middle" font-weight="600" letter-spacing="2.4" fill="{INK_MUTED}">FARO</text>"#
         );
         y += 52;
         text(

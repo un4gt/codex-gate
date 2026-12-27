@@ -34,7 +34,7 @@ use crate::metrics::{FailoverKind, RequestMetric};
 use crate::openai::{
     OpenAiRequestInfo, ensure_include_usage, parse_request_info, rewrite_root_string_field,
 };
-use crate::pricing::{PriceVersion, PricingEvaluation, evaluate_price};
+use crate::pricing::{PriceVersion, PricingEvaluation, evaluate_price_with_multiplier};
 use crate::provider_runtime::{BreakerTransition, ProviderAttemptGuard, ProviderCapacityPermit};
 use crate::request_overrides::RequestOverrideContext;
 use crate::responses_via_chat::{
@@ -80,6 +80,7 @@ fn proxy_error(
         ApiFormat::AnthropicMessages => {
             http::anthropic_error(status, anthropic_error_type(status), message)
         }
+        ApiFormat::Gemini => http::gemini_error(status, message),
         _ => http::json_error(status, message),
     }
 }
@@ -88,21 +89,72 @@ pub(crate) fn key_admission_response(
     api_format: ApiFormat,
     error: KeyAdmissionError,
 ) -> HttpResponse {
-    if api_format != ApiFormat::AnthropicMessages && matches!(error, KeyAdmissionError::Exhausted) {
-        return http::json(
+    let mut resp = if !matches!(api_format, ApiFormat::AnthropicMessages | ApiFormat::Gemini)
+        && matches!(
+            error,
+            KeyAdmissionError::Exhausted
+                | KeyAdmissionError::WindowLimitReached(_)
+                | KeyAdmissionError::RpmLimited { .. }
+                | KeyAdmissionError::ConcurrencyLimited
+        ) {
+        let error_type = match error {
+            KeyAdmissionError::RpmLimited { .. } | KeyAdmissionError::ConcurrencyLimited => {
+                "rate_limit_error"
+            }
+            _ => "insufficient_quota",
+        };
+        http::json(
             error.status(),
             &serde_json::json!({
-                "error": {"type": "insufficient_quota", "code": error.code(), "message": error.message()}
+                "error": {"type": error_type, "code": error.code(), "message": error.message()}
             }),
-        );
+        )
+    } else {
+        proxy_error(api_format, error.status(), error.message())
+    };
+    if let Some(secs) = error.retry_after_secs()
+        && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+    {
+        resp.headers_mut().insert(hyper::header::RETRY_AFTER, val);
     }
-    proxy_error(api_format, error.status(), error.message())
+    resp
 }
 
 pub async fn handle(req: Request<Incoming>, state: SharedState) -> HttpResponse {
     let path = req.uri().path();
+    if let Some(gemini_route) = crate::gemini::parse_route(req.method(), path) {
+        return match gemini_route {
+            crate::gemini::GeminiRoute::ListModels => list_gemini_models(req, state).await,
+            crate::gemini::GeminiRoute::GetModel { model } => {
+                get_gemini_model(req, state, model).await
+            }
+            crate::gemini::GeminiRoute::GenerateContent { model, stream } => {
+                proxy_request(
+                    ApiFormat::Gemini,
+                    ProxyOperation::Generate,
+                    Some(model),
+                    stream,
+                    req,
+                    state,
+                )
+                .await
+            }
+            crate::gemini::GeminiRoute::CountTokens { model } => {
+                proxy_request(
+                    ApiFormat::Gemini,
+                    ProxyOperation::CountTokens,
+                    Some(model),
+                    false,
+                    req,
+                    state,
+                )
+                .await
+            }
+        };
+    }
     match (req.method(), path) {
         (&Method::GET, "/v1/models") => list_models(req, state).await,
+        (&Method::GET, "/v1/faro/bootstrap") => faro_bootstrap(req, state).await,
         (&Method::GET, "/v1/responses") if hyper_tungstenite::is_upgrade_request(&req) => {
             crate::responses_ws::handle(req, state).await
         }
@@ -137,7 +189,13 @@ pub async fn handle(req: Request<Incoming>, state: SharedState) -> HttpResponse 
         (&Method::POST, "/v1/responses") => {
             proxy_openai(ApiFormat::Responses, ProxyOperation::Generate, req, state).await
         }
-        _ => http::json_error(StatusCode::NOT_FOUND, "not found"),
+        _ => {
+            if path.starts_with("/v1beta/") {
+                http::gemini_error(StatusCode::NOT_FOUND, "not found")
+            } else {
+                http::json_error(StatusCode::NOT_FOUND, "not found")
+            }
+        }
     }
 }
 
@@ -152,14 +210,142 @@ fn responses_websocket_upgrade_required() -> HttpResponse {
     response
 }
 
+fn is_anthropic_models_client(headers: &HeaderMap) -> bool {
+    headers.contains_key("anthropic-version")
+        || (headers.contains_key("x-api-key") && !headers.contains_key(AUTHORIZATION))
+        || headers
+            .get(USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| {
+                let lower = ua.to_ascii_lowercase();
+                lower.contains("claude-cli") || lower.contains("claude-code")
+            })
+}
+
+fn model_supports_format_for_key(
+    snap: &UpstreamSnapshot,
+    api_key: &ApiKeyAuth,
+    model: &str,
+    format: ApiFormat,
+) -> bool {
+    collect_provider_routes(snap, format, model, true).is_ok_and(|(routes, _)| {
+        routes.iter().any(|r| {
+            r.provider.enabled
+                && api_key.allowed_provider_ids.contains(&r.provider.id)
+                && snap
+                    .keys_by_provider
+                    .get(&r.provider.id)
+                    .is_some_and(|keys| {
+                        keys.iter()
+                            .any(|k| k.enabled && key_allows_model(snap, k.id, &r.upstream_model))
+                    })
+        })
+    })
+}
+
+async fn faro_bootstrap(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let now_ms = util::now_ms();
+    let Some(api_key_plaintext) = http::api_key_token(&req) else {
+        return http::json_error(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+    let auth = match state
+        .caches
+        .api_keys
+        .validate(
+            &state.db,
+            &state.config.master_key,
+            api_key_plaintext,
+            now_ms,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let Some(api_key) = auth else {
+        return http::json_error(StatusCode::UNAUTHORIZED, "invalid api key");
+    };
+    let _key_usage_permit = match state.api_key_usage.admit(&state.db, &api_key).await {
+        Ok(permit) => permit,
+        Err(error) => return key_admission_response(ApiFormat::Responses, error),
+    };
+    let snap = match state
+        .caches
+        .upstream
+        .get(&state.db, &state.config.master_key)
+        .await
+    {
+        Ok(items) => items,
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    const ALL_FORMATS: &[(ApiFormat, &str)] = &[
+        (ApiFormat::ChatCompletions, "chat_completions"),
+        (ApiFormat::Responses, "responses"),
+        (ApiFormat::AnthropicMessages, "messages"),
+        (ApiFormat::Gemini, "gemini"),
+    ];
+    let mut models = Vec::new();
+    for model_id in &snap.model_registry_ids {
+        let protocols = ALL_FORMATS
+            .iter()
+            .filter_map(|(fmt, label)| {
+                model_supports_format_for_key(&snap, &api_key, model_id, *fmt).then_some(*label)
+            })
+            .collect::<Vec<_>>();
+        if protocols.is_empty() {
+            continue;
+        }
+        let is_route_rule = snap
+            .route_policies
+            .get(model_id)
+            .is_some_and(|policy| policy.enabled && policy.model_name != "*");
+        models.push(serde_json::json!({
+            "id": model_id,
+            "protocols": protocols,
+            "is_route_rule": is_route_rule,
+        }));
+    }
+
+    let version = option_env!("FARO_VERSION")
+        .or(option_env!("LITTLE_GATE_VERSION"))
+        .unwrap_or(concat!("v", env!("CARGO_PKG_VERSION")));
+    let mut response = http::json(
+        StatusCode::OK,
+        &serde_json::json!({
+            "server_version": version,
+            "key": {
+                "id": api_key.id,
+                "name": api_key.name,
+                "expires_at_ms": api_key.expires_at_ms,
+                "usage_limit": api_key.usage_limit,
+                "allowed_provider_count": api_key.allowed_provider_ids.len(),
+            },
+            "endpoints": {
+                "openai": "/v1",
+                "anthropic": "",
+                "gemini": "/v1beta",
+            },
+            "models": models,
+        }),
+    );
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
 async fn list_models(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    if crate::gemini::is_gemini_client_request(&req) {
+        return list_gemini_models(req, state).await;
+    }
     let now_ms = util::now_ms();
 
     let Some(api_key_plaintext) = http::api_key_token(&req) else {
         return http::json_error(StatusCode::UNAUTHORIZED, "missing bearer token");
     };
-    let anthropic_client = req.headers().contains_key("anthropic-version")
-        || (req.headers().contains_key("x-api-key") && !req.headers().contains_key(AUTHORIZATION));
+    let anthropic_client = is_anthropic_models_client(req.headers());
 
     let auth = match state
         .caches
@@ -178,14 +364,17 @@ async fn list_models(req: Request<Incoming>, state: SharedState) -> HttpResponse
     let Some(api_key) = auth else {
         return http::json_error(StatusCode::UNAUTHORIZED, "invalid api key");
     };
-    if let Err(error) = state.api_key_usage.admit(&state.db, &api_key).await {
-        let format = if anthropic_client {
-            ApiFormat::AnthropicMessages
-        } else {
-            ApiFormat::Responses
-        };
-        return key_admission_response(format, error);
-    }
+    let _key_usage_permit = match state.api_key_usage.admit(&state.db, &api_key).await {
+        Ok(permit) => permit,
+        Err(error) => {
+            let format = if anthropic_client {
+                ApiFormat::AnthropicMessages
+            } else {
+                ApiFormat::Responses
+            };
+            return key_admission_response(format, error);
+        }
+    };
     let snap = match state
         .caches
         .upstream
@@ -229,29 +418,17 @@ async fn list_models(req: Request<Incoming>, state: SharedState) -> HttpResponse
             ApiFormat::ChatCompletions,
             ApiFormat::Responses,
             ApiFormat::AnthropicMessages,
+            ApiFormat::Gemini,
         ]
     };
     let data = snap
         .model_registry_ids
         .iter()
         .filter(|model| {
-            formats.iter().copied().any(|format| {
-                collect_provider_routes(&snap, format, model, true).is_ok_and(|(routes, _)| {
-                    routes.iter().any(|r| {
-                        r.provider.enabled
-                            && api_key.allowed_provider_ids.contains(&r.provider.id)
-                            && snap
-                                .keys_by_provider
-                                .get(&r.provider.id)
-                                .is_some_and(|keys| {
-                                    keys.iter().any(|k| {
-                                        k.enabled
-                                            && key_allows_model(&snap, k.id, &r.upstream_model)
-                                    })
-                                })
-                    })
-                })
-            })
+            formats
+                .iter()
+                .copied()
+                .any(|format| model_supports_format_for_key(&snap, &api_key, model, format))
         })
         .collect::<Vec<_>>();
 
@@ -285,7 +462,7 @@ async fn list_models(req: Request<Incoming>, state: SharedState) -> HttpResponse
                 "id": id,
                 "object": "model",
                 "created": 0,
-                "owned_by": "little-gate"
+                "owned_by": "faro"
             })
         })
         .collect::<Vec<_>>();
@@ -297,6 +474,96 @@ async fn list_models(req: Request<Incoming>, state: SharedState) -> HttpResponse
             "data": data
         }),
     )
+}
+
+async fn authenticate_gemini_models(
+    req: &Request<Incoming>,
+    state: &SharedState,
+) -> Result<(ApiKeyAuth, std::sync::Arc<UpstreamSnapshot>), Box<HttpResponse>> {
+    let now_ms = util::now_ms();
+    let Some(api_key_plaintext) = crate::gemini::api_key_token(req) else {
+        return Err(Box::new(http::gemini_error(
+            StatusCode::UNAUTHORIZED,
+            "missing api key",
+        )));
+    };
+    let auth = state
+        .caches
+        .api_keys
+        .validate(
+            &state.db,
+            &state.config.master_key,
+            &api_key_plaintext,
+            now_ms,
+        )
+        .await
+        .map_err(|e| Box::new(http::gemini_error(StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    let Some(api_key) = auth else {
+        return Err(Box::new(http::gemini_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid api key",
+        )));
+    };
+    let _key_usage_permit = match state.api_key_usage.admit(&state.db, &api_key).await {
+        Ok(permit) => permit,
+        Err(error) => return Err(Box::new(key_admission_response(ApiFormat::Gemini, error))),
+    };
+    let snap = state
+        .caches
+        .upstream
+        .get(&state.db, &state.config.master_key)
+        .await
+        .map_err(|e| Box::new(http::gemini_error(StatusCode::INTERNAL_SERVER_ERROR, e)))?;
+    Ok((api_key, snap))
+}
+
+fn gemini_model_is_routable(snap: &UpstreamSnapshot, api_key: &ApiKeyAuth, model: &str) -> bool {
+    collect_provider_routes(snap, ApiFormat::Gemini, model, true).is_ok_and(|(routes, _)| {
+        routes.iter().any(|r| {
+            r.provider.enabled
+                && api_key.allowed_provider_ids.contains(&r.provider.id)
+                && snap
+                    .keys_by_provider
+                    .get(&r.provider.id)
+                    .is_some_and(|keys| {
+                        keys.iter()
+                            .any(|k| k.enabled && key_allows_model(snap, k.id, &r.upstream_model))
+                    })
+        })
+    })
+}
+
+async fn list_gemini_models(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let (api_key, snap) = match authenticate_gemini_models(&req, &state).await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let models = snap
+        .model_registry_ids
+        .iter()
+        .filter(|model| gemini_model_is_routable(&snap, &api_key, model))
+        .map(|id| crate::gemini::model_entry_json(id))
+        .collect::<Vec<_>>();
+    http::json(StatusCode::OK, &serde_json::json!({ "models": models }))
+}
+
+async fn get_gemini_model(
+    req: Request<Incoming>,
+    state: SharedState,
+    model: String,
+) -> HttpResponse {
+    let (api_key, snap) = match authenticate_gemini_models(&req, &state).await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let normalized = crate::gemini::normalize_model_id(&model);
+    if !gemini_model_is_routable(&snap, &api_key, normalized) {
+        return http::gemini_error(
+            StatusCode::NOT_FOUND,
+            format!("models/{normalized} is not found"),
+        );
+    }
+    http::json(StatusCode::OK, &crate::gemini::model_entry_json(normalized))
 }
 
 fn codex_catalog_candidates(
@@ -362,6 +629,17 @@ async fn proxy_openai(
     req: Request<Incoming>,
     state: SharedState,
 ) -> HttpResponse {
+    proxy_request(api_format, operation, None, false, req, state).await
+}
+
+async fn proxy_request(
+    api_format: ApiFormat,
+    operation: ProxyOperation,
+    path_model: Option<String>,
+    gemini_stream: bool,
+    req: Request<Incoming>,
+    state: SharedState,
+) -> HttpResponse {
     let start = Instant::now();
     let _inflight = state.metrics.inflight_guard();
     let now_ms = util::now_ms();
@@ -382,7 +660,12 @@ async fn proxy_openai(
         );
     };
 
-    let Some(api_key_plaintext) = http::api_key_token(&req) else {
+    let api_key_owned = if api_format == ApiFormat::Gemini {
+        crate::gemini::api_key_token(&req)
+    } else {
+        http::api_key_token(&req).map(str::to_string)
+    };
+    let Some(api_key_plaintext) = api_key_owned.as_deref() else {
         record_request_metric(
             Some(StatusCode::UNAUTHORIZED.as_u16() as i32),
             Some("missing_bearer_token"),
@@ -567,7 +850,7 @@ async fn proxy_openai(
         .as_ref()
         .and_then(crate::response_events::service_tier);
     let info = parse_request_info(&body_bytes);
-    let Some(model_name) = info.model.clone() else {
+    let Some(model_name) = path_model.or_else(|| info.model.clone()) else {
         submit_err(
             &mut telemetry_permit,
             StatusCode::BAD_REQUEST,
@@ -697,6 +980,57 @@ async fn proxy_openai(
     routing_trace.lock().model_route = plan.route_policy.clone();
     if operation == ProxyOperation::CountTokens {
         drop(key_usage_permit);
+        if api_format == ApiFormat::Gemini {
+            return match count_gemini_tokens(
+                &state,
+                &parts,
+                &body_bytes,
+                &plan.attempts,
+                &routing_trace,
+            )
+            .await
+            {
+                Ok((body, total_tokens, upstream)) => {
+                    let upstream_api_format =
+                        Some(api_format_name(upstream.protocol.upstream_api_format));
+                    routing_trace.lock().terminal = Some(serde_json::json!({
+                        "status": 200,
+                        "total_tokens": total_tokens,
+                        "count_source": "gemini",
+                    }));
+                    submit(
+                        &mut telemetry_permit,
+                        StatusCode::OK,
+                        None,
+                        Some(upstream.provider.id),
+                        Some(upstream.endpoint.id),
+                        Some(upstream.key.id),
+                        upstream_api_format,
+                        Some(model_name),
+                    );
+                    let mut response = http::empty(StatusCode::OK);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/json; charset=utf-8"),
+                    );
+                    *response.body_mut() = http::full(body, None);
+                    response
+                }
+                Err(failure) => {
+                    submit_err(
+                        &mut telemetry_permit,
+                        failure.status,
+                        failure.error_type,
+                        failure.error_message.clone(),
+                        failure.provider_id,
+                        failure.endpoint_id,
+                        failure.upstream_key_id,
+                        Some(model_name),
+                    );
+                    proxy_error(api_format, failure.status, failure.error_message)
+                }
+            };
+        }
         return match count_messages_tokens(
             &state,
             &parts,
@@ -779,7 +1113,12 @@ async fn proxy_openai(
         if !budget.available() {
             break;
         }
-        if !budget.provider_available(resolved.provider.id, resolved.provider.max_attempts) {
+        if !budget.target_available(
+            resolved.provider.id,
+            &resolved.upstream_model,
+            resolved.provider.max_attempts,
+            plan.model_fallback,
+        ) {
             continue;
         }
         // Check eligibility before sleeping, then reserve atomically again after the delay.
@@ -900,7 +1239,9 @@ async fn proxy_openai(
                     return proxy_error(api_format, StatusCode::BAD_REQUEST, error);
                 }
             }
-        } else if resolved.upstream_model == model_name {
+        } else if resolved.upstream_model == model_name
+            || resolved.protocol.upstream_api_format == ApiFormat::Gemini
+        {
             (body_bytes.slice(..), None)
         } else {
             let rewritten = if api_format == ApiFormat::AnthropicMessages {
@@ -1026,12 +1367,15 @@ async fn proxy_openai(
             tiers.1 = upstream_service_tier.clone();
             tiers.2 = None;
         }
-        let upstream_path_and_query = upstream_path_and_query(
+        let upstream_path_and_query = upstream_path_and_query_for_model(
             request_path_and_query.as_ref(),
             resolved.protocol,
             operation,
+            &resolved.upstream_model,
+            gemini_stream,
         );
-        let upstream_uri = match build_upstream_uri(
+        let upstream_uri = match build_upstream_uri_for(
+            resolved.protocol.upstream_api_format,
             &resolved.endpoint.base_url,
             upstream_path_and_query.as_ref(),
         ) {
@@ -1213,7 +1557,7 @@ async fn proxy_openai(
                 Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16() as i32),
                 Some("request_override_failed"),
             );
-            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, message);
+            return proxy_error(api_format, StatusCode::INTERNAL_SERVER_ERROR, message);
         }
 
         if !reservation.is_current() {
@@ -1221,7 +1565,7 @@ async fn proxy_openai(
             continue;
         }
         routing_trace.lock().attempts_sent += 1;
-        budget.note_send(resolved.provider.id);
+        budget.note_send_for_target(resolved.provider.id, &resolved.upstream_model);
         state.metrics.record_upstream_attempt();
         let mut upstream_response = dispatch_upstream_request_with_timeout(
             &state,
@@ -1233,13 +1577,19 @@ async fn proxy_openai(
             budget
                 .remaining()
                 .min(provider_timeout(&resolved.provider, &state)),
+            resolved.provider.proxy_url.as_deref(),
         )
         .await;
 
         let mut oauth_replayed = false;
         if is_codex_oauth
             && budget.available()
-            && budget.provider_available(resolved.provider.id, resolved.provider.max_attempts)
+            && budget.target_available(
+                resolved.provider.id,
+                &resolved.upstream_model,
+                resolved.provider.max_attempts,
+                plan.model_fallback,
+            )
             && upstream_response
                 .as_ref()
                 .is_ok_and(|response| response.status() == StatusCode::UNAUTHORIZED)
@@ -1303,7 +1653,7 @@ async fn proxy_openai(
                 continue;
             }
             routing_trace.lock().attempts_sent += 1;
-            budget.note_send(resolved.provider.id);
+            budget.note_send_for_target(resolved.provider.id, &resolved.upstream_model);
             state.provider_runtime.record_error(
                 resolved.provider.id,
                 resolved.endpoint.id,
@@ -1331,6 +1681,7 @@ async fn proxy_openai(
                 budget
                     .remaining()
                     .min(provider_timeout(&resolved.provider, &state)),
+                resolved.provider.proxy_url.as_deref(),
             )
             .await;
             headers = retry_headers;
@@ -1350,7 +1701,12 @@ async fn proxy_openai(
             encrypted_recovery.record_failure(&state.encrypted_content, &out_body);
             if encrypted_recovery.can_retry()
                 && budget.available()
-                && budget.provider_available(resolved.provider.id, resolved.provider.max_attempts)
+                && budget.target_available(
+                    resolved.provider.id,
+                    &resolved.upstream_model,
+                    resolved.provider.max_attempts,
+                    plan.model_fallback,
+                )
                 && let Some(cleaned) = encrypted_recovery.prepare_retry(&out_body, false)
             {
                 let before_backoff = Instant::now();
@@ -1364,7 +1720,7 @@ async fn proxy_openai(
                         attempt_start.elapsed().as_millis() as i64,
                     );
                     headers.insert(CONTENT_LENGTH, HeaderValue::from(cleaned.len()));
-                    budget.note_send(resolved.provider.id);
+                    budget.note_send_for_target(resolved.provider.id, &resolved.upstream_model);
                     {
                         let mut trace = routing_trace.lock();
                         trace.attempts_sent += 1;
@@ -1388,6 +1744,7 @@ async fn proxy_openai(
                         budget
                             .remaining()
                             .min(provider_timeout(&resolved.provider, &state)),
+                        resolved.provider.proxy_url.as_deref(),
                     )
                     .await;
                 }
@@ -1469,29 +1826,39 @@ async fn proxy_openai(
         let status_i32 = status_code.as_u16() as i32;
         let strict_responses_usage =
             resolved.protocol.conversion == Some(ConversionMode::MessagesViaResponses);
-        state.quota.observe_response(
-            resolved.key.id,
-            status_i32,
-            upstream_resp.headers(),
-            util::now_ms(),
-            state.config.rate_limit_fallback_cooldown,
+        let same_provider_model_fallback = has_same_provider_model_fallback(
+            &plan.attempts,
+            index + 1,
+            resolved,
+            plan.model_fallback,
         );
-        if matches!(status_i32, 402 | 429)
-            && let Some(until) = state
-                .quota
-                .snapshot(resolved.key.id, util::now_ms())
-                .cooldown_until_ms
-        {
-            state
-                .upstream_key_health
-                .defer_until(resolved.key.id, until);
+        let defer_key_quota_cooldown =
+            matches!(status_i32, 402 | 429) && same_provider_model_fallback && budget.available();
+        if !defer_key_quota_cooldown {
+            state.quota.observe_response(
+                resolved.key.id,
+                status_i32,
+                upstream_resp.headers(),
+                util::now_ms(),
+                state.config.rate_limit_fallback_cooldown,
+            );
+            if matches!(status_i32, 402 | 429)
+                && let Some(until) = state
+                    .quota
+                    .snapshot(resolved.key.id, util::now_ms())
+                    .cooldown_until_ms
+            {
+                state
+                    .upstream_key_health
+                    .defer_until(resolved.key.id, until);
+            }
+            clamp_codex_quota_block(
+                &state,
+                &resolved.provider.provider_type,
+                resolved.key.id,
+                util::now_ms(),
+            );
         }
-        clamp_codex_quota_block(
-            &state,
-            &resolved.provider.provider_type,
-            resolved.key.id,
-            util::now_ms(),
-        );
         if oauth_replayed && status_code == StatusCode::UNAUTHORIZED {
             let _ = state
                 .db
@@ -1540,15 +1907,32 @@ async fn proxy_openai(
             };
             let failover_kind = match failure_scope {
                 FailureScope::Model => {
-                    exclusions.avoid_provider(resolved.provider.id);
+                    exclusions.avoid_provider_model(resolved.provider.id, &resolved.upstream_model);
                     FailoverKind::Generic
                 }
-                FailureScope::Key | FailureScope::Quota => {
-                    exclusions.avoid_key(resolved.key.id);
+                FailureScope::Quota => {
+                    if same_provider_model_fallback {
+                        exclusions.avoid_key_model(resolved.key.id, &resolved.upstream_model);
+                    } else {
+                        exclusions.avoid_key(resolved.key.id);
+                    }
+                    FailoverKind::Key
+                }
+                FailureScope::Key => {
+                    if status_i32 == 403 && same_provider_model_fallback {
+                        exclusions.avoid_key_model(resolved.key.id, &resolved.upstream_model);
+                    } else {
+                        exclusions.avoid_key(resolved.key.id);
+                    }
                     FailoverKind::Key
                 }
                 FailureScope::Provider => {
-                    exclusions.avoid_endpoint(resolved.endpoint.id);
+                    if same_provider_model_fallback {
+                        exclusions
+                            .avoid_endpoint_model(resolved.endpoint.id, &resolved.upstream_model);
+                    } else {
+                        exclusions.avoid_endpoint(resolved.endpoint.id);
+                    }
                     FailoverKind::Endpoint
                 }
                 FailureScope::Success | FailureScope::Client => FailoverKind::Generic,
@@ -1560,33 +1944,49 @@ async fn proxy_openai(
                 "upstream_retry_status",
                 error_message.clone(),
             ));
-            reservation.finish_with_scope(
-                AttemptOutcome::upstream_response(
-                    status_i32,
-                    Some("upstream_retry_status"),
-                    Some(&error_message),
-                    Some(t_stream_ms),
-                ),
-                failure_scope,
-                &state.metrics,
-            );
-            if failure_scope == FailureScope::Provider
-                && let Some(delay) =
-                    crate::resilience::retry_after_ms(upstream_resp.headers(), util::now_ms())
-            {
-                state
-                    .endpoint_health
-                    .defer_until(resolved.endpoint.id, util::now_ms().saturating_add(delay));
-            }
-            if budget.available()
+            let has_next_candidate = budget.available()
                 && plan.attempts[index + 1..].iter().any(|candidate| {
                     !exclusions.should_skip(candidate)
-                        && budget.provider_available(
+                        && budget.target_available(
                             candidate.provider.id,
+                            &candidate.upstream_model,
                             candidate.provider.max_attempts,
+                            plan.model_fallback,
                         )
-                })
-            {
+                });
+            // When falling back to a different model on the same provider after a potentially
+            // model-scoped HTTP status (402/403/429/5xx), keep the shared endpoint/key open
+            // for the immediate fallback attempt; if the fallback also fails, normal health
+            // penalties apply on that final attempt.
+            let defer_health_penalty = same_provider_model_fallback
+                && (matches!(failure_scope, FailureScope::Quota | FailureScope::Provider)
+                    || (failure_scope == FailureScope::Key && status_i32 == 403));
+            if has_next_candidate {
+                if defer_health_penalty {
+                    reservation.neutral();
+                } else {
+                    reservation.finish_with_scope(
+                        AttemptOutcome::upstream_response(
+                            status_i32,
+                            Some("upstream_retry_status"),
+                            Some(&error_message),
+                            Some(t_stream_ms),
+                        ),
+                        failure_scope,
+                        &state.metrics,
+                    );
+                    if failure_scope == FailureScope::Provider
+                        && let Some(delay) = crate::resilience::retry_after_ms(
+                            upstream_resp.headers(),
+                            util::now_ms(),
+                        )
+                    {
+                        state.endpoint_health.defer_until(
+                            resolved.endpoint.id,
+                            util::now_ms().saturating_add(delay),
+                        );
+                    }
+                }
                 trace_attempt(
                     &routing_trace,
                     resolved,
@@ -1612,6 +2012,24 @@ async fn proxy_openai(
                 drop(upstream_resp);
                 continue;
             }
+            reservation.finish_with_scope(
+                AttemptOutcome::upstream_response(
+                    status_i32,
+                    Some("upstream_retry_status"),
+                    Some(&error_message),
+                    Some(t_stream_ms),
+                ),
+                failure_scope,
+                &state.metrics,
+            );
+            if failure_scope == FailureScope::Provider
+                && let Some(delay) =
+                    crate::resilience::retry_after_ms(upstream_resp.headers(), util::now_ms())
+            {
+                state
+                    .endpoint_health
+                    .defer_until(resolved.endpoint.id, util::now_ms().saturating_add(delay));
+            }
         }
 
         let (mut resp_parts, body) = upstream_resp.into_parts();
@@ -1634,6 +2052,7 @@ async fn proxy_openai(
             api_format: api_format_str,
             upstream_api_format: upstream_api_format_str,
             model: Some(model_name.clone()),
+            upstream_model: resolved.upstream_model.clone(),
             http_status: Some(resp_parts.status.as_u16() as i32),
             t_stream_ms: Some(t_stream_ms),
             start,
@@ -1649,8 +2068,10 @@ async fn proxy_openai(
             affinity_identity: affinity_identity.clone(),
             affinity_binding,
             affinity_should_migrate: affinity_binding.is_some_and(|binding| {
+                let effective_key_id =
+                    provider_binds_key_affinity(&resolved.provider).then_some(resolved.key.id);
                 binding.provider_id != resolved.provider.id
-                    || binding.upstream_key_id != Some(resolved.key.id)
+                    || binding.upstream_key_id != effective_key_id
                     || binding.endpoint_id != Some(resolved.endpoint.id)
                     || faulted_providers.contains(&binding.provider_id)
             }),
@@ -2308,7 +2729,7 @@ fn should_inject_include_usage(
     }
     match api_format {
         ApiFormat::ChatCompletions => info.stream,
-        ApiFormat::Responses | ApiFormat::AnthropicMessages => false,
+        ApiFormat::Responses | ApiFormat::AnthropicMessages | ApiFormat::Gemini => false,
     }
 }
 
@@ -2342,6 +2763,7 @@ pub(crate) fn upstream_response_elapsed_ms<B>(response: &Response<B>, start: Ins
         .as_millis() as i64
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_upstream_request_with_timeout(
     state: &SharedState,
     request_method: &Method,
@@ -2350,6 +2772,7 @@ pub(crate) async fn dispatch_upstream_request_with_timeout(
     body: &Bytes,
     uri: Uri,
     timeout: std::time::Duration,
+    provider_proxy: Option<&str>,
 ) -> Result<Response<ReplayIncomingBody>, UpstreamDispatchError> {
     let deadline = time::Instant::now() + timeout;
     let mut headers = request_headers.clone();
@@ -2367,19 +2790,29 @@ pub(crate) async fn dispatch_upstream_request_with_timeout(
         #[serde(default)]
         stream: bool,
     }
-    let expects_stream =
-        serde_json::from_slice::<StreamRequest>(&body).is_ok_and(|request| request.stream);
+    let expects_stream = serde_json::from_slice::<StreamRequest>(&body)
+        .is_ok_and(|request| request.stream)
+        || (uri.path().contains(":streamGenerateContent")
+            && crate::gemini::is_sse_query(uri.query()));
     let mut upstream_req = Request::new(Full::new(body));
     *upstream_req.method_mut() = request_method.clone();
     *upstream_req.uri_mut() = uri;
     *upstream_req.version_mut() = request_version;
     *upstream_req.headers_mut() = headers;
 
-    let mut response = time::timeout_at(deadline, state.upstream.request(upstream_req))
-        .await
-        .map_err(|_| UpstreamDispatchError::Timeout)?
-        .map_err(|e| UpstreamDispatchError::Request(e.to_string()))?
-        .map(ReplayIncomingBody::new);
+    let global_proxy = state.runtime_settings.outbound_proxy_url();
+    let effective_proxy =
+        crate::upstream::resolve_effective_proxy(provider_proxy, global_proxy.as_deref());
+    let mut response = time::timeout_at(
+        deadline,
+        state
+            .upstream
+            .request_with_proxy(upstream_req, effective_proxy),
+    )
+    .await
+    .map_err(|_| UpstreamDispatchError::Timeout)?
+    .map_err(UpstreamDispatchError::Request)?
+    .map(ReplayIncomingBody::new);
     response
         .extensions_mut()
         .insert(UpstreamHeadersReceivedAt(Instant::now()));
@@ -2481,7 +2914,7 @@ pub(crate) fn dispatch_error_to_http(
 
 fn supports_count_tokens(protocol: ProtocolPlan, base_url: &str, enabled_uris: &[Uri]) -> bool {
     match protocol.upstream_api_format {
-        ApiFormat::AnthropicMessages => true,
+        ApiFormat::AnthropicMessages | ApiFormat::Gemini => true,
         ApiFormat::Responses => {
             upstream_url::build_upstream_uri(base_url, "/responses/input_tokens").is_ok_and(|uri| {
                 uri == "https://api.openai.com/v1/responses/input_tokens"
@@ -2490,6 +2923,157 @@ fn supports_count_tokens(protocol: ProtocolPlan, base_url: &str, enabled_uris: &
         }
         ApiFormat::ChatCompletions => false,
     }
+}
+
+async fn count_gemini_tokens<'a>(
+    state: &SharedState,
+    request: &hyper::http::request::Parts,
+    body: &Bytes,
+    attempts: &'a [ResolvedUpstream],
+    trace: &SharedRoutingTrace,
+) -> Result<(Bytes, Option<u64>, &'a ResolvedUpstream), AttemptFailure> {
+    let mut budget = crate::resilience::AttemptBudget::new(state.config.upstream_request_timeout);
+    let mut last_failure = None;
+    let override_context = RequestOverrideContext::new();
+    for upstream in attempts {
+        if !budget.provider_available(upstream.provider.id, upstream.provider.max_attempts) {
+            continue;
+        }
+        if !budget.begin().await {
+            break;
+        }
+        let start = Instant::now();
+        let timeout = budget
+            .remaining()
+            .min(provider_timeout(&upstream.provider, state));
+        let result = time::timeout(
+            timeout,
+            count_gemini_on_upstream(state, request, body, upstream, &override_context, timeout),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(dispatch_error_to_http(
+                UpstreamDispatchError::Timeout,
+                state,
+            ))
+        });
+        trace.lock().attempts_sent += 1;
+        budget.note_send(upstream.provider.id);
+        let (status, error_type, message) = match result {
+            Ok((resp_body, total_tokens)) => {
+                trace_attempt(
+                    trace,
+                    upstream,
+                    Some(200),
+                    None,
+                    start.elapsed().as_millis() as i64,
+                );
+                return Ok((resp_body, total_tokens, upstream));
+            }
+            Err(failure) => failure,
+        };
+        trace_attempt(
+            trace,
+            upstream,
+            Some(status.as_u16() as i32),
+            Some(error_type),
+            start.elapsed().as_millis() as i64,
+        );
+        last_failure = Some(AttemptFailure::new(upstream, status, error_type, message));
+        if !should_retry_response_status(status.as_u16() as i32) {
+            break;
+        }
+    }
+    Err(last_failure.unwrap_or_else(|| AttemptFailure {
+        provider_id: None,
+        endpoint_id: None,
+        upstream_key_id: None,
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        error_type: "count_tokens_budget_exhausted",
+        error_message: "upstream countTokens attempt budget exhausted".into(),
+    }))
+}
+
+async fn count_gemini_on_upstream(
+    state: &SharedState,
+    request: &hyper::http::request::Parts,
+    body: &Bytes,
+    upstream: &ResolvedUpstream,
+    override_context: &RequestOverrideContext,
+    timeout: std::time::Duration,
+) -> Result<(Bytes, Option<u64>), (StatusCode, &'static str, String)> {
+    let protocol = upstream.protocol;
+    let overrides = &upstream.provider.request_overrides;
+    let override_error = |message| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "request_override_failed",
+            message,
+        )
+    };
+    let outgoing = overrides
+        .apply_body(body.slice(..), ApiFormat::Gemini, override_context)
+        .map_err(override_error)?;
+    let path = upstream_path_and_query_for_model(
+        request.uri.path_and_query(),
+        protocol,
+        ProxyOperation::CountTokens,
+        &upstream.upstream_model,
+        false,
+    );
+    let uri = build_upstream_uri_for(
+        ApiFormat::Gemini,
+        &upstream.endpoint.base_url,
+        path.as_ref(),
+    )
+    .map_err(|message| (StatusCode::BAD_GATEWAY, "invalid_upstream_uri", message))?;
+    let mut headers = build_upstream_headers_for(
+        protocol,
+        &request.headers,
+        outgoing.len(),
+        &upstream.key.secret,
+    );
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    overrides
+        .apply_headers(&mut headers, ApiFormat::Gemini, override_context)
+        .map_err(override_error)?;
+    let response = dispatch_upstream_request_with_timeout(
+        state,
+        &request.method,
+        request.version,
+        &headers,
+        &outgoing,
+        uri,
+        timeout,
+        upstream.provider.proxy_url.as_deref(),
+    )
+    .await
+    .map_err(|error| dispatch_error_to_http(error, state))?;
+    let (parts, incoming) = response.into_parts();
+    let collected = Limited::new(incoming, state.config.max_request_bytes)
+        .collect()
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "count_tokens_response_failed",
+                error.to_string(),
+            )
+        })?
+        .to_bytes();
+    if !parts.status.is_success() {
+        return Err(count_upstream_error(parts.status, &collected));
+    }
+    let parsed = serde_json::from_slice::<Value>(&collected).map_err(|error| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "count_tokens_response_failed",
+            format!("invalid upstream countTokens json: {error}"),
+        )
+    })?;
+    let total_tokens = parsed.get("totalTokens").and_then(Value::as_u64);
+    Ok((collected, total_tokens))
 }
 
 async fn count_messages_tokens<'a>(
@@ -2634,6 +3218,7 @@ async fn count_on_upstream(
         &outgoing,
         uri,
         timeout,
+        upstream.provider.proxy_url.as_deref(),
     )
     .await
     .map_err(|error| dispatch_error_to_http(error, state))?;
@@ -2835,6 +3420,9 @@ fn provider_protocol_plan(
         ("anthropic", ApiFormat::AnthropicMessages) => {
             Some(ProtocolPlan::native(ApiFormat::AnthropicMessages))
         }
+        (crate::gemini::PROVIDER_TYPE, ApiFormat::Gemini) => {
+            Some(ProtocolPlan::native(ApiFormat::Gemini))
+        }
         (crate::codex_oauth::PROVIDER_TYPE, ApiFormat::Responses) => {
             Some(ProtocolPlan::native(ApiFormat::Responses))
         }
@@ -2854,38 +3442,76 @@ pub(crate) struct ResolvedUpstream {
 
 #[derive(Default)]
 struct AttemptExclusions {
-    attempted_pairs: HashSet<(i64, i64)>,
-    provider_ids: HashSet<i64>,
+    attempted_targets: HashSet<(i64, i64, String)>,
+    provider_models: HashSet<(i64, String)>,
     endpoint_ids: HashSet<i64>,
+    endpoint_models: HashSet<(i64, String)>,
     key_ids: HashSet<i64>,
+    key_models: HashSet<(i64, String)>,
 }
 
 impl AttemptExclusions {
     fn should_skip(&self, resolved: &ResolvedUpstream) -> bool {
-        self.provider_ids.contains(&resolved.provider.id)
-            || self.endpoint_ids.contains(&resolved.endpoint.id)
+        self.endpoint_ids.contains(&resolved.endpoint.id)
             || self.key_ids.contains(&resolved.key.id)
             || self
-                .attempted_pairs
-                .contains(&(resolved.key.id, resolved.endpoint.id))
+                .provider_models
+                .contains(&(resolved.provider.id, resolved.upstream_model.clone()))
+            || self
+                .endpoint_models
+                .contains(&(resolved.endpoint.id, resolved.upstream_model.clone()))
+            || self
+                .key_models
+                .contains(&(resolved.key.id, resolved.upstream_model.clone()))
+            || self.attempted_targets.contains(&(
+                resolved.key.id,
+                resolved.endpoint.id,
+                resolved.upstream_model.clone(),
+            ))
     }
 
     fn note_attempt(&mut self, resolved: &ResolvedUpstream) {
-        self.attempted_pairs
-            .insert((resolved.key.id, resolved.endpoint.id));
+        self.attempted_targets.insert((
+            resolved.key.id,
+            resolved.endpoint.id,
+            resolved.upstream_model.clone(),
+        ));
     }
 
     fn avoid_endpoint(&mut self, endpoint_id: i64) {
         self.endpoint_ids.insert(endpoint_id);
     }
 
-    fn avoid_provider(&mut self, provider_id: i64) {
-        self.provider_ids.insert(provider_id);
+    fn avoid_endpoint_model(&mut self, endpoint_id: i64, upstream_model: &str) {
+        self.endpoint_models
+            .insert((endpoint_id, upstream_model.to_string()));
+    }
+
+    fn avoid_provider_model(&mut self, provider_id: i64, upstream_model: &str) {
+        self.provider_models
+            .insert((provider_id, upstream_model.to_string()));
     }
 
     fn avoid_key(&mut self, key_id: i64) {
         self.key_ids.insert(key_id);
     }
+
+    fn avoid_key_model(&mut self, key_id: i64, upstream_model: &str) {
+        self.key_models.insert((key_id, upstream_model.to_string()));
+    }
+}
+
+fn has_same_provider_model_fallback(
+    attempts: &[ResolvedUpstream],
+    start_index: usize,
+    resolved: &ResolvedUpstream,
+    model_fallback: bool,
+) -> bool {
+    model_fallback
+        && attempts[start_index..].iter().any(|candidate| {
+            candidate.provider.id == resolved.provider.id
+                && candidate.upstream_model != resolved.upstream_model
+        })
 }
 
 struct AttemptFailure {
@@ -3050,6 +3676,8 @@ fn route_resolution_error_response(
             anthropic_error_type(error.status),
             error.message.clone(),
         )
+    } else if api_format == ApiFormat::Gemini {
+        http::gemini_error(error.status, error.message.clone())
     } else {
         http::json(
             error.status,
@@ -3102,6 +3730,7 @@ fn trace_attempt(
         "provider_id": resolved.provider.id,
         "endpoint_id": resolved.endpoint.id,
         "upstream_key_id": resolved.key.id,
+        "upstream_model": resolved.upstream_model,
         "upstream_api_format": api_format_name(resolved.protocol.upstream_api_format),
         "conversion_mode": resolved.protocol.conversion_name(),
         "status": status,
@@ -3130,6 +3759,7 @@ impl AttemptFailure {
 
 pub(crate) struct UpstreamPlan {
     pub sticky: bool,
+    pub model_fallback: bool,
     pub(crate) route_policy: Option<Value>,
     pub(crate) runtime: crate::runtime_settings::RuntimeSettingsSnapshot,
     pub(crate) attempts: Vec<ResolvedUpstream>,
@@ -3137,28 +3767,32 @@ pub(crate) struct UpstreamPlan {
     diagnostics: RouteDiagnostics,
 }
 
+fn provider_binds_key_affinity(provider: &UpstreamProvider) -> bool {
+    provider.key_selection_strategy == "sticky_round_robin"
+}
+
 impl UpstreamPlan {
     fn prefer_target(&mut self, binding: AffinityBinding) -> bool {
-        if !self.attempts.iter().any(|attempt| {
+        let matches_attempt = |attempt: &ResolvedUpstream| {
+            let bound_key = if provider_binds_key_affinity(&attempt.provider) {
+                binding.upstream_key_id
+            } else {
+                None
+            };
             attempt.provider.id == binding.provider_id
-                && binding
-                    .upstream_key_id
-                    .is_none_or(|key_id| attempt.key.id == key_id)
+                && bound_key.is_none_or(|key_id| attempt.key.id == key_id)
                 && binding
                     .endpoint_id
                     .is_none_or(|endpoint_id| attempt.endpoint.id == endpoint_id)
-        }) {
+        };
+        if !self.attempts.iter().any(matches_attempt) {
             return false;
         }
         self.attempts.sort_by_key(|attempt| {
-            let exact = attempt.provider.id == binding.provider_id
-                && binding
-                    .upstream_key_id
-                    .is_none_or(|key_id| attempt.key.id == key_id)
-                && binding
-                    .endpoint_id
-                    .is_none_or(|endpoint_id| attempt.endpoint.id == endpoint_id);
-            (!exact, attempt.provider.id != binding.provider_id)
+            (
+                !matches_attempt(attempt),
+                attempt.provider.id != binding.provider_id,
+            )
         });
         true
     }
@@ -3188,10 +3822,11 @@ pub(crate) fn apply_affinity_to_plan(
     }
 
     let first = plan.attempts.first()?;
+    let bound_key_id = provider_binds_key_affinity(&first.provider).then_some(first.key.id);
     let binding = state.affinity.claim_target(
         identity,
         first.provider.id,
-        Some(first.key.id),
+        bound_key_id,
         Some(first.endpoint.id),
         util::now_ms(),
     );
@@ -3321,9 +3956,13 @@ pub(crate) async fn build_upstream_plan(
             })
             .min()
     };
-    let affinity_provider_id = affinity
-        .and_then(|identity| state.affinity.lookup(identity, now_ms))
-        .map(|binding| binding.provider_id);
+    let route_sticky = policy.is_none_or(|p| p.sticky);
+    let existing_affinity = if route_sticky {
+        affinity.and_then(|identity| state.affinity.lookup(identity, now_ms))
+    } else {
+        None
+    };
+    let affinity_provider_id = existing_affinity.map(|binding| binding.provider_id);
     let mut schedulable = Vec::new();
     let mut transient_spill_provider_ids = HashSet::new();
     let mut key_ready_providers = 0usize;
@@ -3483,11 +4122,20 @@ pub(crate) async fn build_upstream_plan(
         } else {
             selector::rank_key_refs_with_health(&keys, &state.upstream_key_health, now_ms)
         };
+        let preserve_bound_key = provider_binds_key_affinity(provider)
+            && existing_affinity.is_some_and(|binding| {
+                binding.provider_id == provider.id
+                    && binding
+                        .upstream_key_id
+                        .is_some_and(|key_id| ranked_keys.iter().any(|key| key.id == key_id))
+            });
         let ranked_keys = order_keys_for_provider(
             state,
+            &snap,
             provider.id,
             &provider.key_selection_strategy,
             &ranked_keys,
+            preserve_bound_key,
         );
         if ranked_keys.is_empty() {
             transient_spill_provider_ids.insert(provider.id);
@@ -3590,7 +4238,20 @@ pub(crate) async fn build_upstream_plan(
         return Err(error);
     }
 
-    let mut attempts = build_scheduled_attempts(schedulable, affinity_provider_id, operation);
+    let route_rotation = policy
+        .filter(|p| p.mode == "round_robin")
+        .map(|p| (state.key_rotation.as_ref(), p.model_name.as_str()));
+    let mut attempts = build_scheduled_attempts_with_rotation(
+        schedulable,
+        affinity_provider_id,
+        operation,
+        route_rotation,
+    );
+    let model_fallback = policy.is_some_and(|p| p.model_fallback);
+    if !model_fallback && let Some(first) = attempts.first() {
+        let primary_model = first.upstream_model.clone();
+        attempts.retain(|a| a.upstream_model == primary_model);
+    }
     if policy.is_some_and(|p| !p.failover)
         && let Some(first) = attempts.first()
     {
@@ -3615,6 +4276,7 @@ pub(crate) async fn build_upstream_plan(
     Ok(UpstreamPlan {
         route_policy: policy.and_then(|p| serde_json::to_value(p).ok()),
         sticky: policy.is_none_or(|p| p.sticky),
+        model_fallback,
         runtime,
         attempts,
         transient_spill_provider_ids,
@@ -3622,13 +4284,27 @@ pub(crate) async fn build_upstream_plan(
     })
 }
 
+#[cfg(test)]
 fn build_scheduled_attempts(
     schedulable: Vec<SchedulableProvider>,
     affinity_provider_id: Option<i64>,
     operation: ProxyOperation,
 ) -> Vec<ResolvedUpstream> {
+    build_scheduled_attempts_with_rotation(schedulable, affinity_provider_id, operation, None)
+}
+
+fn build_scheduled_attempts_with_rotation(
+    schedulable: Vec<SchedulableProvider>,
+    affinity_provider_id: Option<i64>,
+    operation: ProxyOperation,
+    route_rotation: Option<(&crate::key_rotation::KeyRotationBook, &str)>,
+) -> Vec<ResolvedUpstream> {
     let mut attempts = Vec::new();
-    let mut ordered = order_schedulable_providers(schedulable, affinity_provider_id);
+    let mut ordered = order_schedulable_providers_with_rotation(
+        schedulable,
+        affinity_provider_id,
+        route_rotation,
+    );
     if operation == ProxyOperation::CountTokens {
         ordered.sort_by_key(|provider| provider.route.protocol.is_messages_conversion());
     }
@@ -3661,7 +4337,10 @@ fn active_route_policy<'a>(
     requested_model: &str,
 ) -> Option<&'a crate::db::upstream_config::RoutePolicy> {
     if requested_model != "*"
-        && let Some(policy) = snap.route_policies.get(requested_model)
+        && let Some(policy) = crate::db::upstream_config::resolve_matching_policy(
+            &snap.route_policies,
+            requested_model,
+        )
         && policy.enabled
     {
         return Some(policy);
@@ -3698,7 +4377,10 @@ fn collect_provider_routes(
     let mut route_candidates = 0usize;
 
     if requested_model != "*"
-        && let Some(policy) = snap.route_policies.get(requested_model)
+        && let Some(policy) = crate::db::upstream_config::resolve_matching_policy(
+            &snap.route_policies,
+            requested_model,
+        )
     {
         if !policy.enabled {
             if policy.has_model_mapping() || policy.targets.is_empty() {
@@ -3728,6 +4410,10 @@ fn collect_provider_routes(
                 ));
             }
             let weighted = policy.mode == "weighted";
+            let round_robin = policy.mode == "round_robin";
+            let required_primary_model = (policy.mode == "ordered" && !policy.model_fallback)
+                .then(|| policy.primary_upstream_model(requested_model))
+                .flatten();
             let mut seen = HashSet::new();
             for target in &policy.targets {
                 let upstream_model = target.effective_upstream_model(requested_model);
@@ -3738,6 +4424,18 @@ fn collect_provider_routes(
                         "model_inventory",
                         "alias_target_disabled",
                         "model route target is disabled",
+                    );
+                    continue;
+                }
+                if let Some(primary) = required_primary_model
+                    && upstream_model != primary
+                {
+                    diagnostics.reject(
+                        Some(target.provider_id),
+                        upstream_model,
+                        "model_route",
+                        "model_fallback_disabled",
+                        "cross-model automatic fallback is disabled on this route",
                     );
                     continue;
                 }
@@ -3802,11 +4500,11 @@ fn collect_provider_routes(
                     );
                     continue;
                 };
-                if seen.insert(target.provider_id) {
+                if seen.insert((target.provider_id, upstream_model.to_string())) {
                     routes.push(ProviderRoute {
                         provider: provider.clone(),
                         upstream_model: upstream_model.to_string(),
-                        route_priority: target.priority,
+                        route_priority: if round_robin { 100 } else { target.priority },
                         route_weight: if weighted { target.weight.max(1) } else { 0 },
                         protocol,
                     });
@@ -3862,6 +4560,7 @@ fn collect_provider_routes(
     }
     let default_policy = snap.route_policies.get("*");
     let default_weighted = default_policy.is_some_and(|p| p.mode == "weighted");
+    let default_round_robin = default_policy.is_some_and(|p| p.mode == "round_robin");
     for provider in &snap.providers {
         if forced_provider_id.is_some_and(|id| id != provider.id) {
             continue;
@@ -3918,7 +4617,11 @@ fn collect_provider_routes(
             );
             continue;
         };
-        let route_priority = default_target.map_or(100, |t| t.priority);
+        let route_priority = if default_round_robin {
+            100
+        } else {
+            default_target.map_or(100, |t| t.priority)
+        };
         let route_weight = if default_weighted {
             default_target.map_or(1, |t| t.weight).max(1)
         } else {
@@ -3997,6 +4700,12 @@ fn protocol_rejection(
                 "the Messages API requires a native Messages upstream or an enabled Messages conversion",
             );
         }
+    }
+    if api_format == ApiFormat::Gemini && provider.provider_type != crate::gemini::PROVIDER_TYPE {
+        return (
+            "gemini_provider_protocol_unsupported",
+            "the Gemini API requires a native Gemini upstream",
+        );
     }
     if provider.provider_type == "openai_compatible" && api_format == ApiFormat::Responses {
         if !allow_responses_via_chat {
@@ -4096,17 +4805,30 @@ fn finish_route_collection(
     ))
 }
 
+#[cfg(test)]
 fn order_schedulable_providers(
-    mut providers: Vec<SchedulableProvider>,
+    providers: Vec<SchedulableProvider>,
     affinity_provider_id: Option<i64>,
 ) -> Vec<SchedulableProvider> {
+    order_schedulable_providers_with_rotation(providers, affinity_provider_id, None)
+}
+
+fn order_schedulable_providers_with_rotation(
+    mut providers: Vec<SchedulableProvider>,
+    affinity_provider_id: Option<i64>,
+    route_rotation: Option<(&crate::key_rotation::KeyRotationBook, &str)>,
+) -> Vec<SchedulableProvider> {
     let mut ordered = Vec::with_capacity(providers.len());
+    let mut pinned_affinity = false;
     if let Some(provider_id) = affinity_provider_id
-        && let Some(index) = providers
+        && let Some((index, _)) = providers
             .iter()
-            .position(|provider| provider.route.provider.id == provider_id)
+            .enumerate()
+            .filter(|(_, provider)| provider.route.provider.id == provider_id)
+            .min_by_key(|(idx, provider)| (provider.effective_priority, *idx))
     {
         ordered.push(providers.swap_remove(index));
+        pinned_affinity = true;
     }
 
     while !providers.is_empty() {
@@ -4123,6 +4845,15 @@ fn order_schedulable_providers(
             } else {
                 remaining.push(provider);
             }
+        }
+        if let Some((rotation, route_key)) = route_rotation
+            && !pinned_affinity
+        {
+            priority_group.sort_by_key(|p| p.route.provider.id);
+            rotation.rotate_route_in_place(route_key, &mut priority_group);
+            ordered.append(&mut priority_group);
+            providers = remaining;
+            continue;
         }
         while !priority_group.is_empty() {
             if priority_group.iter().all(|p| p.effective_weight == 0) {
@@ -4163,17 +4894,40 @@ fn key_allows_model(snap: &UpstreamSnapshot, key_id: i64, upstream_model: &str) 
 
 fn order_keys_for_provider(
     state: &SharedState,
+    snap: &UpstreamSnapshot,
     provider_id: i64,
     strategy: &str,
     ranked_keys: &[&UpstreamKey],
+    preserve_bound_key: bool,
 ) -> Vec<UpstreamKey> {
     let mut keys = ranked_keys
         .iter()
         .map(|key| (*key).clone())
         .collect::<Vec<_>>();
-    if strategy == "round_robin" {
+    if strategy == "quota_priority" {
         keys.sort_by_key(|key| key.id);
-        state.key_rotation.rotate_provider(provider_id, &keys)
+        let rotated = if preserve_bound_key {
+            keys
+        } else {
+            state.key_rotation.rotate_provider(provider_id, &keys)
+        };
+        let mut indexed = rotated.into_iter().enumerate().collect::<Vec<_>>();
+        indexed.sort_by_key(|(tie_idx, key)| {
+            let score = snap
+                .codex_oauth_by_key
+                .get(&key.id)
+                .map(crate::codex_oauth::CodexOAuthRoutingAccount::remaining_quota_score)
+                .unwrap_or(5_000);
+            (std::cmp::Reverse(score), *tie_idx)
+        });
+        indexed.into_iter().map(|(_, key)| key).collect()
+    } else if matches!(strategy, "round_robin" | "sticky_round_robin") {
+        keys.sort_by_key(|key| key.id);
+        if preserve_bound_key {
+            keys
+        } else {
+            state.key_rotation.rotate_provider(provider_id, &keys)
+        }
     } else if strategy == "ordered" {
         keys.sort_by_key(|key| (key.priority, key.id));
         keys
@@ -4549,11 +5303,52 @@ pub(crate) fn build_upstream_uri(
     base_url: &str,
     path_and_query: Option<&hyper::http::uri::PathAndQuery>,
 ) -> Result<Uri, String> {
+    build_upstream_uri_for(ApiFormat::ChatCompletions, base_url, path_and_query)
+}
+
+fn build_upstream_uri_for(
+    api_format: ApiFormat,
+    base_url: &str,
+    path_and_query: Option<&hyper::http::uri::PathAndQuery>,
+) -> Result<Uri, String> {
     let Some(pq) = path_and_query else {
         return Err("missing path".to_string());
     };
+    if api_format == ApiFormat::Gemini {
+        upstream_url::build_upstream_uri_with_default_base(
+            base_url,
+            pq.as_str(),
+            crate::gemini::DEFAULT_BASE_PATH,
+        )
+    } else {
+        upstream_url::build_upstream_uri(base_url, pq.as_str())
+    }
+}
 
-    upstream_url::build_upstream_uri(base_url, pq.as_str())
+fn upstream_path_and_query_for_model(
+    original: Option<&hyper::http::uri::PathAndQuery>,
+    protocol: ProtocolPlan,
+    operation: ProxyOperation,
+    upstream_model: &str,
+    gemini_stream: bool,
+) -> Option<hyper::http::uri::PathAndQuery> {
+    if protocol.upstream_api_format == ApiFormat::Gemini {
+        let action = match operation {
+            ProxyOperation::CountTokens => crate::gemini::GeminiAction::CountTokens,
+            ProxyOperation::Generate if gemini_stream => {
+                crate::gemini::GeminiAction::StreamGenerateContent
+            }
+            ProxyOperation::Generate => crate::gemini::GeminiAction::GenerateContent,
+        };
+        return crate::gemini::upstream_model_path(
+            upstream_model,
+            action,
+            original.and_then(|pq| pq.query()),
+        )
+        .parse()
+        .ok();
+    }
+    upstream_path_and_query(original, protocol, operation)
 }
 
 fn upstream_path_and_query(
@@ -4572,6 +5367,7 @@ fn upstream_path_and_query(
             "/messages/count_tokens"
         }
         ApiFormat::AnthropicMessages => "/messages",
+        ApiFormat::Gemini => return None,
     };
     if protocol.conversion == Some(ConversionMode::MessagesViaResponses) {
         return endpoint_path.parse().ok();
@@ -4588,6 +5384,7 @@ fn api_format_name(api_format: ApiFormat) -> &'static str {
         ApiFormat::ChatCompletions => "chat_completions",
         ApiFormat::Responses => "responses",
         ApiFormat::AnthropicMessages => "messages",
+        ApiFormat::Gemini => "gemini",
     }
 }
 
@@ -4645,6 +5442,9 @@ fn build_upstream_headers_for(
         }
         copy_allowed_upstream_header_by_name(request_headers, &mut headers, "anthropic-beta");
         crate::anthropic::apply_upstream_auth(&mut headers, upstream_secret);
+    } else if protocol.upstream_api_format == ApiFormat::Gemini {
+        copy_allowed_upstream_header_by_name(request_headers, &mut headers, "x-goog-api-client");
+        crate::gemini::apply_upstream_auth(&mut headers, upstream_secret);
     } else {
         copy_allowed_upstream_header_by_name(request_headers, &mut headers, "openai-beta");
         copy_allowed_upstream_header_by_name(request_headers, &mut headers, "openai-organization");
@@ -5119,6 +5919,7 @@ struct TapConfig {
     api_format: &'static str,
     upstream_api_format: &'static str,
     model: Option<String>,
+    upstream_model: String,
     http_status: Option<i32>,
     t_stream_ms: Option<i64>,
     start: Instant,
@@ -5474,7 +6275,12 @@ async fn finalize_tap(
         }
     }
 
-    let pricing = evaluate_price(inputs.usage, *inputs.usage_observed, cfg.price.as_ref());
+    let pricing = evaluate_price_with_multiplier(
+        inputs.usage,
+        *inputs.usage_observed,
+        cfg.price.as_ref(),
+        cfg.provider.cost_multiplier,
+    );
     settle_api_key_usage(
         &cfg.db,
         cfg.api_key_id,
@@ -5582,9 +6388,12 @@ async fn finalize_tap(
         if let (Some(identity), Some(binding)) =
             (cfg.affinity_identity.as_ref(), cfg.affinity_binding)
         {
+            let effective_key_id = provider_binds_key_affinity(&cfg.provider)
+                .then_some(cfg.upstream_key_id)
+                .flatten();
             let resolved_target = AffinityBinding {
                 provider_id: cfg.provider.id,
-                upstream_key_id: cfg.upstream_key_id,
+                upstream_key_id: effective_key_id,
                 endpoint_id: cfg.endpoint_id,
                 generation: binding.generation,
                 confirmed: binding.confirmed,
@@ -5602,7 +6411,7 @@ async fn finalize_tap(
                 cfg.affinity.migrate_target(
                     identity,
                     cfg.provider.id,
-                    cfg.upstream_key_id,
+                    effective_key_id,
                     cfg.endpoint_id,
                     now_ms,
                 );
@@ -5630,6 +6439,7 @@ async fn finalize_tap(
                 "provider_id": cfg.provider_id,
                 "endpoint_id": cfg.endpoint_id,
                 "upstream_key_id": cfg.upstream_key_id,
+                "upstream_model": cfg.upstream_model,
                 "upstream_api_format": cfg.upstream_api_format,
                 "conversion_mode": cfg.conversion_mode,
                 "status": cfg.http_status,
@@ -5786,15 +6596,20 @@ fn classify_failure_scope_with_body(
 }
 
 fn upstream_error_is_model_scoped(body: &[u8]) -> bool {
-    upstream_error_details(body).is_some_and(|(kind, _)| {
+    upstream_error_details(body).is_some_and(|(kind, message)| {
+        let lower_kind = kind.trim().to_ascii_lowercase();
         matches!(
-            kind.trim().to_ascii_lowercase().as_str(),
+            lower_kind.as_str(),
             "model_not_found"
                 | "invalid_model"
                 | "unsupported_model"
                 | "model_not_supported"
                 | "not_found_error"
-        )
+        ) || (lower_kind == "not_found"
+            && message.as_deref().is_some_and(|msg| {
+                let lower_msg = msg.to_ascii_lowercase();
+                lower_msg.contains("models/") || lower_msg.contains("model")
+            }))
     })
 }
 
@@ -5806,6 +6621,7 @@ fn upstream_error_details(body: &[u8]) -> Option<(String, Option<String>)> {
     }
     let kind = error
         .get("type")
+        .or_else(|| error.get("status"))
         .or_else(|| error.get("code"))
         .and_then(Value::as_str)?
         .trim();
@@ -5843,9 +6659,14 @@ fn extract_usage_from_capture(
 }
 
 fn extract_usage_from_window(api_format: &'static str, window: &[u8]) -> Option<Usage> {
+    let key: &[u8] = if api_format == "gemini" {
+        b"\"usageMetadata\""
+    } else {
+        b"\"usage\""
+    };
     let mut search_end = window.len();
-    while let Some(key_pos) = rfind_subslice(&window[..search_end], b"\"usage\"") {
-        if let Some((start, end)) = json_value_span_after_key(window, key_pos)
+    while let Some(key_pos) = rfind_subslice(&window[..search_end], key) {
+        if let Some((start, end)) = json_value_span_after_key(window, key_pos, key.len())
             && let Ok(v) = serde_json::from_slice::<Value>(&window[start..end])
             && let Some(usage) = parse_usage_value(api_format, &v)
         {
@@ -5861,6 +6682,7 @@ fn parse_usage_value(api_format: &'static str, value: &Value) -> Option<Usage> {
         "chat_completions" => parse_chat_usage(value),
         "responses" => parse_responses_usage(value),
         "messages" => crate::response_events::parse_messages_usage(value),
+        "gemini" => crate::gemini::parse_usage(value),
         _ => None,
     }
 }
@@ -5874,8 +6696,12 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .rposition(|candidate| candidate == needle)
 }
 
-fn json_value_span_after_key(input: &[u8], key_pos: usize) -> Option<(usize, usize)> {
-    let mut idx = key_pos.checked_add(b"\"usage\"".len())?;
+fn json_value_span_after_key(
+    input: &[u8],
+    key_pos: usize,
+    key_len: usize,
+) -> Option<(usize, usize)> {
+    let mut idx = key_pos.checked_add(key_len)?;
     while idx < input.len() && input[idx].is_ascii_whitespace() {
         idx += 1;
     }
@@ -6033,6 +6859,8 @@ impl SseParser {
                     || (self.api_format == "responses"
                         && self.observation.first_output_kind.is_some())
                     || (self.api_format == "messages"
+                        && self.observation.first_output_kind.is_some())
+                    || (self.api_format == "gemini"
                         && self.observation.first_output_kind.is_some()))
             {
                 self.observation.first_output_kind.get_or_insert("delta");
@@ -6050,6 +6878,7 @@ fn extract_usage(api_format: &'static str, root: &Value) -> Option<Usage> {
         "chat_completions" => root.get("usage").and_then(parse_chat_usage),
         "responses" => crate::response_events::event_usage(root),
         "messages" => crate::response_events::parse_messages_usage(root),
+        "gemini" => crate::gemini::parse_usage(root),
         _ => None,
     }
 }
@@ -6160,7 +6989,7 @@ mod tests {
         classify_failure_scope_with_body, collect_provider_routes, extract_usage_from_capture,
         parse_chat_usage, parse_responses_usage, provider_protocol_plan,
         responses_websocket_upgrade_required, should_retry_response_status,
-        upstream_path_and_query,
+        upstream_error_is_model_scoped, upstream_path_and_query, upstream_path_and_query_for_model,
     };
     use crate::cache::upstream_cache::{ProviderModelState, UpstreamSnapshot};
     use crate::health::RuntimeHealthBook;
@@ -7049,6 +7878,8 @@ mod tests {
         UpstreamProvider {
             request_timeout_ms: None,
             endpoint_failover: true,
+            proxy_url: None,
+            cost_multiplier: None,
             id,
             name: format!("provider-{id}"),
             provider_type: "openai".to_string(),
@@ -7380,6 +8211,7 @@ mod tests {
                 mode: "ordered".to_string(),
                 sticky: true,
                 failover: true,
+                model_fallback: false,
                 targets: vec![RouteTarget {
                     provider_id: 1,
                     upstream_model: None,
@@ -7398,6 +8230,7 @@ mod tests {
                 mode: "weighted".to_string(),
                 sticky: false,
                 failover: false,
+                model_fallback: false,
                 targets: vec![RouteTarget {
                     provider_id: 2,
                     upstream_model: Some("deepseek-v4".to_string()),
@@ -7446,6 +8279,7 @@ mod tests {
                 mode: "ordered".to_string(),
                 sticky: true,
                 failover: true,
+                model_fallback: false,
                 targets: vec![RouteTarget {
                     provider_id: 1,
                     upstream_model: None,
@@ -7464,6 +8298,7 @@ mod tests {
                 mode: "ordered".to_string(),
                 sticky: true,
                 failover: true,
+                model_fallback: false,
                 targets: vec![RouteTarget {
                     provider_id: 2,
                     upstream_model: None,
@@ -7482,6 +8317,7 @@ mod tests {
                 mode: "ordered".to_string(),
                 sticky: true,
                 failover: true,
+                model_fallback: false,
                 targets: vec![RouteTarget {
                     provider_id: 1,
                     upstream_model: Some("gpt-5".to_string()),
@@ -7505,5 +8341,468 @@ mod tests {
         };
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "model_disabled");
+    }
+
+    #[test]
+    fn gemini_upstream_path_rewrites_model_and_strips_client_key() {
+        let original = "/v1beta/models/my-alias:streamGenerateContent?key=lg_client&alt=sse"
+            .parse::<hyper::http::uri::PathAndQuery>()
+            .expect("path");
+        let generate = upstream_path_and_query_for_model(
+            Some(&original),
+            ProtocolPlan::native(ApiFormat::Gemini),
+            ProxyOperation::Generate,
+            "gemini-2.5-pro",
+            true,
+        )
+        .expect("gemini stream path");
+        assert_eq!(
+            generate,
+            "/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+
+        let count = upstream_path_and_query_for_model(
+            Some(&original),
+            ProtocolPlan::native(ApiFormat::Gemini),
+            ProxyOperation::CountTokens,
+            "gemini-2.5-pro",
+            false,
+        )
+        .expect("gemini countTokens path");
+        assert_eq!(count, "/models/gemini-2.5-pro:countTokens?alt=sse");
+    }
+
+    #[test]
+    fn gemini_protocol_plan_matches_only_native_gemini_provider() {
+        let snap = UpstreamSnapshot::default();
+        let mut gemini = test_provider(1, 100, 1);
+        gemini.provider_type = "gemini".to_string();
+        let mut openai = test_provider(2, 100, 1);
+        openai.provider_type = "openai_compatible".to_string();
+
+        assert_eq!(
+            provider_protocol_plan(&snap, &gemini, ApiFormat::Gemini, "gemini-2.5-pro", true),
+            Some(ProtocolPlan::native(ApiFormat::Gemini))
+        );
+        assert_eq!(
+            provider_protocol_plan(
+                &snap,
+                &gemini,
+                ApiFormat::ChatCompletions,
+                "gemini-2.5-pro",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            provider_protocol_plan(&snap, &openai, ApiFormat::Gemini, "gemini-2.5-pro", true),
+            None
+        );
+    }
+
+    #[test]
+    fn gemini_sse_parser_observes_first_token_and_usage_metadata() {
+        let mut parser = SseParser::new("gemini");
+        let chunk1 = Bytes::from_static(
+            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello\"}]}}]}\r\n\r\n",
+        );
+        let out1 = parser.push_bytes(&chunk1);
+        assert!(out1.saw_valid_event);
+        assert!(out1.saw_first_token);
+        assert!(out1.usage.is_none());
+
+        let chunk2 = Bytes::from_static(
+            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" world\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"cachedContentTokenCount\":20,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":10,\"totalTokenCount\":145}}\r\n\r\n",
+        );
+        let out2 = parser.push_bytes(&chunk2);
+        assert!(out2.saw_valid_event);
+        assert!(!out2.saw_first_token);
+        let usage = out2.usage.expect("gemini sse usage");
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cache_read_input_tokens, 20);
+        assert_eq!(usage.output_tokens, 25);
+        assert_eq!(usage.reasoning_output_tokens, 10);
+    }
+
+    #[test]
+    fn gemini_truncated_capture_window_extracts_usage_metadata() {
+        let mut capture = UsageCaptureBuffer::new(256, 192);
+        capture.push(&Bytes::from(vec![b'x'; 512]));
+        capture.push(&Bytes::from_static(
+            br#","usageMetadata":{"promptTokenCount":80,"cachedContentTokenCount":30,"candidatesTokenCount":12,"thoughtsTokenCount":8}}"#,
+        ));
+        assert!(capture.is_truncated());
+        let usage = extract_usage_from_capture("gemini", &capture).expect("gemini tail usage");
+        assert_eq!(usage.input_tokens, 50);
+        assert_eq!(usage.cache_read_input_tokens, 30);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.reasoning_output_tokens, 8);
+    }
+
+    #[test]
+    fn gemini_not_found_model_error_is_model_scoped() {
+        assert!(upstream_error_is_model_scoped(
+            br#"{"error":{"code":404,"message":"models/gemini-unknown is not found for API version v1beta","status":"NOT_FOUND"}}"#
+        ));
+        assert!(!upstream_error_is_model_scoped(
+            br#"{"error":{"code":404,"message":"resource not found","status":"NOT_FOUND"}}"#
+        ));
+    }
+
+    fn test_runtime_snapshot() -> crate::runtime_settings::RuntimeSettingsSnapshot {
+        crate::runtime_settings::RuntimeSettingsSnapshot {
+            price_sync: crate::price_sync::SyncConfig::from_env(),
+            codex_client_version: crate::codex_version::CodexClientVersionConfig::from_env(),
+            inject_include_usage: true,
+            encrypted_content_recovery: false,
+            endpoint_selector_strategy: crate::selector::EndpointSelectorStrategy::Weighted,
+            usage_capture_bytes: 16 * 1024,
+            usage_capture_tail_bytes: 4 * 1024,
+            request_log_retention_days: 30,
+            stats_daily_retention_days: 90,
+            outbound_proxy_url: None,
+        }
+    }
+
+    #[test]
+    fn round_robin_keys_rotate_even_within_sticky_session() {
+        let mut scheduled = schedulable_provider(1, 10);
+        scheduled.route.provider.key_selection_strategy = "round_robin".to_string();
+        // Simulate rotated key order [key 11, key 10] from KeyRotationBook.
+        scheduled.keys.reverse();
+        let attempts = build_scheduled_attempts(vec![scheduled], Some(1), ProxyOperation::Generate);
+        let mut plan = super::UpstreamPlan {
+            sticky: true,
+            model_fallback: false,
+            route_policy: None,
+            runtime: test_runtime_snapshot(),
+            attempts,
+            transient_spill_provider_ids: HashSet::new(),
+            diagnostics: RouteDiagnostics::default(),
+        };
+        let binding = crate::affinity::AffinityBinding {
+            provider_id: 1,
+            upstream_key_id: Some(10),
+            endpoint_id: Some(100),
+            generation: 1,
+            confirmed: true,
+        };
+        assert!(plan.prefer_target(binding));
+        assert_eq!(plan.attempts[0].key.id, 11);
+        assert_eq!(plan.attempts[1].key.id, 10);
+    }
+
+    #[test]
+    fn sticky_round_robin_keys_preserve_bound_key_within_session() {
+        let mut scheduled = schedulable_provider(1, 10);
+        scheduled.route.provider.key_selection_strategy = "sticky_round_robin".to_string();
+        scheduled.keys.reverse(); // [11, 10]
+        let attempts = build_scheduled_attempts(vec![scheduled], Some(1), ProxyOperation::Generate);
+        let mut plan = super::UpstreamPlan {
+            sticky: true,
+            model_fallback: false,
+            route_policy: None,
+            runtime: test_runtime_snapshot(),
+            attempts,
+            transient_spill_provider_ids: HashSet::new(),
+            diagnostics: RouteDiagnostics::default(),
+        };
+        let binding = crate::affinity::AffinityBinding {
+            provider_id: 1,
+            upstream_key_id: Some(10),
+            endpoint_id: Some(100),
+            generation: 1,
+            confirmed: true,
+        };
+        assert!(plan.prefer_target(binding));
+        assert_eq!(plan.attempts[0].key.id, 10);
+        assert_eq!(plan.attempts[1].key.id, 11);
+    }
+
+    #[test]
+    fn route_round_robin_rotates_providers_deterministically() {
+        let rotation = crate::key_rotation::KeyRotationBook::new();
+        let make_providers = || {
+            vec![
+                schedulable_provider(3, 100),
+                schedulable_provider(1, 100),
+                schedulable_provider(2, 100),
+            ]
+        };
+        let first: Vec<i64> = super::order_schedulable_providers_with_rotation(
+            make_providers(),
+            None,
+            Some((&rotation, "*")),
+        )
+        .into_iter()
+        .map(|p| p.route.provider.id)
+        .collect();
+        let second: Vec<i64> = super::order_schedulable_providers_with_rotation(
+            make_providers(),
+            None,
+            Some((&rotation, "*")),
+        )
+        .into_iter()
+        .map(|p| p.route.provider.id)
+        .collect();
+        let pinned: Vec<i64> = super::order_schedulable_providers_with_rotation(
+            make_providers(),
+            Some(2),
+            Some((&rotation, "*")),
+        )
+        .into_iter()
+        .map(|p| p.route.provider.id)
+        .collect();
+        let third: Vec<i64> = super::order_schedulable_providers_with_rotation(
+            make_providers(),
+            None,
+            Some((&rotation, "*")),
+        )
+        .into_iter()
+        .map(|p| p.route.provider.id)
+        .collect();
+
+        assert_eq!(first, vec![1, 2, 3]);
+        assert_eq!(second, vec![2, 3, 1]);
+        // Sticky session pinning must not advance the round-robin cursor for new sessions.
+        assert_eq!(pinned[0], 2);
+        assert_eq!(third, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn same_provider_multi_model_fallback_is_off_by_default_and_activates_when_enabled() {
+        use crate::db::upstream_config::{RoutePolicy, RouteTarget};
+
+        let mut snap = UpstreamSnapshot::default();
+        snap.providers.push(test_provider(1, 100, 1));
+        snap.provider_models_by_provider.insert(
+            1,
+            std::collections::HashMap::from([
+                (
+                    "gpt-5.4".to_string(),
+                    crate::cache::upstream_cache::ProviderModelState {
+                        enabled: true,
+                        available: true,
+                        responses_via_chat_enabled: false,
+                        messages_via_chat_enabled: false,
+                        messages_via_responses_enabled: false,
+                    },
+                ),
+                (
+                    "gpt-5.3".to_string(),
+                    crate::cache::upstream_cache::ProviderModelState {
+                        enabled: true,
+                        available: true,
+                        responses_via_chat_enabled: false,
+                        messages_via_chat_enabled: false,
+                        messages_via_responses_enabled: false,
+                    },
+                ),
+            ]),
+        );
+
+        let base_targets = vec![
+            RouteTarget {
+                provider_id: 1,
+                upstream_model: Some("gpt-5.4".to_string()),
+                enabled: true,
+                priority: 10,
+                weight: 1,
+            },
+            RouteTarget {
+                provider_id: 1,
+                upstream_model: Some("gpt-5.3".to_string()),
+                enabled: true,
+                priority: 20,
+                weight: 1,
+            },
+        ];
+
+        // 1. Default model_fallback: false -> only primary model (gpt-5.4) is scheduled;
+        //    gpt-5.3 is rejected with model_fallback_disabled.
+        snap.route_policies.insert(
+            "gpt-main".to_string(),
+            RoutePolicy {
+                model_name: "gpt-main".to_string(),
+                enabled: true,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                model_fallback: false,
+                targets: base_targets.clone(),
+            },
+        );
+        let (routes_off, diag_off) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-main", false)
+                .expect("primary model route should resolve");
+        assert_eq!(routes_off.len(), 1);
+        assert_eq!(routes_off[0].provider.id, 1);
+        assert_eq!(routes_off[0].upstream_model, "gpt-5.4");
+        assert!(
+            diag_off
+                .rejections
+                .iter()
+                .any(|r| r.upstream_model == "gpt-5.3" && r.code == "model_fallback_disabled"),
+            "expected standby model rejection when model_fallback is false"
+        );
+
+        // Even if gpt-5.4 is unavailable in inventory, model_fallback: false must NOT auto-downgrade to gpt-5.3.
+        snap.provider_models_by_provider
+            .get_mut(&1)
+            .unwrap()
+            .get_mut("gpt-5.4")
+            .unwrap()
+            .available = false;
+        let err = collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-main", false)
+            .expect_err("must not auto-downgrade to gpt-5.3 when model_fallback is false");
+        assert!(
+            err.diagnostics
+                .rejections
+                .iter()
+                .any(|r| r.upstream_model == "gpt-5.3" && r.code == "model_fallback_disabled")
+        );
+
+        // 2. Enabling model_fallback: true -> both same-provider models resolve in priority order,
+        //    and when gpt-5.4 is unavailable it falls through cleanly to gpt-5.3.
+        snap.route_policies
+            .get_mut("gpt-main")
+            .unwrap()
+            .model_fallback = true;
+        let (routes_fallback_only, _) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-main", false)
+                .expect("fallback model should activate when primary is unavailable");
+        assert_eq!(routes_fallback_only.len(), 1);
+        assert_eq!(routes_fallback_only[0].upstream_model, "gpt-5.3");
+
+        snap.provider_models_by_provider
+            .get_mut(&1)
+            .unwrap()
+            .get_mut("gpt-5.4")
+            .unwrap()
+            .available = true;
+        let (routes_on, _) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-main", false)
+                .expect("both same-provider targets should resolve when model_fallback is true");
+        assert_eq!(routes_on.len(), 2);
+        assert_eq!(routes_on[0].provider.id, 1);
+        assert_eq!(routes_on[0].upstream_model, "gpt-5.4");
+        assert_eq!(routes_on[1].provider.id, 1);
+        assert_eq!(routes_on[1].upstream_model, "gpt-5.3");
+    }
+
+    #[test]
+    fn wildcard_rule_routes_matching_models_and_yields_to_exact_rule() {
+        use crate::db::upstream_config::{RoutePolicy, RouteTarget};
+
+        let mut snap = UpstreamSnapshot::default();
+        snap.providers.push(test_provider(1, 100, 1));
+        snap.providers.push(test_provider(2, 100, 1));
+        snap.route_policies.insert(
+            "gpt-5*".to_string(),
+            RoutePolicy {
+                model_name: "gpt-5*".to_string(),
+                enabled: true,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                model_fallback: false,
+                targets: vec![RouteTarget {
+                    provider_id: 2,
+                    upstream_model: None,
+                    enabled: true,
+                    priority: 10,
+                    weight: 1,
+                }],
+            },
+        );
+        snap.route_policies.insert(
+            "gpt-5.4".to_string(),
+            RoutePolicy {
+                model_name: "gpt-5.4".to_string(),
+                enabled: true,
+                mode: "ordered".to_string(),
+                sticky: true,
+                failover: true,
+                model_fallback: false,
+                targets: vec![RouteTarget {
+                    provider_id: 1,
+                    upstream_model: Some("gpt-5.4-exact".to_string()),
+                    enabled: true,
+                    priority: 10,
+                    weight: 1,
+                }],
+            },
+        );
+
+        let (wildcard_routes, _) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-5-mini", false)
+                .expect("wildcard rule should match gpt-5-mini");
+        assert_eq!(wildcard_routes.len(), 1);
+        assert_eq!(wildcard_routes[0].provider.id, 2);
+        assert_eq!(wildcard_routes[0].upstream_model, "gpt-5-mini");
+
+        let (exact_routes, _) =
+            collect_provider_routes(&snap, ApiFormat::ChatCompletions, "gpt-5.4", false)
+                .expect("exact rule should override wildcard");
+        assert_eq!(exact_routes.len(), 1);
+        assert_eq!(exact_routes[0].provider.id, 1);
+        assert_eq!(exact_routes[0].upstream_model, "gpt-5.4-exact");
+    }
+
+    #[test]
+    fn attempt_exclusions_and_budget_isolate_same_provider_model_fallback() {
+        let mut p1_54 = schedulable_provider(1, 10);
+        p1_54.route.upstream_model = "gpt-5.4".to_string();
+        p1_54.route.provider.max_attempts = 1;
+        let mut p1_53 = schedulable_provider(1, 20);
+        p1_53.route.upstream_model = "gpt-5.3".to_string();
+        p1_53.route.provider.max_attempts = 1;
+
+        let attempts = build_scheduled_attempts(vec![p1_54, p1_53], None, ProxyOperation::Generate);
+        let a54 = attempts
+            .iter()
+            .find(|a| a.upstream_model == "gpt-5.4")
+            .unwrap();
+        let a53 = attempts
+            .iter()
+            .find(|a| a.upstream_model == "gpt-5.3" && a.key.id == a54.key.id)
+            .unwrap();
+
+        let mut exclusions = super::AttemptExclusions::default();
+        exclusions.note_attempt(a54);
+        exclusions.avoid_provider_model(a54.provider.id, &a54.upstream_model);
+        exclusions.avoid_key_model(a54.key.id, &a54.upstream_model);
+        exclusions.avoid_endpoint_model(a54.endpoint.id, &a54.upstream_model);
+        assert!(exclusions.should_skip(a54));
+        assert!(
+            !exclusions.should_skip(a53),
+            "model-scoped exclusions on gpt-5.4 must not block gpt-5.3 on the same provider/key/endpoint"
+        );
+
+        let mut budget = crate::resilience::AttemptBudget::new(std::time::Duration::from_secs(30));
+        budget.note_send_for_target(1, "gpt-5.4");
+        assert!(!budget.target_available(1, "gpt-5.4", 1, true));
+        assert!(
+            budget.target_available(1, "gpt-5.3", 1, true),
+            "fallback model gets its own attempt allowance when model_fallback is enabled"
+        );
+        assert!(
+            !budget.target_available(1, "gpt-5.3", 1, false),
+            "when model_fallback is disabled, provider attempt cap remains shared"
+        );
+    }
+
+    #[test]
+    fn anthropic_models_client_detects_claude_cli_even_with_dual_auth_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer cg_test"));
+        headers.insert("x-api-key", HeaderValue::from_static("cg_test"));
+        headers.insert(USER_AGENT, HeaderValue::from_static("claude-cli/2.1.334"));
+        assert!(super::is_anthropic_models_client(&headers));
+
+        let mut openai_headers = HeaderMap::new();
+        openai_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer cg_test"));
+        openai_headers.insert(USER_AGENT, HeaderValue::from_static("openai-python/1.0"));
+        assert!(!super::is_anthropic_models_client(&openai_headers));
     }
 }

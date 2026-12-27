@@ -22,7 +22,7 @@ MOCK_URL = 'http://127.0.0.1:19092'
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Run little-gate local regression pipeline.')
+    parser = argparse.ArgumentParser(description='Run Faro local regression pipeline.')
     parser.add_argument('--archive-compress', action='store_true')
     parser.add_argument('--duration-seconds', type=float, default=5.0)
     parser.add_argument('--concurrency', type=int, default=4)

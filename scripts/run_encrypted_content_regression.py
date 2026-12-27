@@ -429,7 +429,7 @@ def main():
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
     mock.daemon_threads = True
     threading.Thread(target=mock.serve_forever, daemon=True).start()
-    with tempfile.TemporaryDirectory(prefix='little-gate-encrypted-recovery-') as directory:
+    with tempfile.TemporaryDirectory(prefix='faro-encrypted-recovery-') as directory:
         port = free_port()
         database = Path(directory) / 'gateway.sqlite'
         env = os.environ | {'ADMIN_TOKEN': ADMIN, 'MASTER_KEY': ADMIN, 'PRICE_SYNC_ENABLED': 'false',

@@ -566,14 +566,23 @@ static TASK_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn download(
     client: &crate::upstream::UpstreamClient,
     source: &str,
+    proxy_url: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    download_limited(client, source, Duration::from_secs(60), 64 * 1024 * 1024).await
+    download_limited(
+        client,
+        source,
+        Duration::from_secs(60),
+        64 * 1024 * 1024,
+        proxy_url,
+    )
+    .await
 }
 async fn download_limited(
     client: &crate::upstream::UpstreamClient,
     source: &str,
     timeout: Duration,
     max_bytes: usize,
+    proxy_url: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     tokio::time::timeout(timeout, async {
         let req = Request::builder()
@@ -582,7 +591,7 @@ async fn download_limited(
             .header("Accept", "application/json, application/toml, text/plain")
             .body(Full::new(Bytes::new()))
             .map_err(|e| e.to_string())?;
-        let response = client.request(req).await.map_err(|e| e.to_string())?;
+        let response = client.request_with_proxy(req, proxy_url).await?;
         if !response.status().is_success() {
             return Err(format!("pricing source returned {}", response.status()));
         }
@@ -678,7 +687,8 @@ async fn start(state: SharedState, preview: bool) -> Result<String, String> {
         let _heartbeat = heartbeat(state.clone(), job.id.clone());
         let mut job = job;
         let result = async {
-            let bytes = download(&state.upstream, &job.source_url).await?;
+            let global_proxy = state.runtime_settings.outbound_proxy_url();
+            let bytes = download(&state.upstream, &job.source_url, global_proxy.as_deref()).await?;
             let (version, models, failed) = tokio::task::spawn_blocking(move || parse(&bytes))
                 .await
                 .map_err(|e| e.to_string())??;
@@ -1402,7 +1412,7 @@ output_cost_per_token = 2e-6
                 std::thread::sleep(Duration::from_millis(delay));
                 let _ = socket.write_all(response.as_bytes());
             });
-            let error = download_limited(&client, &url, Duration::from_millis(100), 16)
+            let error = download_limited(&client, &url, Duration::from_millis(100), 16, None)
                 .await
                 .unwrap_err();
             assert!(error.contains(expected), "{error}");

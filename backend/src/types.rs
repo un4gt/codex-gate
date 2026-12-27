@@ -9,6 +9,7 @@ pub struct ApiKeyAuth {
     pub id: i64,
     pub created_at_ms: i64,
     pub usage_limit: Option<crate::api_key_usage::ApiKeyLimit>,
+    pub policy_limits: crate::api_key_usage::ApiKeyPolicyLimits,
     pub enabled: bool,
     pub expires_at_ms: Option<i64>,
     pub log_enabled: bool,
@@ -21,6 +22,8 @@ pub struct ApiKeyAuth {
 pub struct UpstreamProvider {
     pub request_timeout_ms: Option<u64>,
     pub endpoint_failover: bool,
+    pub proxy_url: Option<String>,
+    pub cost_multiplier: Option<rust_decimal::Decimal>,
     pub id: i64,
     pub name: String,
     pub provider_type: String,
@@ -186,6 +189,7 @@ pub enum ApiFormat {
     ChatCompletions,
     Responses,
     AnthropicMessages,
+    Gemini,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -313,6 +317,8 @@ pub struct StatsUsageBreakdownRow {
     pub usage_observed: bool,
     #[serde(skip)]
     pub failed_requests: i64,
+    #[serde(skip)]
+    pub duration_ms_sum: i64,
     pub model: Option<String>,
     pub provider_id: Option<i64>,
     pub provider_name: Option<String>,
@@ -320,6 +326,36 @@ pub struct StatsUsageBreakdownRow {
     #[serde(rename = "tier_index")]
     pub price_tier_index: Option<i32>,
     pub request_count: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_input_tokens: i64,
+    pub cache_creation_input_tokens: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StatsSeriesCostGroupRow {
+    pub bucket_start_ms: i64,
+    pub provider_id: Option<i64>,
+    pub price_version_id: Option<i64>,
+    pub price_tier_index: Option<i32>,
+    pub request_count: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_input_tokens: i64,
+    pub cache_creation_input_tokens: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StatsApiKeyBreakdownRow {
+    pub api_key_id: i64,
+    pub api_key_name: Option<String>,
+    pub provider_id: Option<i64>,
+    pub usage_observed: bool,
+    pub price_version_id: Option<i64>,
+    pub price_tier_index: Option<i32>,
+    pub request_count: i64,
+    pub failed_requests: i64,
+    pub duration_ms_sum: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_input_tokens: i64,
@@ -335,6 +371,15 @@ pub struct StatsProviderUsageTotalsRow {
     pub cache_read_input_tokens: i64,
     pub cache_creation_input_tokens: i64,
     pub total_tokens: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StatsUpstreamKeyUsageRow {
+    pub upstream_key_id: i64,
+    pub request_success: i64,
+    pub request_failed: i64,
+    pub total_tokens: i64,
+    pub last_bucket_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

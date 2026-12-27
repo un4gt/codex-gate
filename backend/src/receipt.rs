@@ -65,11 +65,15 @@ struct ReceiptModel {
 fn receipt_lines(
     rows: Vec<StatsUsageBreakdownRow>,
     prices: &HashMap<i64, PriceVersion>,
+    provider_multipliers: &HashMap<i64, Decimal>,
 ) -> (ReceiptTotals, Vec<ReceiptProvider>) {
     let mut totals = ReceiptTotals::default();
     let mut providers = BTreeMap::new();
     let mut models = BTreeMap::<_, ReceiptTotals>::new();
     for row in rows {
+        let multiplier = row
+            .provider_id
+            .and_then(|pid| provider_multipliers.get(&pid).copied());
         let cost = row.price_version_id.and_then(|id| {
             let usage = Usage {
                 input_tokens: row.input_tokens,
@@ -81,7 +85,8 @@ fn receipt_lines(
             let cost = prices
                 .get(&id)?
                 .card
-                .cost_for_usage(&usage, row.price_tier_index?)?;
+                .cost_for_usage(&usage, row.price_tier_index?)?
+                .scaled(multiplier);
             Some(cost.input_usd + cost.output_usd)
         });
         totals.add(&row, cost);
@@ -143,7 +148,14 @@ impl Receipt {
             .into_iter()
             .map(|p| (p.id, p))
             .collect();
-        let (totals, mut providers) = receipt_lines(rows, &prices);
+        let provider_multipliers = state
+            .caches
+            .upstream
+            .get(&state.db, &state.config.master_key)
+            .await
+            .map_err(DbError::new)?
+            .cost_multipliers();
+        let (totals, mut providers) = receipt_lines(rows, &prices, &provider_multipliers);
         providers.sort_by_key(|p| std::cmp::Reverse(p.totals.tokens()));
         for provider in &mut providers {
             provider
@@ -253,7 +265,7 @@ mod tests {
                 ..base
             },
         ];
-        let (total, providers) = receipt_lines(rows, &HashMap::from([(1, price)]));
+        let (total, providers) = receipt_lines(rows, &HashMap::from([(1, price)]), &HashMap::new());
         assert_eq!(
             (
                 total.requests,

@@ -109,7 +109,7 @@ def main():
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
     try:
-        with tempfile.TemporaryDirectory(prefix='little-gate-lite-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='faro-lite-') as tmp:
             directory = Path(tmp)
             port = free_port()
             db = directory / 'gateway.sqlite'

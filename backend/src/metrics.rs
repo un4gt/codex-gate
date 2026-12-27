@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
@@ -98,6 +100,8 @@ pub struct Metrics {
     chat: ApiCounters,
     responses: ApiCounters,
     messages: ApiCounters,
+    gemini: ApiCounters,
+    recent_window: Mutex<VecDeque<(i64, u64)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +136,8 @@ impl Metrics {
             chat: ApiCounters::default(),
             responses: ApiCounters::default(),
             messages: ApiCounters::default(),
+            gemini: ApiCounters::default(),
+            recent_window: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -201,9 +207,13 @@ impl Metrics {
         let chat = self.chat.snapshot();
         let responses = self.responses.snapshot();
         let messages = self.messages.snapshot();
+        let gemini = self.gemini.snapshot();
+        let (live_rpm, live_tpm) = self.live_window_rates(util::now_ms());
         MetricsLiveSnapshot {
             started_at_ms: self.started_at_ms,
             inflight_requests: self.inflight_requests.load(Ordering::Relaxed),
+            live_rpm,
+            live_tpm,
             upstream_attempts_total: self.upstream_attempts_total.load(Ordering::Relaxed),
             telemetry_dropped_total: self.telemetry_dropped_total.load(Ordering::Relaxed),
             failover_endpoint_total: self.failover_endpoint_total.load(Ordering::Relaxed),
@@ -212,7 +222,34 @@ impl Metrics {
             chat: ApiCountersPublicSnapshot::from(chat),
             responses: ApiCountersPublicSnapshot::from(responses),
             messages: ApiCountersPublicSnapshot::from(messages),
+            gemini: ApiCountersPublicSnapshot::from(gemini),
         }
+    }
+
+    fn record_recent_window(&self, now_ms: i64, tokens: u64) {
+        let cutoff = now_ms.saturating_sub(60_000);
+        let mut guard = self.recent_window.lock();
+        while guard.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            guard.pop_front();
+        }
+        guard.push_back((now_ms, tokens));
+        if guard.len() > 100_000 {
+            guard.pop_front();
+        }
+    }
+
+    fn live_window_rates(&self, now_ms: i64) -> (u64, u64) {
+        let cutoff = now_ms.saturating_sub(60_000);
+        let mut guard = self.recent_window.lock();
+        while guard.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            guard.pop_front();
+        }
+        let rpm = guard.len() as u64;
+        let tpm = guard
+            .iter()
+            .map(|(_, t)| *t)
+            .fold(0u64, u64::saturating_add);
+        (rpm, tpm)
     }
 
     pub fn record_failover(&self, kind: FailoverKind) {
@@ -234,7 +271,13 @@ impl Metrics {
             ApiFormat::ChatCompletions => &self.chat,
             ApiFormat::Responses => &self.responses,
             ApiFormat::AnthropicMessages => &self.messages,
+            ApiFormat::Gemini => &self.gemini,
         };
+        let tokens = metric.usage.input_tokens.max(0) as u64
+            + metric.usage.output_tokens.max(0) as u64
+            + metric.usage.cache_read_input_tokens.max(0) as u64
+            + metric.usage.cache_creation_input_tokens.max(0) as u64;
+        self.record_recent_window(util::now_ms(), tokens);
         Self::record_request_inner(target, metric);
     }
 
@@ -243,9 +286,16 @@ impl Metrics {
             &self.responses
         } else if api_format == "messages" {
             &self.messages
+        } else if api_format == "gemini" {
+            &self.gemini
         } else {
             &self.chat
         };
+        let tokens = metric.usage.input_tokens.max(0) as u64
+            + metric.usage.output_tokens.max(0) as u64
+            + metric.usage.cache_read_input_tokens.max(0) as u64
+            + metric.usage.cache_creation_input_tokens.max(0) as u64;
+        self.record_recent_window(util::now_ms(), tokens);
         Self::record_request_inner(target, metric);
     }
 
@@ -358,6 +408,8 @@ impl From<ApiCountersSnapshot> for ApiCountersPublicSnapshot {
 pub struct MetricsLiveSnapshot {
     pub started_at_ms: i64,
     pub inflight_requests: i64,
+    pub live_rpm: u64,
+    pub live_tpm: u64,
     pub upstream_attempts_total: u64,
     pub telemetry_dropped_total: u64,
     pub failover_endpoint_total: u64,
@@ -366,6 +418,7 @@ pub struct MetricsLiveSnapshot {
     pub chat: ApiCountersPublicSnapshot,
     pub responses: ApiCountersPublicSnapshot,
     pub messages: ApiCountersPublicSnapshot,
+    pub gemini: ApiCountersPublicSnapshot,
 }
 
 pub struct InflightGuard {
@@ -393,6 +446,7 @@ pub async fn render_prometheus(state: &SharedState) -> String {
     let chat = state.metrics.chat.snapshot();
     let responses = state.metrics.responses.snapshot();
     let messages = state.metrics.messages.snapshot();
+    let gemini = state.metrics.gemini.snapshot();
     let db_ready = state.db.ping().await.is_ok();
     let now_ms = util::now_ms();
     let memory = state.system_status.memory_snapshot();
@@ -459,129 +513,124 @@ pub async fn render_prometheus(state: &SharedState) -> String {
     }
 
     let mut out = String::with_capacity(4096);
-    out.push_str(
-        "# HELP little_gate_started_at_seconds Gateway process start time in Unix seconds.\n",
-    );
-    out.push_str("# TYPE little_gate_started_at_seconds gauge\n");
+    out.push_str("# HELP faro_started_at_seconds Gateway process start time in Unix seconds.\n");
+    out.push_str("# TYPE faro_started_at_seconds gauge\n");
     out.push_str(&format!(
-        "little_gate_started_at_seconds {}\n",
+        "faro_started_at_seconds {}\n",
         state.metrics.started_at_ms as f64 / 1000.0
     ));
 
-    out.push_str("# HELP little_gate_db_ready Database readiness probe result.\n");
-    out.push_str("# TYPE little_gate_db_ready gauge\n");
-    out.push_str(&format!(
-        "little_gate_db_ready {}\n",
-        if db_ready { 1 } else { 0 }
-    ));
+    out.push_str("# HELP faro_db_ready Database readiness probe result.\n");
+    out.push_str("# TYPE faro_db_ready gauge\n");
+    out.push_str(&format!("faro_db_ready {}\n", if db_ready { 1 } else { 0 }));
 
-    out.push_str("# HELP little_gate_upstream_snapshot_loaded Upstream config snapshot loaded successfully on scrape.\n");
-    out.push_str("# TYPE little_gate_upstream_snapshot_loaded gauge\n");
+    out.push_str("# HELP faro_upstream_snapshot_loaded Upstream config snapshot loaded successfully on scrape.\n");
+    out.push_str("# TYPE faro_upstream_snapshot_loaded gauge\n");
     out.push_str(&format!(
-        "little_gate_upstream_snapshot_loaded {}\n",
+        "faro_upstream_snapshot_loaded {}\n",
         if upstream_config_loaded { 1 } else { 0 }
     ));
 
-    out.push_str("# HELP little_gate_inflight_requests Current in-flight proxy requests.\n");
-    out.push_str("# TYPE little_gate_inflight_requests gauge\n");
+    out.push_str("# HELP faro_inflight_requests Current in-flight proxy requests.\n");
+    out.push_str("# TYPE faro_inflight_requests gauge\n");
     out.push_str(&format!(
-        "little_gate_inflight_requests {}\n",
+        "faro_inflight_requests {}\n",
         state.metrics.inflight_requests.load(Ordering::Relaxed)
     ));
 
     if let Some(rss_bytes) = util::process_resident_memory_bytes() {
-        out.push_str("# HELP little_gate_process_resident_memory_bytes Resident memory used by the gateway process in bytes.\n");
-        out.push_str("# TYPE little_gate_process_resident_memory_bytes gauge\n");
+        out.push_str("# HELP faro_process_resident_memory_bytes Resident memory used by the gateway process in bytes.\n");
+        out.push_str("# TYPE faro_process_resident_memory_bytes gauge\n");
         out.push_str(&format!(
-            "little_gate_process_resident_memory_bytes {}\n",
+            "faro_process_resident_memory_bytes {}\n",
             rss_bytes
         ));
     }
 
     if let Some(used_bytes) = memory.used_bytes {
-        out.push_str("# HELP little_gate_system_memory_working_set_bytes Memory in active use after excluding reclaimable inactive file cache.\n");
-        out.push_str("# TYPE little_gate_system_memory_working_set_bytes gauge\n");
+        out.push_str("# HELP faro_system_memory_working_set_bytes Memory in active use after excluding reclaimable inactive file cache.\n");
+        out.push_str("# TYPE faro_system_memory_working_set_bytes gauge\n");
         out.push_str(&format!(
-            "little_gate_system_memory_working_set_bytes{{scope=\"{}\"}} {}\n",
+            "faro_system_memory_working_set_bytes{{scope=\"{}\"}} {}\n",
             memory.scope, used_bytes
         ));
     }
     if let Some(current_bytes) = memory.current_bytes {
-        out.push_str("# HELP little_gate_system_memory_current_bytes Raw memory charged to the cgroup, including reclaimable file cache.\n");
-        out.push_str("# TYPE little_gate_system_memory_current_bytes gauge\n");
+        out.push_str("# HELP faro_system_memory_current_bytes Raw memory charged to the cgroup, including reclaimable file cache.\n");
+        out.push_str("# TYPE faro_system_memory_current_bytes gauge\n");
         out.push_str(&format!(
-            "little_gate_system_memory_current_bytes{{scope=\"{}\"}} {}\n",
+            "faro_system_memory_current_bytes{{scope=\"{}\"}} {}\n",
             memory.scope, current_bytes
         ));
     }
     if let Some(reclaimable_bytes) = memory.reclaimable_bytes {
-        out.push_str("# HELP little_gate_system_memory_reclaimable_bytes Inactive file cache excluded from the working set.\n");
-        out.push_str("# TYPE little_gate_system_memory_reclaimable_bytes gauge\n");
+        out.push_str("# HELP faro_system_memory_reclaimable_bytes Inactive file cache excluded from the working set.\n");
+        out.push_str("# TYPE faro_system_memory_reclaimable_bytes gauge\n");
         out.push_str(&format!(
-            "little_gate_system_memory_reclaimable_bytes{{scope=\"{}\"}} {}\n",
+            "faro_system_memory_reclaimable_bytes{{scope=\"{}\"}} {}\n",
             memory.scope, reclaimable_bytes
         ));
     }
 
     out.push_str(
-        "# HELP little_gate_upstream_attempts_total Total upstream attempts issued by the proxy.\n",
+        "# HELP faro_upstream_attempts_total Total upstream attempts issued by the proxy.\n",
     );
-    out.push_str("# TYPE little_gate_upstream_attempts_total counter\n");
+    out.push_str("# TYPE faro_upstream_attempts_total counter\n");
     out.push_str(&format!(
-        "little_gate_upstream_attempts_total {}\n",
+        "faro_upstream_attempts_total {}\n",
         state
             .metrics
             .upstream_attempts_total
             .load(Ordering::Relaxed)
     ));
 
-    out.push_str("# HELP little_gate_telemetry_dropped_total Total telemetry events dropped without blocking proxy requests.\n");
-    out.push_str("# TYPE little_gate_telemetry_dropped_total counter\n");
+    out.push_str("# HELP faro_telemetry_dropped_total Total telemetry events dropped without blocking proxy requests.\n");
+    out.push_str("# TYPE faro_telemetry_dropped_total counter\n");
     out.push_str(&format!(
-        "little_gate_telemetry_dropped_total {}\n",
+        "faro_telemetry_dropped_total {}\n",
         state
             .metrics
             .telemetry_dropped_total
             .load(Ordering::Relaxed)
     ));
 
-    out.push_str("# HELP little_gate_failovers_total Total same-request failover continuations before response streaming starts.\n");
-    out.push_str("# TYPE little_gate_failovers_total counter\n");
+    out.push_str("# HELP faro_failovers_total Total same-request failover continuations before response streaming starts.\n");
+    out.push_str("# TYPE faro_failovers_total counter\n");
     out.push_str(&format!(
-        "little_gate_failovers_total{{scope=\"endpoint\"}} {}\n",
+        "faro_failovers_total{{scope=\"endpoint\"}} {}\n",
         state
             .metrics
             .failover_endpoint_total
             .load(Ordering::Relaxed)
     ));
     out.push_str(&format!(
-        "little_gate_failovers_total{{scope=\"key\"}} {}\n",
+        "faro_failovers_total{{scope=\"key\"}} {}\n",
         state.metrics.failover_key_total.load(Ordering::Relaxed)
     ));
     out.push_str(&format!(
-        "little_gate_failovers_total{{scope=\"generic\"}} {}\n",
+        "faro_failovers_total{{scope=\"generic\"}} {}\n",
         state.metrics.failover_generic_total.load(Ordering::Relaxed)
     ));
 
-    out.push_str("# HELP little_gate_affinity_total Session affinity lookups and migrations.\n");
-    out.push_str("# TYPE little_gate_affinity_total counter\n");
+    out.push_str("# HELP faro_affinity_total Session affinity lookups and migrations.\n");
+    out.push_str("# TYPE faro_affinity_total counter\n");
     out.push_str(&format!(
-        "little_gate_affinity_total{{result=\"hit\"}} {}\n",
+        "faro_affinity_total{{result=\"hit\"}} {}\n",
         state.metrics.affinity_hit_total.load(Ordering::Relaxed)
     ));
     out.push_str(&format!(
-        "little_gate_affinity_total{{result=\"miss\"}} {}\n",
+        "faro_affinity_total{{result=\"miss\"}} {}\n",
         state.metrics.affinity_miss_total.load(Ordering::Relaxed)
     ));
     out.push_str(&format!(
-        "little_gate_affinity_total{{result=\"migration\"}} {}\n",
+        "faro_affinity_total{{result=\"migration\"}} {}\n",
         state
             .metrics
             .affinity_migration_total
             .load(Ordering::Relaxed)
     ));
-    out.push_str("# HELP little_gate_provider_routing_total Provider routing decisions.\n");
-    out.push_str("# TYPE little_gate_provider_routing_total counter\n");
+    out.push_str("# HELP faro_provider_routing_total Provider routing decisions.\n");
+    out.push_str("# TYPE faro_provider_routing_total counter\n");
     for (result, value) in [
         (
             "selection",
@@ -631,29 +680,18 @@ pub async fn render_prometheus(state: &SharedState) -> String {
         ),
     ] {
         out.push_str(&format!(
-            "little_gate_provider_routing_total{{result=\"{result}\"}} {value}\n"
+            "faro_provider_routing_total{{result=\"{result}\"}} {value}\n"
         ));
     }
 
     write_api_metrics(&mut out, "chat_completions", chat);
     write_api_metrics(&mut out, "responses", responses);
     write_api_metrics(&mut out, "messages", messages);
+    write_api_metrics(&mut out, "gemini", gemini);
 
-    write_state_metrics(
-        &mut out,
-        "little_gate_provider_health_total",
-        &provider_counts,
-    );
-    write_state_metrics(
-        &mut out,
-        "little_gate_upstream_key_health_total",
-        &key_counts,
-    );
-    write_state_metrics(
-        &mut out,
-        "little_gate_endpoint_health_total",
-        &endpoint_counts,
-    );
+    write_state_metrics(&mut out, "faro_provider_health_total", &provider_counts);
+    write_state_metrics(&mut out, "faro_upstream_key_health_total", &key_counts);
+    write_state_metrics(&mut out, "faro_endpoint_health_total", &endpoint_counts);
 
     out
 }
@@ -670,87 +708,93 @@ fn add_state_count(counts: &mut EntityStateCounts, state: CircuitState, availabl
 }
 
 fn write_api_metrics(out: &mut String, api_format: &str, snapshot: ApiCountersSnapshot) {
-    out.push_str("# HELP little_gate_requests_total Total completed proxy requests by API format and result.\n");
-    out.push_str("# TYPE little_gate_requests_total counter\n");
+    out.push_str(
+        "# HELP faro_requests_total Total completed proxy requests by API format and result.\n",
+    );
+    out.push_str("# TYPE faro_requests_total counter\n");
     out.push_str(&format!(
-        "little_gate_requests_total{{api_format=\"{}\",result=\"ok\"}} {}\n",
+        "faro_requests_total{{api_format=\"{}\",result=\"ok\"}} {}\n",
         api_format, snapshot.ok_total
     ));
     out.push_str(&format!(
-        "little_gate_requests_total{{api_format=\"{}\",result=\"error\"}} {}\n",
+        "faro_requests_total{{api_format=\"{}\",result=\"error\"}} {}\n",
         api_format, snapshot.error_total
     ));
 
-    out.push_str("# HELP little_gate_request_duration_ms_sum Sum of completed proxy request durations in milliseconds.\n");
-    out.push_str("# TYPE little_gate_request_duration_ms_sum counter\n");
+    out.push_str("# HELP faro_request_duration_ms_sum Sum of completed proxy request durations in milliseconds.\n");
+    out.push_str("# TYPE faro_request_duration_ms_sum counter\n");
     out.push_str(&format!(
-        "little_gate_request_duration_ms_sum{{api_format=\"{}\"}} {}\n",
+        "faro_request_duration_ms_sum{{api_format=\"{}\"}} {}\n",
         api_format, snapshot.duration_ms_sum
     ));
 
     out.push_str(
-        "# HELP little_gate_request_duration_ms_count Count of completed proxy request durations.\n",
+        "# HELP faro_request_duration_ms_count Count of completed proxy request durations.\n",
     );
-    out.push_str("# TYPE little_gate_request_duration_ms_count counter\n");
+    out.push_str("# TYPE faro_request_duration_ms_count counter\n");
     out.push_str(&format!(
-        "little_gate_request_duration_ms_count{{api_format=\"{}\"}} {}\n",
+        "faro_request_duration_ms_count{{api_format=\"{}\"}} {}\n",
         api_format, snapshot.duration_ms_count
     ));
 
     out.push_str(
-        "# HELP little_gate_tokens_total Aggregated token counters by API format and token kind.\n",
+        "# HELP faro_tokens_total Aggregated token counters by API format and token kind.\n",
     );
-    out.push_str("# TYPE little_gate_tokens_total counter\n");
+    out.push_str("# TYPE faro_tokens_total counter\n");
     out.push_str(&format!(
-        "little_gate_tokens_total{{api_format=\"{}\",kind=\"input\"}} {}\n",
+        "faro_tokens_total{{api_format=\"{}\",kind=\"input\"}} {}\n",
         api_format, snapshot.input_tokens_total
     ));
     out.push_str(&format!(
-        "little_gate_tokens_total{{api_format=\"{}\",kind=\"output\"}} {}\n",
+        "faro_tokens_total{{api_format=\"{}\",kind=\"output\"}} {}\n",
         api_format, snapshot.output_tokens_total
     ));
     out.push_str(&format!(
-        "little_gate_tokens_total{{api_format=\"{}\",kind=\"cache_read\"}} {}\n",
+        "faro_tokens_total{{api_format=\"{}\",kind=\"cache_read\"}} {}\n",
         api_format, snapshot.cache_read_tokens_total
     ));
     out.push_str(&format!(
-        "little_gate_tokens_total{{api_format=\"{}\",kind=\"cache_write\"}} {}\n",
+        "faro_tokens_total{{api_format=\"{}\",kind=\"cache_write\"}} {}\n",
         api_format, snapshot.cache_write_tokens_total
     ));
     out.push_str(&format!(
-        "little_gate_tokens_total{{api_format=\"{}\",kind=\"reasoning\"}} {}\n",
+        "faro_tokens_total{{api_format=\"{}\",kind=\"reasoning\"}} {}\n",
         api_format, snapshot.reasoning_tokens_total
     ));
 
-    out.push_str("# HELP little_gate_pricing_requests_total Completed requests by pricing coverage status.\n");
-    out.push_str("# TYPE little_gate_pricing_requests_total counter\n");
+    out.push_str(
+        "# HELP faro_pricing_requests_total Completed requests by pricing coverage status.\n",
+    );
+    out.push_str("# TYPE faro_pricing_requests_total counter\n");
     out.push_str(&format!(
-        "little_gate_pricing_requests_total{{api_format=\"{}\",status=\"priced\"}} {}\n",
+        "faro_pricing_requests_total{{api_format=\"{}\",status=\"priced\"}} {}\n",
         api_format, snapshot.pricing_priced_total
     ));
     out.push_str(&format!(
-        "little_gate_pricing_requests_total{{api_format=\"{}\",status=\"unpriced\"}} {}\n",
+        "faro_pricing_requests_total{{api_format=\"{}\",status=\"unpriced\"}} {}\n",
         api_format, snapshot.pricing_unpriced_total
     ));
     out.push_str(&format!(
-        "little_gate_pricing_requests_total{{api_format=\"{}\",status=\"usage_missing\"}} {}\n",
+        "faro_pricing_requests_total{{api_format=\"{}\",status=\"usage_missing\"}} {}\n",
         api_format, snapshot.pricing_usage_missing_total
     ));
 
-    out.push_str("# HELP little_gate_cost_usd_total Aggregated request cost in USD by API format and direction.\n");
-    out.push_str("# TYPE little_gate_cost_usd_total counter\n");
+    out.push_str(
+        "# HELP faro_cost_usd_total Aggregated request cost in USD by API format and direction.\n",
+    );
+    out.push_str("# TYPE faro_cost_usd_total counter\n");
     out.push_str(&format!(
-        "little_gate_cost_usd_total{{api_format=\"{}\",kind=\"in\"}} {:.6}\n",
+        "faro_cost_usd_total{{api_format=\"{}\",kind=\"in\"}} {:.6}\n",
         api_format,
         micro_units_to_usd(snapshot.cost_in_micro_usd_total)
     ));
     out.push_str(&format!(
-        "little_gate_cost_usd_total{{api_format=\"{}\",kind=\"out\"}} {:.6}\n",
+        "faro_cost_usd_total{{api_format=\"{}\",kind=\"out\"}} {:.6}\n",
         api_format,
         micro_units_to_usd(snapshot.cost_out_micro_usd_total)
     ));
     out.push_str(&format!(
-        "little_gate_cost_usd_total{{api_format=\"{}\",kind=\"total\"}} {:.6}\n",
+        "faro_cost_usd_total{{api_format=\"{}\",kind=\"total\"}} {:.6}\n",
         api_format,
         micro_units_to_usd(snapshot.cost_total_micro_usd_total)
     ));

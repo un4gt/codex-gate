@@ -44,6 +44,7 @@ pub struct Config {
     pub request_log_archive_dir: String,
     pub request_log_archive_compress: bool,
     pub static_dir: String,
+    pub outbound_proxy_url: Option<String>,
 }
 
 impl Config {
@@ -63,7 +64,18 @@ impl Config {
 
         let db_dsn = getenv_string("DB_DSN")
             .or_else(|| getenv_string("DATABASE_URL"))
-            .unwrap_or_else(|| "sqlite://./data/little_gate.sqlite".to_string());
+            .unwrap_or_else(|| {
+                let default_path = std::path::Path::new("./data/faro.sqlite");
+                let legacy_path = std::path::Path::new("./data/little_gate.sqlite");
+                if !default_path.exists() && legacy_path.exists() {
+                    log::info!(
+                        "using existing legacy database ./data/little_gate.sqlite (set DB_DSN explicitly to migrate to ./data/faro.sqlite)"
+                    );
+                    "sqlite://./data/little_gate.sqlite".to_string()
+                } else {
+                    "sqlite://./data/faro.sqlite".to_string()
+                }
+            });
 
         let db_max_connections = getenv_usize("DB_MAX_CONNECTIONS").unwrap_or(2) as u32;
 
@@ -188,6 +200,29 @@ impl Config {
         let request_log_archive_compress =
             getenv_bool("REQUEST_LOG_ARCHIVE_COMPRESS").unwrap_or(false);
         let static_dir = getenv_string("STATIC_DIR").unwrap_or_else(|| "./static".to_string());
+        let outbound_proxy_url = if let Some(raw) = getenv_string("OUTBOUND_PROXY_URL") {
+            match crate::upstream::validate_proxy_url(&raw)? {
+                Some(ref val) if val.eq_ignore_ascii_case("direct") => {
+                    return Err(
+                        "env OUTBOUND_PROXY_URL cannot be 'direct'; leave empty to disable"
+                            .to_string(),
+                    );
+                }
+                other => other,
+            }
+        } else {
+            ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+                .into_iter()
+                .find_map(getenv_string)
+                .and_then(|raw| match crate::upstream::validate_proxy_url(&raw) {
+                    Ok(Some(val)) if !val.eq_ignore_ascii_case("direct") => Some(val),
+                    Ok(_) => None,
+                    Err(err) => {
+                        log::warn!("ignoring invalid environment proxy URL: {err}");
+                        None
+                    }
+                })
+        };
 
         Ok(Self {
             listen_addr,
@@ -229,6 +264,7 @@ impl Config {
             request_log_archive_dir,
             request_log_archive_compress,
             static_dir,
+            outbound_proxy_url,
         })
     }
 }

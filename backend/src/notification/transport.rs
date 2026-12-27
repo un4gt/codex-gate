@@ -29,7 +29,7 @@ const MAX_WEBHOOK_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const MAX_CHAT_MESSAGE_CHARS: usize = 16_000;
 const MAX_DISCORD_MESSAGE_CHARS: usize = 2_000;
-const USER_AGENT_VALUE: &str = "little-gate-notifications/1";
+const USER_AGENT_VALUE: &str = "faro-notifications/1";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -221,7 +221,7 @@ impl NotificationSender for SmtpSender {
                 let pages = receipt_pages(event.receipt, en).await?;
                 let mut body = MultiPart::mixed().singlepart(SinglePart::plain(summary));
                 for (i, png) in pages.into_iter().enumerate() {
-                    let filename = format!("little-gate-{date}-{}.png", i + 1);
+                    let filename = format!("faro-{date}-{}.png", i + 1);
                     body = body.singlepart(Attachment::new(filename).body(
                         png,
                         ContentType::parse("image/png").map_err(|e| {
@@ -246,7 +246,7 @@ impl NotificationSender for SmtpSender {
             .map_err(|error| DeliveryError::permanent("invalid_from_email", error))?;
         let mut builder = Message::builder()
             .from(from)
-            .message_id(Some(format!("{}@little-gate.local", context.delivery_id)))
+            .message_id(Some(format!("{}@faro.local", context.delivery_id)))
             .subject(subject);
         for recipient in &config.recipients {
             let mailbox = recipient.parse::<Mailbox>().map_err(|error| {
@@ -340,13 +340,13 @@ impl NotificationSender for WebhookSender {
         let mut builder = Request::post(uri)
             .header(CONTENT_TYPE, "application/json")
             .header(USER_AGENT, USER_AGENT_VALUE)
-            .header("x-little-gate-event", context.event_type)
-            .header("x-little-gate-delivery", context.delivery_id)
-            .header("x-little-gate-timestamp", &timestamp)
+            .header("x-faro-event", context.event_type)
+            .header("x-faro-delivery", context.delivery_id)
+            .header("x-faro-timestamp", &timestamp)
             .header("idempotency-key", context.delivery_id);
         if !config.signing_secret.is_empty() {
             let signature = sign_webhook(&config.signing_secret, &timestamp, &request_body)?;
-            builder = builder.header("x-little-gate-signature", format!("v1={signature}"));
+            builder = builder.header("x-faro-signature", format!("v1={signature}"));
         }
         for header in &config.headers {
             let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|error| {
@@ -681,7 +681,7 @@ fn render_email(payload: &NotificationPayload) -> Result<RenderedEmail, String> 
         })
         .map_err(|error| error.to_string())?;
     Ok(RenderedEmail {
-        subject: format!("[little-gate] {}", presentation::title(payload)),
+        subject: format!("[Faro] {}", presentation::title(payload)),
         html,
         text,
     })
@@ -763,6 +763,10 @@ fn validate_custom_header(name: &str, value: &str) -> Result<(), NotificationErr
         "connection",
         "transfer-encoding",
         "upgrade",
+        "x-faro-event",
+        "x-faro-delivery",
+        "x-faro-timestamp",
+        "x-faro-signature",
         "x-little-gate-event",
         "x-little-gate-delivery",
         "x-little-gate-timestamp",

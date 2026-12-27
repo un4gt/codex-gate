@@ -35,6 +35,13 @@ pub struct UpstreamSnapshot {
 }
 
 impl UpstreamSnapshot {
+    pub fn cost_multipliers(&self) -> HashMap<i64, rust_decimal::Decimal> {
+        self.providers
+            .iter()
+            .filter_map(|provider| provider.cost_multiplier.map(|rate| (provider.id, rate)))
+            .collect()
+    }
+
     pub fn find_price(&self, provider_id: i64, model_name: &str) -> Option<PriceVersion> {
         self.provider_prices_by_model
             .get(&provider_id)
@@ -73,8 +80,10 @@ impl UpstreamSnapshot {
             upstream_models.insert(target.upstream_model.clone());
         }
 
-        if let Some(policy) = self.route_policies.get(requested_model)
-            && policy.model_name != "*"
+        if let Some(policy) = crate::db::upstream_config::resolve_matching_policy(
+            &self.route_policies,
+            requested_model,
+        ) && policy.model_name != "*"
             && policy.enabled
         {
             for target in policy
@@ -185,6 +194,7 @@ impl UpstreamSnapshot {
 
         for policy in self.route_policies.values() {
             if policy.model_name == "*"
+                || policy.is_pattern()
                 || !policy.enabled
                 || !self.is_model_globally_enabled(&policy.model_name)
             {
@@ -521,11 +531,16 @@ impl UpstreamCache {
             provider_prices_by_model,
             global_prices_by_model,
         };
-        let options = db.request_options().await.map_err(|e| e.to_string())?;
+        let options = db
+            .request_options(master_key)
+            .await
+            .map_err(|e| e.to_string())?;
         for provider in &mut snapshot.providers {
-            if let Some((timeout, failover)) = options.get(&provider.id) {
-                provider.request_timeout_ms = *timeout;
-                provider.endpoint_failover = *failover;
+            if let Some(opt) = options.get(&provider.id) {
+                provider.request_timeout_ms = opt.timeout_ms;
+                provider.endpoint_failover = opt.endpoint_failover;
+                provider.proxy_url = opt.proxy_url.clone();
+                provider.cost_multiplier = opt.cost_multiplier;
             }
         }
         snapshot.rebuild_model_registry_ids();
@@ -585,6 +600,8 @@ mod tests {
         UpstreamProvider {
             request_timeout_ms: None,
             endpoint_failover: true,
+            proxy_url: None,
+            cost_multiplier: None,
             id,
             name: format!("provider-{id}"),
             provider_type: "openai_compatible".to_string(),
@@ -831,6 +848,7 @@ mod tests {
                 mode: "ordered".to_string(),
                 sticky: true,
                 failover: true,
+                model_fallback: false,
                 targets: vec![RouteTarget {
                     provider_id: 7,
                     upstream_model: Some("upstream-model".to_string()),

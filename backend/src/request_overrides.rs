@@ -112,6 +112,7 @@ pub enum RequestOverrideScope {
     ChatCompletions,
     Responses,
     Messages,
+    Gemini,
 }
 
 impl RequestOverrideScope {
@@ -121,6 +122,7 @@ impl RequestOverrideScope {
             Self::ChatCompletions => target == RequestOverrideTarget::ChatCompletions,
             Self::Responses => target == RequestOverrideTarget::Responses,
             Self::Messages => target == RequestOverrideTarget::Messages,
+            Self::Gemini => target == RequestOverrideTarget::Gemini,
         }
     }
 }
@@ -139,6 +141,7 @@ pub enum RequestOverrideTarget {
     ChatCompletions,
     Responses,
     Messages,
+    Gemini,
 }
 
 impl From<ApiFormat> for RequestOverrideTarget {
@@ -147,6 +150,7 @@ impl From<ApiFormat> for RequestOverrideTarget {
             ApiFormat::ChatCompletions => Self::ChatCompletions,
             ApiFormat::Responses => Self::Responses,
             ApiFormat::AnthropicMessages => Self::Messages,
+            ApiFormat::Gemini => Self::Gemini,
         }
     }
 }
@@ -157,6 +161,7 @@ fn target_specific_scope(target: RequestOverrideTarget) -> Option<RequestOverrid
         RequestOverrideTarget::ChatCompletions => Some(RequestOverrideScope::ChatCompletions),
         RequestOverrideTarget::Responses => Some(RequestOverrideScope::Responses),
         RequestOverrideTarget::Messages => Some(RequestOverrideScope::Messages),
+        RequestOverrideTarget::Gemini => Some(RequestOverrideScope::Gemini),
     }
 }
 

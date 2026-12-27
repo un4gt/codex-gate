@@ -165,7 +165,7 @@ def main():
     mock = ThreadingHTTPServer(('127.0.0.1', 0), UpstreamMock)
     mock.daemon_threads = True
     threading.Thread(target=mock.serve_forever, daemon=True).start()
-    with tempfile.TemporaryDirectory(prefix='little-gate-upstream-config-') as directory:
+    with tempfile.TemporaryDirectory(prefix='faro-upstream-config-') as directory:
         port = free_port()
         db = Path(directory) / 'gateway.sqlite'
         env = os.environ | {'ADMIN_TOKEN': ADMIN, 'MASTER_KEY': ADMIN, 'PRICE_SYNC_ENABLED': 'false', 'DB_DSN': os.environ.get('UPSTREAM_TEST_DSN', f'sqlite://{db}'), 'LISTEN_ADDR': f'127.0.0.1:{port}', 'REQUEST_LOG_ARCHIVE_ENABLED': 'false'}

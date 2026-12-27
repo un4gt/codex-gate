@@ -8,7 +8,7 @@ import urllib.request
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Failover baseline runner for little-gate.')
+    parser = argparse.ArgumentParser(description='Failover baseline runner for Faro.')
     parser.add_argument('--base-url', required=True)
     parser.add_argument('--admin-token', required=True)
     parser.add_argument('--scenario', choices=['endpoint', 'key', 'provider'], required=True)
@@ -235,11 +235,11 @@ def main():
         'client_api_key_id': client_key['id'],
         'proxy_response': response,
         'metrics_delta': {
-            'upstream_attempts_total': metrics_delta(metrics_before, metrics_after, 'little_gate_upstream_attempts_total'),
-            'failovers_endpoint_total': metrics_delta(metrics_before, metrics_after, 'little_gate_failovers_total{scope="endpoint"}'),
-            'failovers_key_total': metrics_delta(metrics_before, metrics_after, 'little_gate_failovers_total{scope="key"}'),
-            'chat_ok_total': metrics_delta(metrics_before, metrics_after, 'little_gate_requests_total{api_format="chat_completions",result="ok"}'),
-            'chat_error_total': metrics_delta(metrics_before, metrics_after, 'little_gate_requests_total{api_format="chat_completions",result="error"}'),
+            'upstream_attempts_total': metrics_delta(metrics_before, metrics_after, 'faro_upstream_attempts_total'),
+            'failovers_endpoint_total': metrics_delta(metrics_before, metrics_after, 'faro_failovers_total{scope="endpoint"}'),
+            'failovers_key_total': metrics_delta(metrics_before, metrics_after, 'faro_failovers_total{scope="key"}'),
+            'chat_ok_total': metrics_delta(metrics_before, metrics_after, 'faro_requests_total{api_format="chat_completions",result="ok"}'),
+            'chat_error_total': metrics_delta(metrics_before, metrics_after, 'faro_requests_total{api_format="chat_completions",result="error"}'),
         },
         'provider_health': [
             {

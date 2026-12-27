@@ -26,12 +26,13 @@ use crate::upstream_url;
 use crate::util;
 use tokio::time as tokio_time;
 
-const ALLOWED_PROVIDER_TYPES: [&str; 5] = [
+const ALLOWED_PROVIDER_TYPES: [&str; 6] = [
     "openai",
     "openai_compatible",
     "openai_codex_oauth",
     "openai_compatible_responses",
     "anthropic",
+    "gemini",
 ];
 const BETA_FEATURE_RESPONSES_HTTP_TO_WS: &str = "responses-http-to-ws";
 
@@ -108,12 +109,17 @@ where
 
 fn build_info() -> Value {
     serde_json::json!({
-        "version": option_env!("LITTLE_GATE_VERSION").unwrap_or(concat!("v", env!("CARGO_PKG_VERSION"))),
-        "commit": option_env!("LITTLE_GATE_COMMIT").unwrap_or("unknown"),
+        "version": option_env!("FARO_VERSION")
+            .or(option_env!("LITTLE_GATE_VERSION"))
+            .unwrap_or(concat!("v", env!("CARGO_PKG_VERSION"))),
+        "commit": option_env!("FARO_COMMIT")
+            .or(option_env!("LITTLE_GATE_COMMIT"))
+            .unwrap_or("unknown"),
     })
 }
 
 fn stats_window(period: &str, now_ms: i64) -> Option<(i64, i64)> {
+    use chrono::Datelike;
     match period {
         "today" => {
             let today = ((now_ms + ASIA_SHANGHAI_OFFSET_MS) / MILLIS_PER_DAY) * MILLIS_PER_DAY
@@ -124,8 +130,71 @@ fn stats_window(period: &str, now_ms: i64) -> Option<(i64, i64)> {
         "24h" => Some((now_ms.saturating_sub(24 * MILLIS_PER_HOUR), now_ms)),
         "week" | "7d" => Some((now_ms.saturating_sub(7 * MILLIS_PER_DAY), now_ms)),
         "month" | "30d" => Some((now_ms.saturating_sub(30 * MILLIS_PER_DAY), now_ms)),
+        "this_month" => {
+            let dt = chrono::DateTime::from_timestamp_millis(now_ms)?
+                .with_timezone(&chrono_tz::Asia::Shanghai);
+            let first_day = chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)?;
+            let start = first_day
+                .and_hms_opt(0, 0, 0)?
+                .and_local_timezone(chrono_tz::Asia::Shanghai)
+                .earliest()?;
+            Some((start.timestamp_millis(), now_ms))
+        }
         _ => None,
     }
+}
+
+fn resolve_stats_overview_window(
+    query: Option<&str>,
+    period: &str,
+    now_ms: i64,
+) -> Result<(i64, i64), &'static str> {
+    if period == "custom" {
+        if let (Some(start_raw), Some(end_raw)) = (
+            query_string(query, "start_date"),
+            query_string(query, "end_date"),
+        ) {
+            let start_date = chrono::NaiveDate::parse_from_str(start_raw.trim(), "%Y-%m-%d")
+                .map_err(|_| "invalid start_date (expected YYYY-MM-DD)")?;
+            let end_date = chrono::NaiveDate::parse_from_str(end_raw.trim(), "%Y-%m-%d")
+                .map_err(|_| "invalid end_date (expected YYYY-MM-DD)")?;
+            if start_date > end_date {
+                return Err("start_date must be <= end_date");
+            }
+            if (end_date - start_date).num_days() > 366 {
+                return Err("custom date range must be at most 366 days");
+            }
+            let from_ms = start_date
+                .and_hms_opt(0, 0, 0)
+                .and_then(|dt| dt.and_local_timezone(chrono_tz::Asia::Shanghai).earliest())
+                .ok_or("invalid start_date")?
+                .timestamp_millis();
+            let end_next = end_date
+                .succ_opt()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .and_then(|dt| dt.and_local_timezone(chrono_tz::Asia::Shanghai).earliest())
+                .ok_or("invalid end_date")?
+                .timestamp_millis();
+            let mut to_ms = end_next.saturating_sub(1);
+            if from_ms <= now_ms && to_ms > now_ms {
+                to_ms = now_ms;
+            }
+            return Ok((from_ms, to_ms));
+        }
+        if let (Some(from_ms), Some(to_ms)) =
+            (query_i64(query, "from_ms"), query_i64(query, "to_ms"))
+        {
+            if from_ms > to_ms {
+                return Err("from_ms must be <= to_ms");
+            }
+            if to_ms.saturating_sub(from_ms) > 366 * MILLIS_PER_DAY {
+                return Err("custom time range must be at most 366 days");
+            }
+            return Ok((from_ms, to_ms));
+        }
+        return Err("custom period requires start_date/end_date or from_ms/to_ms");
+    }
+    stats_window(period, now_ms).ok_or("invalid period")
 }
 
 pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpResponse {
@@ -181,6 +250,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
     }
     match (method, path) {
         (Method::GET, "/api/v1/ping") => return http::text(StatusCode::OK, "pong\n"),
+        (Method::POST, "/api/v1/cli-auth/approve") => {
+            return crate::cli_auth::handle_approve(req, state).await;
+        }
 
         (Method::GET, "/api/v1/api-keys") => return list_api_keys(req, state).await,
         (Method::POST, "/api/v1/api-keys") => return create_api_key(req, state).await,
@@ -206,6 +278,12 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
         (Method::GET, "/api/v1/prices") => return list_prices(req, state).await,
         (Method::POST, "/api/v1/prices") => return create_price(req, state).await,
         (Method::GET, "/api/v1/system/config") => return system_config(req, state).await,
+        (Method::GET, "/api/v1/config/backup") => {
+            return crate::config_backup::export_backup(req, state).await;
+        }
+        (Method::POST, "/api/v1/config/restore") => {
+            return crate::config_backup::restore_backup(req, state).await;
+        }
         (Method::GET, "/api/v1/runtime-settings") => return runtime_settings(req, state).await,
         (Method::PATCH, "/api/v1/runtime-settings") => {
             return patch_runtime_setting(req, state).await;
@@ -248,6 +326,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
         if req.method() == Method::POST && path.ends_with("/codex-oauth/sessions") {
             return start_codex_oauth_session(req, state).await;
         }
+        if req.method() == Method::POST && path.ends_with("/test") {
+            return test_upstream_model(req, state).await;
+        }
         if req.method() == Method::POST && path.ends_with("/circuit/reset") {
             return reset_provider_circuit(req, state).await;
         }
@@ -270,6 +351,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
         }
         if req.method() == Method::GET && path.ends_with("/keys") {
             return list_provider_keys(req, state).await;
+        }
+        if req.method() == Method::POST && path.ends_with("/keys/batch") {
+            return batch_create_provider_keys(req, state).await;
         }
         if req.method() == Method::POST && path.ends_with("/keys") {
             return create_provider_key(req, state).await;
@@ -307,6 +391,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
         }
     }
     if path.starts_with("/api/v1/keys/") {
+        if req.method() == Method::POST && path.ends_with("/test") {
+            return test_upstream_key(req, state).await;
+        }
         if req.method() == Method::POST && path.ends_with("/codex-oauth/quota/refresh") {
             return refresh_codex_oauth_quota(req, state).await;
         }
@@ -642,6 +729,7 @@ async fn list_all_provider_models(_req: Request<Incoming>, state: SharedState) -
                 "openai_codex_oauth" => &["responses"],
                 "openai_compatible_responses" => &["responses"],
                 "anthropic" => &["messages"],
+                "gemini" => &["gemini"],
                 _ => &[],
             };
             Some(serde_json::json!({
@@ -671,84 +759,127 @@ async fn fetch_upstream_model_ids(
     key_secret: &str,
     provider: &UpstreamProvider,
 ) -> Result<Vec<String>, Box<HttpResponse>> {
-    let uri = upstream_url::build_upstream_uri(base_url, "/models")
-        .map_err(|error| Box::new(http::json_error(StatusCode::BAD_REQUEST, error)))?;
     let is_anthropic = provider.provider_type == "anthropic";
-    let mut builder = Request::builder().method(Method::GET).uri(uri);
-    if is_anthropic {
-        builder = builder.header("anthropic-version", crate::anthropic::VERSION);
-    } else {
-        builder = builder.header("Authorization", format!("Bearer {key_secret}"));
-    }
-    let mut upstream_req = builder.body(Full::new(Bytes::new())).map_err(|error| {
-        Box::new(http::json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        ))
-    })?;
-    if is_anthropic {
-        crate::anthropic::apply_upstream_auth(upstream_req.headers_mut(), key_secret);
-    }
-    provider
-        .request_overrides
-        .apply_headers_for_target(
-            upstream_req.headers_mut(),
-            RequestOverrideTarget::Models,
-            &RequestOverrideContext::new(),
-        )
-        .map_err(|error| {
+    let is_gemini = provider.provider_type == crate::gemini::PROVIDER_TYPE;
+    let max_pages = if is_gemini { 5 } else { 1 };
+    let mut page_token: Option<String> = None;
+    let mut models = Vec::new();
+
+    for _ in 0..max_pages {
+        let endpoint = match page_token.as_deref() {
+            Some(token) => format!("/models?pageToken={}", encode_query_component(token)),
+            None => "/models".to_string(),
+        };
+        let uri = if is_gemini {
+            upstream_url::build_upstream_uri_with_default_base(
+                base_url,
+                &endpoint,
+                crate::gemini::DEFAULT_BASE_PATH,
+            )
+        } else {
+            upstream_url::build_upstream_uri(base_url, &endpoint)
+        }
+        .map_err(|error| Box::new(http::json_error(StatusCode::BAD_REQUEST, error)))?;
+
+        let mut builder = Request::builder().method(Method::GET).uri(uri);
+        if is_anthropic {
+            builder = builder.header("anthropic-version", crate::anthropic::VERSION);
+        } else if !is_gemini {
+            builder = builder.header("Authorization", format!("Bearer {key_secret}"));
+        }
+        let mut upstream_req = builder.body(Full::new(Bytes::new())).map_err(|error| {
             Box::new(http::json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to apply provider request header overrides: {error}"),
+                error.to_string(),
             ))
         })?;
-
-    let response = match tokio_time::timeout(
-        state.config.upstream_request_timeout,
-        state.upstream.request(upstream_req),
-    )
-    .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => {
-            return Err(Box::new(http::json_error(
-                StatusCode::BAD_GATEWAY,
-                error.to_string(),
-            )));
+        if is_anthropic {
+            crate::anthropic::apply_upstream_auth(upstream_req.headers_mut(), key_secret);
+        } else if is_gemini {
+            crate::gemini::apply_upstream_auth(upstream_req.headers_mut(), key_secret);
         }
-        Err(_) => {
-            return Err(Box::new(http::json_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("timeout after {:?}", state.config.upstream_request_timeout),
-            )));
-        }
-    };
+        provider
+            .request_overrides
+            .apply_headers_for_target(
+                upstream_req.headers_mut(),
+                RequestOverrideTarget::Models,
+                &RequestOverrideContext::new(),
+            )
+            .map_err(|error| {
+                Box::new(http::json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to apply provider request header overrides: {error}"),
+                ))
+            })?;
 
-    if response.status() != StatusCode::OK {
-        return Err(Box::new(passthrough_upstream_response(response)));
-    }
-    let body_bytes = Limited::new(response.into_body(), ADMIN_UPSTREAM_MODELS_BODY_MAX_BYTES)
-        .collect()
+        let global_proxy = state.runtime_settings.outbound_proxy_url();
+        let effective_proxy = crate::upstream::resolve_effective_proxy(
+            provider.proxy_url.as_deref(),
+            global_proxy.as_deref(),
+        );
+        let response = match tokio_time::timeout(
+            state.config.upstream_request_timeout,
+            state
+                .upstream
+                .request_with_proxy(upstream_req, effective_proxy),
+        )
         .await
-        .map_err(|error| Box::new(http::json_error(StatusCode::BAD_GATEWAY, error.to_string())))?
-        .to_bytes();
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                return Err(Box::new(http::json_error(StatusCode::BAD_GATEWAY, error)));
+            }
+            Err(_) => {
+                return Err(Box::new(http::json_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("timeout after {:?}", state.config.upstream_request_timeout),
+                )));
+            }
+        };
 
-    let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|error| {
-        Box::new(http::json_error(
-            StatusCode::BAD_GATEWAY,
-            format!("invalid json: {error}"),
-        ))
-    })?;
-    let mut models = [parsed.get("data"), parsed.get("models")]
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_array)
-        .flat_map(|items| items.iter())
-        .filter_map(|item| item.get("id").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+        if response.status() != StatusCode::OK {
+            return Err(Box::new(passthrough_upstream_response(response)));
+        }
+        let body_bytes = Limited::new(response.into_body(), ADMIN_UPSTREAM_MODELS_BODY_MAX_BYTES)
+            .collect()
+            .await
+            .map_err(|error| {
+                Box::new(http::json_error(StatusCode::BAD_GATEWAY, error.to_string()))
+            })?
+            .to_bytes();
+
+        let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|error| {
+            Box::new(http::json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("invalid json: {error}"),
+            ))
+        })?;
+        if is_gemini {
+            models.extend(crate::gemini::extract_model_ids(&parsed));
+            page_token = parsed
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            if page_token.is_none() {
+                break;
+            }
+        } else {
+            models.extend(
+                [parsed.get("data"), parsed.get("models")]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_array)
+                    .flat_map(|items| items.iter())
+                    .filter_map(|item| item.get("id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string),
+            );
+            break;
+        }
+    }
     models.sort();
     models.dedup();
 
@@ -761,6 +892,18 @@ async fn fetch_upstream_model_ids(
     Ok(models)
 }
 
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn passthrough_upstream_response<B>(response: Response<B>) -> HttpResponse
 where
     B: Body<Data = Bytes> + Send + Sync + 'static,
@@ -769,7 +912,7 @@ where
     let (mut parts, body) = response.into_parts();
     crate::proxy::sanitize_hop_headers(&mut parts.headers);
     parts.headers.insert(
-        HeaderName::from_static("x-little-gate-upstream-error"),
+        HeaderName::from_static("x-faro-upstream-error"),
         hyper::header::HeaderValue::from_static("1"),
     );
     parts.headers.remove(SET_COOKIE);
@@ -1949,6 +2092,7 @@ struct CreateApiKeyReq {
     name: String,
     enabled: Option<bool>,
     usage_limit: Option<crate::api_key_usage::ApiKeyLimit>,
+    policy_limits: Option<crate::api_key_usage::ApiKeyPolicyLimits>,
     #[serde(alias = "expiresAtMs")]
     expires_at_ms: Option<i64>,
     #[serde(alias = "logEnabled")]
@@ -1959,16 +2103,181 @@ struct CreateApiKeyReq {
 }
 
 async fn list_api_keys(_req: Request<Incoming>, state: SharedState) -> HttpResponse {
-    match tokio::try_join!(state.db.list_api_keys(), state.db.list_api_key_usage()) {
-        Ok((items, usage)) => http::json(
+    let now_ms = util::now_ms();
+    match tokio::try_join!(
+        state.db.list_api_keys(),
+        state.db.list_api_key_usage(),
+        state.db.list_all_api_key_window_spend(now_ms),
+    ) {
+        Ok((items, usage, window_spend)) => http::json(
             StatusCode::OK,
             &items
                 .iter()
-                .map(|key| api_key_to_json(key, usage.get(&key.id).copied().unwrap_or_default()))
+                .map(|key| {
+                    api_key_to_json(
+                        key,
+                        usage.get(&key.id).copied().unwrap_or_default(),
+                        window_spend.get(&key.id).copied().unwrap_or_default(),
+                    )
+                })
                 .collect::<Vec<_>>(),
         ),
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+pub(crate) struct MintApiKeyParams {
+    pub name: String,
+    pub enabled: bool,
+    pub expires_at_ms: Option<i64>,
+    pub log_enabled: bool,
+    pub usage_limit: Option<crate::api_key_usage::ApiKeyLimit>,
+    pub policy_limits: Option<crate::api_key_usage::ApiKeyPolicyLimits>,
+    pub provider_group_ids: Option<Vec<i64>>,
+    pub allowed_provider_ids: Option<Vec<i64>>,
+}
+
+pub(crate) struct MintedApiKey {
+    pub id: i64,
+    pub api_key: String,
+    pub name: String,
+    pub enabled: bool,
+    pub expires_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub usage_limit: Option<crate::api_key_usage::ApiKeyLimit>,
+    pub log_enabled: bool,
+    pub provider_groups: Vec<Value>,
+}
+
+pub(crate) async fn mint_api_key(
+    state: &SharedState,
+    params: MintApiKeyParams,
+) -> Result<MintedApiKey, Box<HttpResponse>> {
+    let trimmed_name = params.name.trim().to_string();
+    if trimmed_name.is_empty() {
+        return Err(Box::new(http::json_error(
+            StatusCode::BAD_REQUEST,
+            "name is empty",
+        )));
+    }
+    if params.usage_limit.is_some_and(|limit| !limit.is_positive()) {
+        return Err(Box::new(http::json_error(
+            StatusCode::BAD_REQUEST,
+            "usage limit must be greater than zero",
+        )));
+    }
+    if let Some(policy) = params.policy_limits
+        && let Err(message) = policy.validate()
+    {
+        return Err(Box::new(http::json_error(StatusCode::BAD_REQUEST, message)));
+    }
+    if params.allowed_provider_ids.is_some() && params.provider_group_ids.is_some() {
+        return Err(Box::new(http::json_error(
+            StatusCode::CONFLICT,
+            "choose direct upstream authorization or legacy groups",
+        )));
+    }
+    if let Some(ids) = params.allowed_provider_ids.as_deref() {
+        validate_allowed_upstreams(state, ids).await?;
+    }
+    let available_groups = state.db.list_provider_groups().await.map_err(|error| {
+        Box::new(http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        ))
+    })?;
+    let provider_group_ids = match params.provider_group_ids {
+        Some(value) => value,
+        None => match default_provider_group_id(&available_groups) {
+            Some(group_id) => vec![group_id],
+            None => {
+                return Err(Box::new(http::json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "default provider group is missing",
+                )));
+            }
+        },
+    };
+    if let Err(message) = validate_provider_group_ids(&provider_group_ids, &available_groups) {
+        return Err(Box::new(http::json_error(StatusCode::BAD_REQUEST, message)));
+    }
+
+    // Generate plaintext key, store only hash.
+    let api_key_plaintext = generate_api_key_plaintext();
+    let key_hash = crate::crypto::hash_api_key(&state.config.master_key, &api_key_plaintext);
+
+    let now_ms = util::now_ms();
+    let id = state
+        .db
+        .insert_api_key(
+            &key_hash,
+            &crate::db::ApiKeySettings {
+                name: &trimmed_name,
+                enabled: params.enabled,
+                expires_at_ms: params.expires_at_ms,
+                log_enabled: params.log_enabled,
+                usage_limit: Some(params.usage_limit),
+            },
+            now_ms,
+        )
+        .await
+        .map_err(|e| {
+            Box::new(http::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            ))
+        })?;
+
+    if let Err(error) = state
+        .db
+        .replace_api_key_provider_groups(id, &provider_group_ids, now_ms)
+        .await
+    {
+        let _ = state.db.delete_api_key(id).await;
+        return Err(Box::new(http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        )));
+    }
+
+    if let Some(ids) = params.allowed_provider_ids.as_deref()
+        && let Err(e) = state.db.replace_allowed_providers(id, ids).await
+    {
+        let _ = state.db.delete_api_key(id).await;
+        return Err(Box::new(http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        )));
+    }
+    if let Some(policy) = params.policy_limits
+        && !policy.is_empty()
+        && let Err(e) = state.db.save_api_key_policy(id, &policy).await
+    {
+        let _ = state.db.delete_api_key(id).await;
+        return Err(Box::new(http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        )));
+    }
+    state.caches.api_keys.invalidate_all();
+
+    let provider_groups = available_groups
+        .iter()
+        .filter(|group| provider_group_ids.contains(&group.id))
+        .map(|group| serde_json::json!({ "id": group.id, "name": group.name }))
+        .collect::<Vec<_>>();
+
+    Ok(MintedApiKey {
+        id,
+        api_key: api_key_plaintext,
+        name: trimmed_name,
+        enabled: params.enabled,
+        expires_at_ms: params.expires_at_ms,
+        created_at_ms: now_ms,
+        usage_limit: params.usage_limit,
+        log_enabled: params.log_enabled,
+        provider_groups,
+    })
 }
 
 async fn create_api_key(req: Request<Incoming>, state: SharedState) -> HttpResponse {
@@ -1979,106 +2288,35 @@ async fn create_api_key(req: Request<Incoming>, state: SharedState) -> HttpRespo
             Err(resp) => return *resp,
         };
 
-    if body.name.trim().is_empty() {
-        return http::json_error(StatusCode::BAD_REQUEST, "name is empty");
-    }
-    if body.usage_limit.is_some_and(|limit| !limit.is_positive()) {
-        return http::json_error(
-            StatusCode::BAD_REQUEST,
-            "usage limit must be greater than zero",
-        );
-    }
-
-    if body.allowed_provider_ids.is_some() && body.provider_group_ids.is_some() {
-        return http::json_error(
-            StatusCode::CONFLICT,
-            "choose direct upstream authorization or legacy groups",
-        );
-    }
-    if let Some(ids) = body.allowed_provider_ids.as_deref()
-        && let Err(e) = validate_allowed_upstreams(&state, ids).await
-    {
-        return *e;
-    }
-    let enabled = body.enabled.unwrap_or(true);
-    let log_enabled = body.log_enabled.unwrap_or(false);
-    let available_groups = match state.db.list_provider_groups().await {
-        Ok(value) => value,
-        Err(error) => {
-            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-        }
-    };
-    let provider_group_ids = match body.provider_group_ids {
-        Some(value) => value,
-        None => match default_provider_group_id(&available_groups) {
-            Some(group_id) => vec![group_id],
-            None => {
-                return http::json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "default provider group is missing",
-                );
-            }
+    let minted = match mint_api_key(
+        &state,
+        MintApiKeyParams {
+            name: body.name,
+            enabled: body.enabled.unwrap_or(true),
+            expires_at_ms: body.expires_at_ms,
+            log_enabled: body.log_enabled.unwrap_or(false),
+            usage_limit: body.usage_limit,
+            policy_limits: body.policy_limits,
+            provider_group_ids: body.provider_group_ids,
+            allowed_provider_ids: body.allowed_provider_ids,
         },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
-    if let Err(message) = validate_provider_group_ids(&provider_group_ids, &available_groups) {
-        return http::json_error(StatusCode::BAD_REQUEST, message);
-    }
-
-    // Generate plaintext key, store only hash.
-    let api_key_plaintext = generate_api_key_plaintext();
-    let key_hash = crate::crypto::hash_api_key(&state.config.master_key, &api_key_plaintext);
-
-    let now_ms = util::now_ms();
-    let id = match state
-        .db
-        .insert_api_key(
-            &key_hash,
-            &crate::db::ApiKeySettings {
-                name: body.name.trim(),
-                enabled,
-                expires_at_ms: body.expires_at_ms,
-                log_enabled,
-                usage_limit: Some(body.usage_limit),
-            },
-            now_ms,
-        )
-        .await
-    {
-        Ok(id) => id,
-        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-
-    if let Err(error) = state
-        .db
-        .replace_api_key_provider_groups(id, &provider_group_ids, now_ms)
-        .await
-    {
-        let _ = state.db.delete_api_key(id).await;
-        return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-    }
-
-    if let Some(ids) = body.allowed_provider_ids.as_deref()
-        && let Err(e) = state.db.replace_allowed_providers(id, ids).await
-    {
-        let _ = state.db.delete_api_key(id).await;
-        return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    state.caches.api_keys.invalidate_all();
 
     let resp = serde_json::json!({
-        "id": id,
-        "api_key": api_key_plaintext,
-        "name": body.name.trim(),
-        "enabled": enabled,
-        "expires_at_ms": body.expires_at_ms,
-        "created_at_ms": now_ms,
-        "usage_limit": body.usage_limit,
-        "log_enabled": log_enabled,
-        "provider_groups": available_groups
-            .iter()
-            .filter(|group| provider_group_ids.contains(&group.id))
-            .map(|group| serde_json::json!({ "id": group.id, "name": group.name }))
-            .collect::<Vec<_>>()
+        "id": minted.id,
+        "api_key": minted.api_key,
+        "name": minted.name,
+        "enabled": minted.enabled,
+        "expires_at_ms": minted.expires_at_ms,
+        "created_at_ms": minted.created_at_ms,
+        "usage_limit": minted.usage_limit,
+        "log_enabled": minted.log_enabled,
+        "provider_groups": minted.provider_groups
     });
     http::json(StatusCode::OK, &resp)
 }
@@ -2089,6 +2327,8 @@ struct PatchApiKeyReq {
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_option")]
     usage_limit: Option<Option<crate::api_key_usage::ApiKeyLimit>>,
+    #[serde(default, deserialize_with = "deserialize_present_option")]
+    policy_limits: Option<Option<crate::api_key_usage::ApiKeyPolicyLimits>>,
     #[serde(
         default,
         alias = "expiresAtMs",
@@ -2159,6 +2399,11 @@ async fn update_api_key(req: Request<Incoming>, state: SharedState) -> HttpRespo
             "usage limit must be greater than zero",
         );
     }
+    if let Some(Some(policy)) = patch.policy_limits
+        && let Err(message) = policy.validate()
+    {
+        return http::json_error(StatusCode::BAD_REQUEST, message);
+    }
     let new_enabled = patch.enabled.unwrap_or(current.enabled);
     let new_expires = patch.expires_at_ms.unwrap_or(current.expires_at_ms);
     let new_log_enabled = patch.log_enabled.unwrap_or(current.log_enabled);
@@ -2207,6 +2452,12 @@ async fn update_api_key(req: Request<Incoming>, state: SharedState) -> HttpRespo
     {
         return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    if let Some(policy_patch) = patch.policy_limits {
+        let next_policy = policy_patch.unwrap_or_default();
+        if let Err(e) = state.db.save_api_key_policy(id, &next_policy).await {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
     state.caches.api_keys.invalidate_all();
     http::json(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
@@ -2249,6 +2500,18 @@ struct CreateProviderReq {
     #[serde(default, deserialize_with = "deserialize_present_option")]
     request_timeout_ms: Option<Option<u64>>,
     endpoint_failover: Option<bool>,
+    #[serde(
+        default,
+        alias = "proxyUrl",
+        deserialize_with = "deserialize_present_option"
+    )]
+    proxy_url: Option<Option<String>>,
+    #[serde(
+        default,
+        alias = "costMultiplier",
+        deserialize_with = "deserialize_present_option"
+    )]
+    cost_multiplier: Option<Option<Value>>,
     #[serde(default)]
     endpoints: Vec<CreateEndpointReq>,
     #[serde(default)]
@@ -2358,6 +2621,60 @@ pub(super) fn provider_usage_value(
                 "total_tokens": 0,
             })
         })
+}
+
+pub(super) async fn upstream_key_usage_totals(
+    state: &SharedState,
+    provider_id: i64,
+) -> HashMap<i64, Value> {
+    match tokio_time::timeout(
+        std::time::Duration::from_secs(2),
+        state
+            .db
+            .aggregate_stats_upstream_key_usage_totals(provider_id),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.upstream_key_id,
+                    serde_json::json!({
+                        "request_success": row.request_success,
+                        "request_failed": row.request_failed,
+                        "request_count": row.request_success.saturating_add(row.request_failed),
+                        "total_tokens": row.total_tokens,
+                        "last_used_ms": row.last_bucket_ms,
+                    }),
+                )
+            })
+            .collect::<HashMap<_, _>>(),
+        Ok(Err(error)) => {
+            log::warn!(
+                "Failed to aggregate upstream key usage for provider {provider_id}: {error}"
+            );
+            HashMap::new()
+        }
+        Err(_) => {
+            log::warn!("Upstream key usage aggregation timed out for provider {provider_id}");
+            HashMap::new()
+        }
+    }
+}
+
+pub(super) fn mask_upstream_secret(secret: &str) -> String {
+    let chars: Vec<char> = secret.trim().chars().collect();
+    if chars.len() >= 10 {
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{prefix}••••{suffix}")
+    } else if chars.len() >= 6 {
+        let suffix: String = chars[chars.len() - 3..].iter().collect();
+        format!("••••{suffix}")
+    } else {
+        "••••".to_string()
+    }
 }
 
 pub(super) async fn provider_usage_totals(state: &SharedState) -> HashMap<i64, Value> {
@@ -2634,9 +2951,25 @@ async fn create_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
             weight: key.weight.unwrap_or(1),
         });
     }
+    let proxy_url = match body.proxy_url.flatten() {
+        Some(raw) => match crate::upstream::validate_proxy_url(&raw) {
+            Ok(value) => value,
+            Err(message) => return http::json_error(StatusCode::BAD_REQUEST, message),
+        },
+        None => None,
+    };
+    let cost_multiplier = match body.cost_multiplier.flatten() {
+        Some(raw) => match parse_cost_multiplier_value(&raw) {
+            Ok(value) => value,
+            Err(message) => return http::json_error(StatusCode::BAD_REQUEST, message),
+        },
+        None => None,
+    };
     let provider = crate::types::UpstreamProvider {
         request_timeout_ms: body.request_timeout_ms.flatten(),
         endpoint_failover: body.endpoint_failover.unwrap_or(true),
+        proxy_url,
+        cost_multiplier,
         id: 0,
         name: body.name.trim().into(),
         provider_type: body.provider_type.trim().into(),
@@ -2686,6 +3019,18 @@ struct PatchProviderReq {
     #[serde(default, deserialize_with = "deserialize_present_option")]
     request_timeout_ms: Option<Option<u64>>,
     endpoint_failover: Option<bool>,
+    #[serde(
+        default,
+        alias = "proxyUrl",
+        deserialize_with = "deserialize_present_option"
+    )]
+    proxy_url: Option<Option<String>>,
+    #[serde(
+        default,
+        alias = "costMultiplier",
+        deserialize_with = "deserialize_present_option"
+    )]
+    cost_multiplier: Option<Option<Value>>,
     name: Option<String>,
     #[serde(alias = "providerType")]
     provider_type: Option<String>,
@@ -2823,11 +3168,13 @@ async fn update_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
         }
         current.request_overrides = value;
     }
+    let mut key_strategy_changed = false;
     if let Some(v) = patch.key_selection_strategy {
         let value = v.trim();
         if !is_valid_key_selection_strategy(value) {
             return http::json_error(StatusCode::BAD_REQUEST, "invalid key_selection_strategy");
         }
+        key_strategy_changed = current.key_selection_strategy != value;
         current.key_selection_strategy = value.to_string();
     }
     if let Some(value) = patch.max_retries.map(|n| n + 1).or(patch.max_attempts) {
@@ -2881,6 +3228,9 @@ async fn update_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
     {
         return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    if key_strategy_changed {
+        state.affinity.purge_provider(provider_id);
+    }
     if let Some(assignments) = patch.groups {
         let rows = assignments
             .iter()
@@ -2906,19 +3256,56 @@ async fn update_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
     {
         return *e;
     }
-    if patch.request_timeout_ms.is_some() || patch.endpoint_failover.is_some() {
-        let options = match state.db.request_options().await {
+    if patch.request_timeout_ms.is_some()
+        || patch.endpoint_failover.is_some()
+        || patch.proxy_url.is_some()
+        || patch.cost_multiplier.is_some()
+    {
+        let options = match state.db.request_options(&state.config.master_key).await {
             Ok(v) => v,
             Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
-        let (timeout, failover) = options.get(&provider_id).copied().unwrap_or((None, true));
+        let mut next_opts = options.get(&provider_id).cloned().unwrap_or_default();
+        if let Some(timeout) = patch.request_timeout_ms {
+            next_opts.timeout_ms = timeout;
+        }
+        if let Some(failover) = patch.endpoint_failover {
+            next_opts.endpoint_failover = failover;
+        }
+        if let Some(proxy_patch) = patch.proxy_url {
+            next_opts.proxy_url = match proxy_patch {
+                None => None,
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if next_opts.proxy_url.as_deref().is_some_and(|existing| {
+                        crate::upstream::mask_proxy_url(existing) == trimmed
+                    }) {
+                        next_opts.proxy_url.clone()
+                    } else {
+                        match crate::upstream::validate_proxy_url(trimmed) {
+                            Ok(validated) => validated,
+                            Err(message) => {
+                                return http::json_error(StatusCode::BAD_REQUEST, message);
+                            }
+                        }
+                    }
+                }
+            };
+        }
+        if let Some(mult_patch) = patch.cost_multiplier {
+            next_opts.cost_multiplier = match mult_patch {
+                None => None,
+                Some(raw) => match parse_cost_multiplier_value(&raw) {
+                    Ok(value) => value,
+                    Err(message) => return http::json_error(StatusCode::BAD_REQUEST, message),
+                },
+            };
+        }
         if let Err(e) = state
             .db
-            .save_request_options(
-                provider_id,
-                patch.request_timeout_ms.unwrap_or(timeout),
-                patch.endpoint_failover.unwrap_or(failover),
-            )
+            .save_request_options(&state.config.master_key, provider_id, &next_opts)
             .await
         {
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -3262,9 +3649,29 @@ async fn test_endpoint(req: Request<Incoming>, state: SharedState) -> HttpRespon
         Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    let provider_proxy = state
+        .caches
+        .upstream
+        .get(&state.db, &state.config.master_key)
+        .await
+        .ok()
+        .and_then(|snap| {
+            snap.providers
+                .iter()
+                .find(|p| p.id == endpoint.provider_id)
+                .and_then(|p| p.proxy_url.clone())
+        });
+    let global_proxy = state.runtime_settings.outbound_proxy_url();
+    let effective_proxy = crate::upstream::resolve_effective_proxy(
+        provider_proxy.as_deref(),
+        global_proxy.as_deref(),
+    );
+
     match tokio_time::timeout(
         state.config.upstream_request_timeout,
-        state.upstream.request(upstream_req),
+        state
+            .upstream
+            .request_with_proxy(upstream_req, effective_proxy),
     )
     .await
     {
@@ -3325,13 +3732,40 @@ async fn test_endpoint(req: Request<Incoming>, state: SharedState) -> HttpRespon
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateKeyReq {
+    #[serde(default)]
     name: String,
     secret: String,
     enabled: Option<bool>,
     priority: Option<i32>,
     weight: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchKeyItemReq {
+    #[serde(default)]
+    name: Option<String>,
+    secret: String,
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchCreateKeysReq {
+    items: Vec<BatchKeyItemReq>,
+    #[serde(default)]
+    name_prefix: Option<String>,
+    #[serde(default = "default_true_bool")]
+    skip_duplicates: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TestKeyReq {
+    endpoint_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3520,25 +3954,33 @@ async fn list_provider_keys(req: Request<Incoming>, state: SharedState) -> HttpR
     let is_codex_oauth = providers.iter().any(|provider| {
         provider.id == provider_id && provider.provider_type == crate::codex_oauth::PROVIDER_TYPE
     });
+    let usage_by_key = upstream_key_usage_totals(&state, provider_id).await;
     {
         let now_ms = util::now_ms();
         let out = items
             .iter()
             .map(|key| {
+                let routing_key = snap
+                    .keys_by_provider
+                    .get(&provider_id)
+                    .and_then(|keys| keys.iter().find(|item| item.id == key.id));
+                let secret_masked = (!is_codex_oauth)
+                    .then(|| routing_key.map(|item| mask_upstream_secret(&item.secret)))
+                    .flatten();
                 let mut value = upstream_key_to_json(
                     key,
                     state.upstream_key_health.snapshot(key.id, now_ms),
                     state.quota.snapshot(key.id, now_ms),
                     is_codex_oauth,
                     codex_accounts.get(&key.id),
+                    secret_masked.as_deref(),
+                    usage_by_key.get(&key.id),
                 );
                 if let (Some(provider), Some(routing_key)) = (
                     snap.providers
                         .iter()
                         .find(|provider| provider.id == provider_id),
-                    snap.keys_by_provider
-                        .get(&provider_id)
-                        .and_then(|keys| keys.iter().find(|item| item.id == key.id)),
+                    routing_key,
                 ) {
                     value["routing_availability"] =
                         serde_json::json!(crate::routing_availability::account(
@@ -3557,6 +3999,22 @@ async fn list_provider_keys(req: Request<Incoming>, state: SharedState) -> HttpR
             })
             .collect::<Vec<_>>();
         http::json(StatusCode::OK, &out)
+    }
+}
+
+fn next_auto_key_name(
+    existing_names: &mut std::collections::HashSet<String>,
+    prefix: &str,
+    counter: &mut usize,
+) -> String {
+    let prefix = prefix.trim();
+    let base = if prefix.is_empty() { "Key" } else { prefix };
+    loop {
+        *counter += 1;
+        let candidate = format!("{base} {}", *counter);
+        if existing_names.insert(candidate.clone()) {
+            return candidate;
+        }
     }
 }
 
@@ -3585,9 +4043,29 @@ async fn create_provider_key(req: Request<Incoming>, state: SharedState) -> Http
             Ok(v) => v,
             Err(resp) => return *resp,
         };
-    if body.name.trim().is_empty() || body.secret.trim().is_empty() {
-        return http::json_error(StatusCode::BAD_REQUEST, "name/secret is empty");
+    if body.secret.trim().is_empty() {
+        return http::json_error(StatusCode::BAD_REQUEST, "secret is empty");
     }
+    let name = if body.name.trim().is_empty() {
+        let existing = match state
+            .db
+            .list_upstream_keys_meta_by_provider(provider_id)
+            .await
+        {
+            Ok(items) => items,
+            Err(error) => {
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+        };
+        let mut names = existing
+            .into_iter()
+            .map(|item| item.name)
+            .collect::<std::collections::HashSet<_>>();
+        let mut counter = names.len();
+        next_auto_key_name(&mut names, "Key", &mut counter)
+    } else {
+        body.name.trim().to_string()
+    };
     let enabled = body.enabled.unwrap_or(true);
     let priority = body.priority.unwrap_or(100);
     let weight = body.weight.unwrap_or(1);
@@ -3598,7 +4076,7 @@ async fn create_provider_key(req: Request<Incoming>, state: SharedState) -> Http
         .insert_upstream_key(
             &state.config.master_key,
             provider_id,
-            body.name.trim(),
+            &name,
             body.secret.trim(),
             enabled,
             priority,
@@ -3611,7 +4089,883 @@ async fn create_provider_key(req: Request<Incoming>, state: SharedState) -> Http
         Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     state.caches.upstream.invalidate();
-    http::json(StatusCode::OK, &serde_json::json!({ "id": id }))
+    http::json(
+        StatusCode::OK,
+        &serde_json::json!({ "id": id, "name": name }),
+    )
+}
+
+async fn batch_create_provider_keys(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    const MAX_BATCH_KEYS: usize = 200;
+    let path = req.uri().path();
+    let Some(provider_id) = parse_provider_id_with_suffix(path, "/keys/batch") else {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid provider id");
+    };
+    let providers = match state.db.list_upstream_providers().await {
+        Ok(providers) => providers,
+        Err(error) => {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    let Some(provider) = providers.iter().find(|provider| provider.id == provider_id) else {
+        return http::json_error(StatusCode::NOT_FOUND, "provider not found");
+    };
+    if provider.provider_type == crate::codex_oauth::PROVIDER_TYPE {
+        return http::json_error(
+            StatusCode::BAD_REQUEST,
+            "Codex OAuth credentials can only be added through device login",
+        );
+    }
+    let (_, body, _raw) =
+        match http::read_json_limited::<BatchCreateKeysReq>(req, state.config.max_request_bytes)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+    if body.items.is_empty() {
+        return http::json_error(StatusCode::BAD_REQUEST, "items is empty");
+    }
+    if body.items.len() > MAX_BATCH_KEYS {
+        return http::json_error(
+            StatusCode::BAD_REQUEST,
+            format!("too many keys in one batch (max {MAX_BATCH_KEYS})"),
+        );
+    }
+
+    let existing_keys = match state.db.list_upstream_keys(&state.config.master_key).await {
+        Ok(keys) => keys
+            .into_iter()
+            .filter(|k| k.provider_id == provider_id)
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    let mut existing_secrets = existing_keys
+        .iter()
+        .map(|k| k.secret.trim().to_string())
+        .collect::<std::collections::HashSet<_>>();
+    let mut existing_names = existing_keys
+        .iter()
+        .map(|k| k.name.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let next_priority_base = existing_keys
+        .iter()
+        .map(|k| k.priority)
+        .max()
+        .map_or(0, |max_p| max_p.saturating_add(10));
+    let prefix = body.name_prefix.as_deref().unwrap_or("Key");
+    let mut counter = existing_keys.len();
+
+    let mut prepared = Vec::new();
+    let mut skipped_duplicates = 0usize;
+    let mut skipped_empty = 0usize;
+    for item in body.items {
+        let secret = item.secret.trim().to_string();
+        if secret.is_empty() {
+            skipped_empty += 1;
+            continue;
+        }
+        if body.skip_duplicates && !existing_secrets.insert(secret.clone()) {
+            skipped_duplicates += 1;
+            continue;
+        }
+        let name = item
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                existing_names.insert(v.to_string());
+                v.to_string()
+            })
+            .unwrap_or_else(|| next_auto_key_name(&mut existing_names, prefix, &mut counter));
+        prepared.push((name, secret, item.enabled.unwrap_or(true)));
+    }
+    if prepared.is_empty() && skipped_duplicates == 0 {
+        return http::json_error(StatusCode::BAD_REQUEST, "no valid keys provided");
+    }
+
+    let now_ms = util::now_ms();
+    let mut created_ids = Vec::with_capacity(prepared.len());
+    for (idx, (name, secret, enabled)) in prepared.into_iter().enumerate() {
+        let priority = next_priority_base.saturating_add((idx as i32).saturating_mul(10));
+        match state
+            .db
+            .insert_upstream_key(
+                &state.config.master_key,
+                provider_id,
+                &name,
+                &secret,
+                enabled,
+                priority,
+                1,
+                now_ms,
+            )
+            .await
+        {
+            Ok(id) => created_ids.push(id),
+            Err(error) => {
+                if !created_ids.is_empty() {
+                    state.caches.upstream.invalidate();
+                }
+                return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+        }
+    }
+    if !created_ids.is_empty() {
+        state.caches.upstream.invalidate();
+    }
+    http::json(
+        StatusCode::OK,
+        &serde_json::json!({
+            "created_count": created_ids.len(),
+            "skipped_duplicates": skipped_duplicates,
+            "skipped_empty": skipped_empty,
+            "created_ids": created_ids,
+        }),
+    )
+}
+
+fn summarize_probe_error(body: &[u8]) -> Option<String> {
+    if let Ok(json) = serde_json::from_slice::<Value>(body)
+        && let Some(msg) = json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| json.get("message").and_then(Value::as_str))
+            .or_else(|| json.get("detail").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    {
+        return Some(msg.chars().take(240).collect());
+    }
+    let text = String::from_utf8_lossy(body).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.chars().take(240).collect())
+    }
+}
+
+fn count_models_in_probe_body(body: &[u8], is_gemini: bool) -> Option<usize> {
+    let json = serde_json::from_slice::<Value>(body).ok()?;
+    if is_gemini {
+        return json
+            .get("models")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .or_else(|| json.get("data").and_then(Value::as_array).map(Vec::len));
+    }
+    json.get("data")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .or_else(|| json.get("models").and_then(Value::as_array).map(Vec::len))
+}
+
+async fn test_upstream_key(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let path = req.uri().path().to_string();
+    let Some(key_id) = parse_provider_id_with_prefix_and_suffix(&path, "/api/v1/keys/", "/test")
+    else {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid key id");
+    };
+    let raw_body = match Limited::new(req.into_body(), state.config.max_request_bytes)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => return http::json_error(StatusCode::BAD_REQUEST, error.to_string()),
+    };
+    let test_req: TestKeyReq = if raw_body.is_empty() {
+        TestKeyReq::default()
+    } else {
+        match serde_json::from_slice(&raw_body) {
+            Ok(value) => value,
+            Err(error) => return http::json_error(StatusCode::BAD_REQUEST, error.to_string()),
+        }
+    };
+
+    let (keys, providers, endpoints) = match tokio::try_join!(
+        state.db.list_upstream_keys(&state.config.master_key),
+        state.db.list_upstream_providers(),
+        state.db.list_upstream_endpoints(),
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    let Some(key) = keys.into_iter().find(|item| item.id == key_id) else {
+        return http::json_error(StatusCode::NOT_FOUND, "key not found");
+    };
+    let Some(provider) = providers.into_iter().find(|p| p.id == key.provider_id) else {
+        return http::json_error(StatusCode::NOT_FOUND, "provider not found");
+    };
+    if provider.provider_type == crate::codex_oauth::PROVIDER_TYPE {
+        return http::json_error(
+            StatusCode::BAD_REQUEST,
+            "use Codex OAuth quota refresh for OAuth accounts",
+        );
+    }
+
+    let mut provider_endpoints = endpoints
+        .into_iter()
+        .filter(|e| e.provider_id == provider.id)
+        .collect::<Vec<_>>();
+    provider_endpoints.sort_by_key(|e| (!e.enabled, e.priority, e.id));
+    let endpoint = if let Some(requested_id) = test_req.endpoint_id {
+        match provider_endpoints
+            .into_iter()
+            .find(|e| e.id == requested_id)
+        {
+            Some(ep) => ep,
+            None => return http::json_error(StatusCode::BAD_REQUEST, "endpoint not found"),
+        }
+    } else {
+        match provider_endpoints.into_iter().next() {
+            Some(ep) => ep,
+            None => {
+                return http::json_error(
+                    StatusCode::BAD_REQUEST,
+                    "provider has no configured endpoint",
+                );
+            }
+        }
+    };
+
+    let is_anthropic = provider.provider_type == "anthropic";
+    let is_gemini = provider.provider_type == crate::gemini::PROVIDER_TYPE;
+    let uri = if is_gemini {
+        upstream_url::build_upstream_uri_with_default_base(
+            &endpoint.base_url,
+            "/models",
+            crate::gemini::DEFAULT_BASE_PATH,
+        )
+    } else {
+        upstream_url::build_upstream_uri(&endpoint.base_url, "/models")
+    };
+    let uri = match uri {
+        Ok(uri) => uri,
+        Err(error) => return http::json_error(StatusCode::BAD_REQUEST, error),
+    };
+
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    if is_anthropic {
+        builder = builder.header("anthropic-version", crate::anthropic::VERSION);
+    } else if !is_gemini {
+        builder = builder.header("Authorization", format!("Bearer {}", key.secret));
+    }
+    let mut upstream_req = match builder.body(Full::new(Bytes::new())) {
+        Ok(req) => req,
+        Err(error) => {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    if is_anthropic {
+        crate::anthropic::apply_upstream_auth(upstream_req.headers_mut(), &key.secret);
+    } else if is_gemini {
+        crate::gemini::apply_upstream_auth(upstream_req.headers_mut(), &key.secret);
+    }
+    if let Err(error) = provider.request_overrides.apply_headers_for_target(
+        upstream_req.headers_mut(),
+        RequestOverrideTarget::Models,
+        &RequestOverrideContext::new(),
+    ) {
+        return http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to apply provider request header overrides: {error}"),
+        );
+    }
+
+    let timeout = provider
+        .request_timeout_ms
+        .map(|ms| std::time::Duration::from_millis(ms.clamp(1_000, 15_000)))
+        .unwrap_or_else(|| {
+            state
+                .config
+                .upstream_request_timeout
+                .min(std::time::Duration::from_secs(15))
+        });
+    let global_proxy = state.runtime_settings.outbound_proxy_url();
+    let effective_proxy = crate::upstream::resolve_effective_proxy(
+        provider.proxy_url.as_deref(),
+        global_proxy.as_deref(),
+    );
+    let started = std::time::Instant::now();
+    match tokio_time::timeout(
+        timeout,
+        state
+            .upstream
+            .request_with_proxy(upstream_req, effective_proxy),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            let body_bytes = match tokio_time::timeout(
+                std::time::Duration::from_secs(5),
+                Limited::new(resp.into_body(), ADMIN_UPSTREAM_MODELS_BODY_MAX_BYTES).collect(),
+            )
+            .await
+            {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                _ => Bytes::new(),
+            };
+            let latency_ms = started.elapsed().as_millis() as i64;
+            let (ok, category, model_count, message) = if (200..300).contains(&status) {
+                (
+                    true,
+                    "ok",
+                    count_models_in_probe_body(&body_bytes, is_gemini),
+                    None,
+                )
+            } else if matches!(status, 401 | 403) {
+                (false, "auth", None, summarize_probe_error(&body_bytes))
+            } else if matches!(status, 402 | 429) {
+                (false, "quota", None, summarize_probe_error(&body_bytes))
+            } else if matches!(status, 404 | 405) {
+                (
+                    false,
+                    "endpoint_unsupported",
+                    None,
+                    summarize_probe_error(&body_bytes),
+                )
+            } else if status >= 500 {
+                (
+                    false,
+                    "upstream_error",
+                    None,
+                    summarize_probe_error(&body_bytes),
+                )
+            } else {
+                (
+                    false,
+                    "request_error",
+                    None,
+                    summarize_probe_error(&body_bytes),
+                )
+            };
+            http::json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": ok,
+                    "status": status,
+                    "latency_ms": latency_ms,
+                    "category": category,
+                    "endpoint_id": endpoint.id,
+                    "endpoint_name": endpoint.name,
+                    "model_count": model_count,
+                    "message": message,
+                }),
+            )
+        }
+        Ok(Err(error)) => http::json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "ok": false,
+                "status": Value::Null,
+                "latency_ms": started.elapsed().as_millis() as i64,
+                "category": "network",
+                "endpoint_id": endpoint.id,
+                "endpoint_name": endpoint.name,
+                "model_count": Value::Null,
+                "message": error.to_string(),
+            }),
+        ),
+        Err(_) => http::json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "ok": false,
+                "status": Value::Null,
+                "latency_ms": started.elapsed().as_millis() as i64,
+                "category": "timeout",
+                "endpoint_id": endpoint.id,
+                "endpoint_name": endpoint.name,
+                "model_count": Value::Null,
+                "message": format!("timeout after {}ms", timeout.as_millis()),
+            }),
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TestUpstreamModelReq {
+    endpoint_id: Option<i64>,
+    key_id: Option<i64>,
+    model: Option<String>,
+    prompt: Option<String>,
+}
+
+fn default_probe_model_for_provider(provider_type: &str) -> &'static str {
+    match provider_type {
+        "anthropic" => "claude-3-5-haiku-latest",
+        "gemini" => "gemini-2.5-flash",
+        "openai_codex_oauth" => "gpt-5.4",
+        _ => "gpt-4o-mini",
+    }
+}
+
+fn extract_model_probe_preview(provider_type: &str, body_bytes: &[u8]) -> Option<String> {
+    let truncate = |s: &str| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut out: String = trimmed.chars().take(240).collect();
+        if trimmed.chars().count() > 240 {
+            out.push('…');
+        }
+        Some(out)
+    };
+
+    if let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes) {
+        if provider_type == "anthropic"
+            && let Some(text) = parsed
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|item| item.get("text").and_then(Value::as_str))
+                })
+        {
+            return truncate(text);
+        }
+        if provider_type == crate::gemini::PROVIDER_TYPE
+            && let Some(text) = parsed
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|cand| cand.get("content"))
+                .and_then(|content| content.get("parts"))
+                .and_then(Value::as_array)
+                .and_then(|parts| {
+                    parts
+                        .iter()
+                        .find_map(|p| p.get("text").and_then(Value::as_str))
+                })
+        {
+            return truncate(text);
+        }
+        if let Some(text) = parsed.get("output_text").and_then(Value::as_str) {
+            return truncate(text);
+        }
+        if let Some(text) = parsed
+            .get("output")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find_map(|item| {
+                    item.get("content")
+                        .and_then(Value::as_array)
+                        .and_then(|parts| {
+                            parts
+                                .iter()
+                                .find_map(|p| p.get("text").and_then(Value::as_str))
+                        })
+                })
+            })
+        {
+            return truncate(text);
+        }
+        if let Some(text) = parsed
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|msg| msg.get("content"))
+            .and_then(Value::as_str)
+        {
+            return truncate(text);
+        }
+    }
+
+    // Fallback for SSE streaming responses (e.g. Codex OAuth / responses stream)
+    let raw = String::from_utf8_lossy(body_bytes);
+    let mut sse_text = String::new();
+    for line in raw.lines() {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<Value>(data) {
+            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                sse_text.push_str(delta);
+            } else if let Some(text) = event.get("text").and_then(Value::as_str) {
+                sse_text.push_str(text);
+            } else if let Some(delta) = event
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("delta"))
+                .and_then(|d| d.get("content"))
+                .and_then(Value::as_str)
+            {
+                sse_text.push_str(delta);
+            }
+        }
+        if sse_text.chars().count() >= 240 {
+            break;
+        }
+    }
+    if !sse_text.trim().is_empty() {
+        return truncate(&sse_text);
+    }
+    truncate(&raw)
+}
+
+async fn test_upstream_model(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let path = req.uri().path().to_string();
+    let Some(provider_id) = parse_provider_id_with_suffix(&path, "/test") else {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid provider id");
+    };
+
+    let body = match http::read_body_limited(req, state.config.max_request_bytes).await {
+        Ok((_, bytes)) if bytes.is_empty() => TestUpstreamModelReq::default(),
+        Ok((_, bytes)) => match serde_json::from_slice::<TestUpstreamModelReq>(&bytes) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return http::json_error(StatusCode::BAD_REQUEST, format!("invalid json: {error}"));
+            }
+        },
+        Err(resp) => return *resp,
+    };
+
+    let snap = match state
+        .caches
+        .upstream
+        .get(&state.db, &state.config.master_key)
+        .await
+    {
+        Ok(snap) => snap,
+        Err(error) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    let Some(provider) = snap.providers.iter().find(|p| p.id == provider_id) else {
+        return http::json_error(StatusCode::NOT_FOUND, "provider not found");
+    };
+
+    let endpoints = snap
+        .endpoints_by_provider
+        .get(&provider_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let endpoint = if let Some(endpoint_id) = body.endpoint_id {
+        match endpoints.iter().find(|ep| ep.id == endpoint_id) {
+            Some(ep) => ep,
+            None => return http::json_error(StatusCode::BAD_REQUEST, "endpoint not found"),
+        }
+    } else {
+        match endpoints
+            .iter()
+            .find(|ep| ep.enabled)
+            .or_else(|| endpoints.first())
+        {
+            Some(ep) => ep,
+            None => {
+                return http::json_error(
+                    StatusCode::BAD_REQUEST,
+                    "provider has no configured endpoint",
+                );
+            }
+        }
+    };
+
+    let keys = snap
+        .keys_by_provider
+        .get(&provider_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let key = if let Some(key_id) = body.key_id {
+        match keys.iter().find(|k| k.id == key_id) {
+            Some(k) => k,
+            None => return http::json_error(StatusCode::BAD_REQUEST, "upstream key not found"),
+        }
+    } else {
+        match keys.iter().find(|k| k.enabled).or_else(|| keys.first()) {
+            Some(k) => k,
+            None => {
+                return http::json_error(StatusCode::BAD_REQUEST, "provider has no configured key");
+            }
+        }
+    };
+
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            snap.provider_models_by_provider
+                .get(&provider_id)
+                .and_then(|models| {
+                    let mut names = models
+                        .iter()
+                        .filter(|(_, state)| state.enabled && state.available)
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>();
+                    names.sort_unstable();
+                    names.first().map(|s| (*s).to_string())
+                })
+        })
+        .unwrap_or_else(|| default_probe_model_for_provider(&provider.provider_type).to_string());
+    let prompt = body
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Reply with OK.");
+
+    let is_codex_oauth = provider.provider_type == crate::codex_oauth::PROVIDER_TYPE;
+    let is_anthropic = provider.provider_type == "anthropic";
+    let is_gemini = provider.provider_type == crate::gemini::PROVIDER_TYPE;
+    let is_responses = provider.provider_type == "openai_compatible_responses" || is_codex_oauth;
+
+    let (api_format, uri, raw_payload) = if is_anthropic {
+        let uri = match upstream_url::build_upstream_uri(&endpoint.base_url, "/messages") {
+            Ok(uri) => uri,
+            Err(error) => return http::json_error(StatusCode::BAD_REQUEST, error),
+        };
+        let payload = serde_json::json!({
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": prompt }],
+        });
+        (crate::types::ApiFormat::AnthropicMessages, uri, payload)
+    } else if is_gemini {
+        let path = format!("/models/{model}:generateContent");
+        let uri = match upstream_url::build_upstream_uri_with_default_base(
+            &endpoint.base_url,
+            &path,
+            crate::gemini::DEFAULT_BASE_PATH,
+        ) {
+            Ok(uri) => uri,
+            Err(error) => return http::json_error(StatusCode::BAD_REQUEST, error),
+        };
+        let payload = serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+            "generationConfig": { "maxOutputTokens": 16 },
+        });
+        (crate::types::ApiFormat::Gemini, uri, payload)
+    } else if is_responses {
+        let uri = match upstream_url::build_upstream_uri(&endpoint.base_url, "/responses") {
+            Ok(uri) => uri,
+            Err(error) => return http::json_error(StatusCode::BAD_REQUEST, error),
+        };
+        let payload = if is_codex_oauth {
+            serde_json::json!({
+                "model": model,
+                "instructions": "Reply briefly.",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": prompt }]
+                }],
+                "store": false,
+                "stream": true,
+            })
+        } else {
+            serde_json::json!({
+                "model": model,
+                "input": prompt,
+                "max_output_tokens": 16,
+                "stream": false,
+            })
+        };
+        (crate::types::ApiFormat::Responses, uri, payload)
+    } else {
+        let uri = match upstream_url::build_upstream_uri(&endpoint.base_url, "/chat/completions") {
+            Ok(uri) => uri,
+            Err(error) => return http::json_error(StatusCode::BAD_REQUEST, error),
+        };
+        let payload = serde_json::json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": prompt }],
+            "max_tokens": 16,
+            "stream": false,
+        });
+        (crate::types::ApiFormat::ChatCompletions, uri, payload)
+    };
+
+    let body_bytes = match serde_json::to_vec(&raw_payload) {
+        Ok(vec) => Bytes::from(vec),
+        Err(error) => {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    let override_ctx = RequestOverrideContext::new();
+    let body_bytes =
+        match provider
+            .request_overrides
+            .apply_body(body_bytes, api_format, &override_ctx)
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return http::json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to apply provider request body overrides: {error}"),
+                );
+            }
+        };
+
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if is_anthropic {
+        builder = builder.header("anthropic-version", crate::anthropic::VERSION);
+    } else if !is_gemini && !is_codex_oauth {
+        builder = builder.header("Authorization", format!("Bearer {}", key.secret));
+    }
+    let mut upstream_req = match builder.body(Full::new(body_bytes)) {
+        Ok(req) => req,
+        Err(error) => {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    if is_anthropic {
+        crate::anthropic::apply_upstream_auth(upstream_req.headers_mut(), &key.secret);
+    } else if is_gemini {
+        crate::gemini::apply_upstream_auth(upstream_req.headers_mut(), &key.secret);
+    } else if is_codex_oauth {
+        let prepared = match state.codex_oauth.prepare_auth(&state, key.id, false).await {
+            Ok(auth) => auth,
+            Err(err) => {
+                return http::json(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "ok": false,
+                        "status": Value::Null,
+                        "model": model,
+                        "endpoint_id": endpoint.id,
+                        "endpoint_name": endpoint.name,
+                        "key_id": key.id,
+                        "key_name": key.name,
+                        "ttft_ms": Value::Null,
+                        "total_ms": 0,
+                        "preview": Value::Null,
+                        "error": err.message,
+                    }),
+                );
+            }
+        };
+        let codex_version = state.runtime_settings.codex_client_version();
+        crate::codex_oauth::apply_codex_headers(
+            upstream_req.headers_mut(),
+            &prepared,
+            &codex_version,
+        );
+    }
+    if let Err(error) = provider.request_overrides.apply_headers(
+        upstream_req.headers_mut(),
+        api_format,
+        &override_ctx,
+    ) {
+        return http::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to apply provider request header overrides: {error}"),
+        );
+    }
+
+    let timeout = provider
+        .request_timeout_ms
+        .map(|ms| std::time::Duration::from_millis(ms.clamp(1_000, 30_000)))
+        .unwrap_or_else(|| {
+            state
+                .config
+                .upstream_request_timeout
+                .min(std::time::Duration::from_secs(30))
+        });
+    let global_proxy = state.runtime_settings.outbound_proxy_url();
+    let effective_proxy = crate::upstream::resolve_effective_proxy(
+        provider.proxy_url.as_deref(),
+        global_proxy.as_deref(),
+    );
+    let started = std::time::Instant::now();
+    match tokio_time::timeout(
+        timeout,
+        state
+            .upstream
+            .request_with_proxy(upstream_req, effective_proxy),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            let ttft_ms = started.elapsed().as_millis() as i64;
+            let status = resp.status().as_u16();
+            let remaining = timeout
+                .saturating_sub(started.elapsed())
+                .max(std::time::Duration::from_secs(2));
+            let body_bytes = match tokio_time::timeout(
+                remaining,
+                Limited::new(resp.into_body(), ADMIN_UPSTREAM_TEST_BODY_MAX_BYTES * 8).collect(),
+            )
+            .await
+            {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                _ => Bytes::new(),
+            };
+            let total_ms = started.elapsed().as_millis() as i64;
+            let ok = (200..300).contains(&status);
+            let (preview, error) = if ok {
+                (
+                    extract_model_probe_preview(&provider.provider_type, &body_bytes),
+                    None,
+                )
+            } else {
+                (None, summarize_probe_error(&body_bytes))
+            };
+            http::json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": ok,
+                    "status": status,
+                    "model": model,
+                    "endpoint_id": endpoint.id,
+                    "endpoint_name": endpoint.name,
+                    "key_id": key.id,
+                    "key_name": key.name,
+                    "ttft_ms": ttft_ms,
+                    "total_ms": total_ms,
+                    "preview": preview,
+                    "error": error,
+                }),
+            )
+        }
+        Ok(Err(error)) => http::json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "ok": false,
+                "status": Value::Null,
+                "model": model,
+                "endpoint_id": endpoint.id,
+                "endpoint_name": endpoint.name,
+                "key_id": key.id,
+                "key_name": key.name,
+                "ttft_ms": Value::Null,
+                "total_ms": started.elapsed().as_millis() as i64,
+                "preview": Value::Null,
+                "error": error,
+            }),
+        ),
+        Err(_) => http::json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "ok": false,
+                "status": Value::Null,
+                "model": model,
+                "endpoint_id": endpoint.id,
+                "endpoint_name": endpoint.name,
+                "key_id": key.id,
+                "key_name": key.name,
+                "ttft_ms": Value::Null,
+                "total_ms": started.elapsed().as_millis() as i64,
+                "preview": Value::Null,
+                "error": format!("timeout after {}ms", timeout.as_millis()),
+            }),
+        ),
+    }
 }
 
 async fn update_key(req: Request<Incoming>, state: SharedState) -> HttpResponse {
@@ -3681,6 +5035,9 @@ async fn update_key(req: Request<Incoming>, state: SharedState) -> HttpResponse 
         return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     state.caches.upstream.invalidate();
+    if patch.enabled == Some(false) {
+        state.affinity.purge_upstream_key(key_id);
+    }
     http::json(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
 
@@ -4191,31 +5548,50 @@ fn stats_series_points(
 }
 
 async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpResponse {
-    let period = query_string(req.uri().query(), "period").unwrap_or_else(|| "today".to_string());
+    let query = req.uri().query();
+    let period = query_string(query, "period").unwrap_or_else(|| "today".to_string());
     let now_ms = util::now_ms();
-    let (from_ms, to_ms) = match stats_window(period.as_str(), now_ms) {
-        Some(window) => window,
-        None => return http::json_error(StatusCode::BAD_REQUEST, "invalid period"),
+    let (from_ms, to_ms) = match resolve_stats_overview_window(query, period.as_str(), now_ms) {
+        Ok(window) => window,
+        Err(message) => return http::json_error(StatusCode::BAD_REQUEST, message),
     };
 
     if let Err(error) = reconcile_unpriced_usage(&state, from_ms, to_ms).await {
         return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
     }
 
-    let interval_ms = if matches!(period.as_str(), "week" | "month" | "7d" | "30d") {
+    let interval_ms = if matches!(
+        period.as_str(),
+        "week" | "month" | "7d" | "30d" | "this_month"
+    ) || to_ms.saturating_sub(from_ms) > 48 * MILLIS_PER_HOUR
+    {
         MILLIS_PER_DAY
     } else {
         MILLIS_PER_HOUR
     };
     let breakdown_timeout = std::time::Duration::from_secs(2);
-    let (buckets_res, pricing_groups_res, breakdown_res, snapshot_res) = tokio::join!(
+    let (
+        buckets_res,
+        series_cost_res,
+        pricing_groups_res,
+        breakdown_res,
+        api_key_breakdown_res,
+        snapshot_res,
+    ) = tokio::join!(
         state.db.aggregate_stats_series(from_ms, to_ms, interval_ms),
+        state
+            .db
+            .aggregate_stats_series_cost_groups(from_ms, to_ms, interval_ms),
         state.db.aggregate_pricing_usage_groups(from_ms, to_ms),
         tokio_time::timeout(
             breakdown_timeout,
             state
                 .db
-                .aggregate_stats_usage_breakdown(from_ms, to_ms, false),
+                .aggregate_stats_usage_breakdown(from_ms, to_ms, true),
+        ),
+        tokio_time::timeout(
+            breakdown_timeout,
+            state.db.aggregate_stats_api_key_breakdown(from_ms, to_ms),
         ),
         state
             .caches
@@ -4228,12 +5604,19 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
     };
+    let series_cost_groups = match series_cost_res {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("Failed to aggregate series cost groups: {error}");
+            Vec::new()
+        }
+    };
     let snapshot = match snapshot_res {
         Ok(snapshot) => snapshot,
         Err(error) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    let (agg, points) = stats_series_points(from_ms, to_ms, interval_ms, buckets);
-    let usage_breakdown = match breakdown_res {
+    let (agg, mut points) = stats_series_points(from_ms, to_ms, interval_ms, buckets);
+    let usage_breakdown_all = match breakdown_res {
         Ok(Ok(rows)) => rows,
         Ok(Err(error)) => {
             log::warn!("Failed to aggregate usage breakdown: {error}");
@@ -4244,6 +5627,23 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
             Vec::new()
         }
     };
+    let api_key_breakdown_rows = match api_key_breakdown_res {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(error)) => {
+            log::warn!("Failed to aggregate api key breakdown: {error}");
+            Vec::new()
+        }
+        Err(_) => {
+            log::warn!("API key breakdown aggregation timed out");
+            Vec::new()
+        }
+    };
+    // Preserve legacy by_model / by_provider contract (usage-observed rows only)
+    let usage_breakdown = usage_breakdown_all
+        .iter()
+        .filter(|row| row.usage_observed)
+        .cloned()
+        .collect::<Vec<_>>();
     let by_model = usage_breakdown
         .iter()
         .map(|row| StatsUsageBreakdownRow {
@@ -4265,11 +5665,16 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
     let mut price_version_ids = pricing_groups
         .iter()
         .filter_map(|group| group.price_version_id)
-        .chain(by_model.iter().filter_map(|group| group.price_version_id))
+        .chain(series_cost_groups.iter().filter_map(|g| g.price_version_id))
         .chain(
-            by_provider
+            usage_breakdown_all
                 .iter()
                 .filter_map(|group| group.price_version_id),
+        )
+        .chain(
+            api_key_breakdown_rows
+                .iter()
+                .filter_map(|row| row.price_version_id),
         )
         .collect::<Vec<_>>();
     price_version_ids.sort_unstable();
@@ -4280,6 +5685,332 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
     };
+    let price_cards_by_id = price_versions
+        .iter()
+        .map(|version| (version.id, &version.card))
+        .collect::<HashMap<_, _>>();
+    let provider_multipliers = snapshot.cost_multipliers();
+
+    let eval_row_cost = |provider_id: Option<i64>,
+                         price_version_id: Option<i64>,
+                         tier_index: Option<i32>,
+                         input_tokens: i64,
+                         output_tokens: i64,
+                         cache_read_input_tokens: i64,
+                         cache_creation_input_tokens: i64|
+     -> Option<rust_decimal::Decimal> {
+        let vid = price_version_id?;
+        let card = price_cards_by_id.get(&vid)?;
+        let usage = Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            reasoning_output_tokens: 0,
+        };
+        let mult = provider_id.and_then(|pid| provider_multipliers.get(&pid).copied());
+        let cost = card
+            .cost_for_usage(&usage, tier_index.unwrap_or(0))?
+            .scaled(mult);
+        Some(cost.input_usd + cost.output_usd)
+    };
+
+    // Per-bucket cost aggregation & authoritative overview totals (respecting cost_multiplier)
+    let mut bucket_cost_map: HashMap<i64, (rust_decimal::Decimal, i64, i64)> = HashMap::new();
+    let mut total_estimated_cost = rust_decimal::Decimal::ZERO;
+    let mut total_priced_requests = 0_i64;
+    let mut total_unpriced_requests = 0_i64;
+    for group in &series_cost_groups {
+        let entry = bucket_cost_map.entry(group.bucket_start_ms).or_insert((
+            rust_decimal::Decimal::ZERO,
+            0,
+            0,
+        ));
+        if let Some(cost) = eval_row_cost(
+            group.provider_id,
+            group.price_version_id,
+            group.price_tier_index,
+            group.input_tokens,
+            group.output_tokens,
+            group.cache_read_input_tokens,
+            group.cache_creation_input_tokens,
+        ) {
+            entry.0 += cost;
+            entry.1 += group.request_count;
+            total_estimated_cost += cost;
+            total_priced_requests += group.request_count;
+        } else {
+            entry.2 += group.request_count;
+            total_unpriced_requests += group.request_count;
+        }
+    }
+    for point in &mut points {
+        if let Some(obj) = point.as_object_mut()
+            && let Some(bucket_start_ms) = obj.get("bucket_start_ms").and_then(Value::as_i64)
+        {
+            let (cost, priced, unpriced) = bucket_cost_map
+                .get(&bucket_start_ms)
+                .copied()
+                .unwrap_or((rust_decimal::Decimal::ZERO, 0, 0));
+            obj.insert(
+                "cost_usd".to_string(),
+                Value::String(cost.normalize().to_string()),
+            );
+            obj.insert("priced_requests".to_string(), Value::from(priced));
+            obj.insert("unpriced_requests".to_string(), Value::from(unpriced));
+        }
+    }
+
+    #[derive(Default)]
+    struct DimAcc {
+        requests: i64,
+        failed: i64,
+        duration_ms_sum: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_input_tokens: i64,
+        cache_creation_input_tokens: i64,
+        usage_observed_requests: i64,
+        cost_usd: rust_decimal::Decimal,
+        priced_requests: i64,
+        unpriced_requests: i64,
+    }
+    impl DimAcc {
+        #[allow(clippy::too_many_arguments)]
+        fn push(
+            &mut self,
+            requests: i64,
+            failed: i64,
+            duration_ms_sum: i64,
+            usage_observed: bool,
+            input_tokens: i64,
+            output_tokens: i64,
+            cache_read_input_tokens: i64,
+            cache_creation_input_tokens: i64,
+            cost: Option<rust_decimal::Decimal>,
+        ) {
+            self.requests += requests;
+            self.failed += failed;
+            self.duration_ms_sum += duration_ms_sum;
+            if usage_observed {
+                self.usage_observed_requests += requests;
+                self.input_tokens += input_tokens;
+                self.output_tokens += output_tokens;
+                self.cache_read_input_tokens += cache_read_input_tokens;
+                self.cache_creation_input_tokens += cache_creation_input_tokens;
+                if let Some(c) = cost {
+                    self.cost_usd += c;
+                    self.priced_requests += requests;
+                } else {
+                    self.unpriced_requests += requests;
+                }
+            }
+        }
+        fn total_tokens(&self) -> i64 {
+            self.input_tokens
+                + self.output_tokens
+                + self.cache_read_input_tokens
+                + self.cache_creation_input_tokens
+        }
+        fn success_rate(&self) -> f64 {
+            if self.requests > 0 {
+                ((self.requests - self.failed) as f64 / self.requests as f64) * 100.0
+            } else {
+                0.0
+            }
+        }
+        fn avg_latency_ms(&self) -> i64 {
+            if self.requests > 0 {
+                self.duration_ms_sum / self.requests
+            } else {
+                0
+            }
+        }
+        fn cache_hit_rate(&self) -> Option<f64> {
+            let prompt =
+                self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens;
+            if self.usage_observed_requests > 0 && prompt > 0 {
+                Some((self.cache_read_input_tokens as f64 / prompt as f64) * 100.0)
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut model_acc: HashMap<Option<String>, DimAcc> = HashMap::new();
+    let mut provider_acc: HashMap<Option<i64>, (Option<String>, DimAcc)> = HashMap::new();
+    for row in &usage_breakdown_all {
+        let cost = if row.usage_observed {
+            eval_row_cost(
+                row.provider_id,
+                row.price_version_id,
+                row.price_tier_index,
+                row.input_tokens,
+                row.output_tokens,
+                row.cache_read_input_tokens,
+                row.cache_creation_input_tokens,
+            )
+        } else {
+            None
+        };
+        model_acc.entry(row.model.clone()).or_default().push(
+            row.request_count,
+            row.failed_requests,
+            row.duration_ms_sum,
+            row.usage_observed,
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_input_tokens,
+            row.cache_creation_input_tokens,
+            cost,
+        );
+        let entry = provider_acc
+            .entry(row.provider_id)
+            .or_insert_with(|| (row.provider_name.clone(), DimAcc::default()));
+        if entry.0.is_none() && row.provider_name.is_some() {
+            entry.0 = row.provider_name.clone();
+        }
+        entry.1.push(
+            row.request_count,
+            row.failed_requests,
+            row.duration_ms_sum,
+            row.usage_observed,
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_input_tokens,
+            row.cache_creation_input_tokens,
+            cost,
+        );
+    }
+
+    let mut api_key_acc: HashMap<i64, (Option<String>, DimAcc)> = HashMap::new();
+    for row in &api_key_breakdown_rows {
+        let cost = if row.usage_observed {
+            eval_row_cost(
+                row.provider_id,
+                row.price_version_id,
+                row.price_tier_index,
+                row.input_tokens,
+                row.output_tokens,
+                row.cache_read_input_tokens,
+                row.cache_creation_input_tokens,
+            )
+        } else {
+            None
+        };
+        let entry = api_key_acc
+            .entry(row.api_key_id)
+            .or_insert_with(|| (row.api_key_name.clone(), DimAcc::default()));
+        if entry.0.is_none() && row.api_key_name.is_some() {
+            entry.0 = row.api_key_name.clone();
+        }
+        entry.1.push(
+            row.request_count,
+            row.failed_requests,
+            row.duration_ms_sum,
+            row.usage_observed,
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_input_tokens,
+            row.cache_creation_input_tokens,
+            cost,
+        );
+    }
+
+    let mut model_metrics_rows = model_acc.into_iter().collect::<Vec<_>>();
+    model_metrics_rows.sort_by(|a, b| {
+        b.1.cost_usd
+            .cmp(&a.1.cost_usd)
+            .then_with(|| b.1.total_tokens().cmp(&a.1.total_tokens()))
+            .then_with(|| b.1.requests.cmp(&a.1.requests))
+    });
+    let model_metrics_json = model_metrics_rows
+        .into_iter()
+        .map(|(model, acc)| {
+            serde_json::json!({
+                "model": model,
+                "requests": acc.requests,
+                "failed": acc.failed,
+                "success_rate": acc.success_rate(),
+                "avg_latency_ms": acc.avg_latency_ms(),
+                "cache_hit_rate": acc.cache_hit_rate(),
+                "input_tokens": acc.input_tokens,
+                "output_tokens": acc.output_tokens,
+                "cache_read_input_tokens": acc.cache_read_input_tokens,
+                "cache_creation_input_tokens": acc.cache_creation_input_tokens,
+                "total_tokens": acc.total_tokens(),
+                "usage_observed_requests": acc.usage_observed_requests,
+                "cost_usd": acc.cost_usd.normalize().to_string(),
+                "priced_requests": acc.priced_requests,
+                "unpriced_requests": acc.unpriced_requests,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut provider_metrics_rows = provider_acc.into_iter().collect::<Vec<_>>();
+    provider_metrics_rows.sort_by(|a, b| {
+        b.1.1
+            .cost_usd
+            .cmp(&a.1.1.cost_usd)
+            .then_with(|| b.1.1.total_tokens().cmp(&a.1.1.total_tokens()))
+            .then_with(|| b.1.1.requests.cmp(&a.1.1.requests))
+    });
+    let provider_metrics_json = provider_metrics_rows
+        .into_iter()
+        .map(|(provider_id, (provider_name, acc))| {
+            serde_json::json!({
+                "provider_id": provider_id,
+                "provider_name": provider_name,
+                "requests": acc.requests,
+                "failed": acc.failed,
+                "success_rate": acc.success_rate(),
+                "avg_latency_ms": acc.avg_latency_ms(),
+                "cache_hit_rate": acc.cache_hit_rate(),
+                "input_tokens": acc.input_tokens,
+                "output_tokens": acc.output_tokens,
+                "cache_read_input_tokens": acc.cache_read_input_tokens,
+                "cache_creation_input_tokens": acc.cache_creation_input_tokens,
+                "total_tokens": acc.total_tokens(),
+                "usage_observed_requests": acc.usage_observed_requests,
+                "cost_usd": acc.cost_usd.normalize().to_string(),
+                "priced_requests": acc.priced_requests,
+                "unpriced_requests": acc.unpriced_requests,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut api_key_rows = api_key_acc.into_iter().collect::<Vec<_>>();
+    api_key_rows.sort_by(|a, b| {
+        b.1.1
+            .cost_usd
+            .cmp(&a.1.1.cost_usd)
+            .then_with(|| b.1.1.total_tokens().cmp(&a.1.1.total_tokens()))
+            .then_with(|| b.1.1.requests.cmp(&a.1.1.requests))
+    });
+    let by_api_key_json = api_key_rows
+        .into_iter()
+        .map(|(api_key_id, (api_key_name, acc))| {
+            serde_json::json!({
+                "api_key_id": api_key_id,
+                "api_key_name": api_key_name,
+                "requests": acc.requests,
+                "failed": acc.failed,
+                "success_rate": acc.success_rate(),
+                "avg_latency_ms": acc.avg_latency_ms(),
+                "cache_hit_rate": acc.cache_hit_rate(),
+                "input_tokens": acc.input_tokens,
+                "output_tokens": acc.output_tokens,
+                "cache_read_input_tokens": acc.cache_read_input_tokens,
+                "cache_creation_input_tokens": acc.cache_creation_input_tokens,
+                "total_tokens": acc.total_tokens(),
+                "usage_observed_requests": acc.usage_observed_requests,
+                "cost_usd": acc.cost_usd.normalize().to_string(),
+                "priced_requests": acc.priced_requests,
+                "unpriced_requests": acc.unpriced_requests,
+            })
+        })
+        .collect::<Vec<_>>();
+
     let pricing_versions_json = price_versions
         .into_iter()
         .map(|version| {
@@ -4416,11 +6147,17 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
         },
         "pricing": {
             "versions": pricing_versions_json,
-            "usage_groups": pricing_groups_json
+            "usage_groups": pricing_groups_json,
+            "estimated_cost_usd": total_estimated_cost.normalize().to_string(),
+            "priced_requests": total_priced_requests,
+            "unpriced_requests": total_unpriced_requests,
         },
         "breakdown": {
             "by_model": by_model,
-            "by_provider": by_provider
+            "by_provider": by_provider,
+            "by_api_key": by_api_key_json,
+            "model_metrics": model_metrics_json,
+            "provider_metrics": provider_metrics_json,
         }
     });
 
@@ -4428,13 +6165,20 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
 }
 
 async fn stats_live(_req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let now_ms = util::now_ms();
+    let active_sessions: usize = state
+        .affinity
+        .binding_counts_by_provider(now_ms)
+        .values()
+        .sum();
     http::json(
         StatusCode::OK,
         &serde_json::json!({
             "metrics": state.metrics.live_snapshot(),
+            "active_sessions": active_sessions,
             "process": {
                 "rss_bytes": util::process_resident_memory_bytes(),
-                "now_ms": util::now_ms()
+                "now_ms": now_ms
             }
         }),
     )
@@ -4483,7 +6227,10 @@ async fn list_logs(req: Request<Incoming>, state: SharedState) -> HttpResponse {
         query_i64(req.uri().query(), "cache_creation_input_tokens_max");
 
     if let Some(format) = api_format.as_deref()
-        && !matches!(format, "chat_completions" | "responses" | "messages")
+        && !matches!(
+            format,
+            "chat_completions" | "responses" | "messages" | "gemini"
+        )
     {
         return http::json_error(StatusCode::BAD_REQUEST, "invalid api_format");
     }
@@ -4587,11 +6334,20 @@ async fn list_logs(req: Request<Incoming>, state: SharedState) -> HttpResponse {
             };
             let cards_by_id = versions
                 .into_iter()
-                .map(|version| (version.id, version.card.to_json()))
+                .map(|version| (version.id, version.card))
                 .collect::<HashMap<_, _>>();
+            let provider_multipliers = match state
+                .caches
+                .upstream
+                .get(&state.db, &state.config.master_key)
+                .await
+            {
+                Ok(snapshot) => snapshot.cost_multipliers(),
+                Err(error) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+            };
             let payload = rows
                 .into_iter()
-                .map(|row| request_log_to_json(row, &cards_by_id))
+                .map(|row| request_log_to_json(row, &cards_by_id, &provider_multipliers))
                 .collect::<Vec<_>>();
             http::json(StatusCode::OK, &payload)
         }
@@ -4601,10 +6357,14 @@ async fn list_logs(req: Request<Incoming>, state: SharedState) -> HttpResponse {
 
 fn request_log_to_json(
     row: crate::types::RequestLogRow,
-    cards_by_id: &HashMap<i64, Value>,
+    cards_by_id: &HashMap<i64, crate::pricing::PriceCard>,
+    provider_multipliers: &HashMap<i64, rust_decimal::Decimal>,
 ) -> Value {
     let price_version_id = row.price_version_id;
     let tier_index = row.price_tier_index;
+    let multiplier = row
+        .provider_id
+        .and_then(|pid| provider_multipliers.get(&pid).copied());
     let mut value = serde_json::to_value(row).unwrap_or(Value::Null);
     let Some(object) = value.as_object_mut() else {
         return value;
@@ -4612,24 +6372,35 @@ fn request_log_to_json(
     object.remove("price_version_id");
     object.remove("price_tier_index");
     let pricing = price_version_id.map(|version_id| {
+        let card = cards_by_id
+            .get(&version_id)
+            .map(|c| c.scaled(multiplier).to_json());
         serde_json::json!({
             "price_version_id": version_id,
             "tier_index": tier_index,
-            "card": cards_by_id.get(&version_id),
+            "cost_multiplier": multiplier.map(|d| d.normalize().to_string()),
+            "card": card,
         })
     });
     object.insert("pricing".to_string(), pricing.unwrap_or(Value::Null));
     value
 }
 
-fn api_key_to_json(k: &ApiKeyAuth, usage: crate::api_key_usage::ApiKeyUsage) -> Value {
+fn api_key_to_json(
+    k: &ApiKeyAuth,
+    usage: crate::api_key_usage::ApiKeyUsage,
+    window_usage: crate::api_key_usage::ApiKeyWindowSpend,
+) -> Value {
+    let policy_reached = k.policy_limits.reached_window(&window_usage).is_some();
     serde_json::json!({
         "id": k.id,
         "name": k.name,
         "created_at_ms": k.created_at_ms,
         "usage_limit": k.usage_limit,
+        "policy_limits": (!k.policy_limits.is_empty()).then_some(k.policy_limits),
+        "window_usage": window_usage,
         "lifetime_usage": usage,
-        "usage_limit_reached": k.usage_limit.is_some_and(|limit| limit.reached(&usage)),
+        "usage_limit_reached": k.usage_limit.is_some_and(|limit| limit.reached(&usage)) || policy_reached,
         "enabled": k.enabled,
         "expires_at_ms": k.expires_at_ms,
         "log_enabled": k.log_enabled,
@@ -4657,6 +6428,8 @@ fn provider_to_json(
         "beta_features": p.beta_features,
         "request_overrides": p.request_overrides,
         "key_selection_strategy": p.key_selection_strategy,
+        "proxy_url": p.proxy_url.as_deref().map(crate::upstream::mask_proxy_url),
+        "cost_multiplier": p.cost_multiplier.map(|d| d.normalize().to_string()),
         "groups": groups,
         "max_attempts": p.max_attempts,
         "max_concurrency": p.max_concurrency,
@@ -4671,6 +6444,8 @@ fn provider_to_json(
             Some(crate::codex_oauth::DEFAULT_BASE_URL)
         } else if p.provider_type == "anthropic" {
             Some("https://api.anthropic.com")
+        } else if p.provider_type == crate::gemini::PROVIDER_TYPE {
+            Some(crate::gemini::DEFAULT_BASE_URL)
         } else {
             None
         }
@@ -4681,8 +6456,38 @@ fn is_valid_provider_type(provider_type: &str) -> bool {
     ALLOWED_PROVIDER_TYPES.contains(&provider_type)
 }
 
+fn parse_cost_multiplier_value(value: &Value) -> Result<Option<rust_decimal::Decimal>, String> {
+    use std::str::FromStr;
+    let raw_str = match value {
+        Value::Null => return Ok(None),
+        Value::Number(num) => num.to_string(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed.to_string()
+        }
+        _ => return Err("cost_multiplier must be a positive number".to_string()),
+    };
+    let parsed = rust_decimal::Decimal::from_str(&raw_str)
+        .map_err(|_| "cost_multiplier must be a valid decimal number".to_string())?;
+    let max = rust_decimal::Decimal::from(100);
+    if parsed <= rust_decimal::Decimal::ZERO || parsed > max {
+        return Err("cost_multiplier must be greater than 0 and at most 100".to_string());
+    }
+    if parsed == rust_decimal::Decimal::ONE {
+        Ok(None)
+    } else {
+        Ok(Some(parsed.normalize()))
+    }
+}
+
 fn is_valid_key_selection_strategy(value: &str) -> bool {
-    matches!(value, "round_robin" | "ordered" | "weighted")
+    matches!(
+        value,
+        "round_robin" | "sticky_round_robin" | "ordered" | "weighted" | "quota_priority"
+    )
 }
 
 fn normalize_beta_features(features: Vec<String>) -> Vec<String> {
@@ -4735,11 +6540,14 @@ fn upstream_key_to_json(
     quota: crate::provider_runtime::QuotaRuntimeView,
     is_codex_oauth: bool,
     codex_oauth: Option<&crate::codex_oauth::CodexOAuthAccountView>,
+    secret_masked: Option<&str>,
+    usage: Option<&Value>,
 ) -> Value {
     serde_json::json!({
         "id": k.id,
         "provider_id": k.provider_id,
         "name": k.name,
+        "secret_masked": secret_masked,
         "enabled": k.enabled,
         "priority": k.priority,
         "weight": k.weight,
@@ -4765,7 +6573,8 @@ fn upstream_key_to_json(
             Value::Null
         },
         "health": health,
-        "quota": quota
+        "quota": quota,
+        "usage": usage.cloned().unwrap_or(Value::Null),
     })
 }
 
@@ -4883,7 +6692,7 @@ fn generate_api_key_plaintext() -> String {
     format!("cg_{}", raw)
 }
 
-async fn validate_allowed_upstreams(
+pub(crate) async fn validate_allowed_upstreams(
     state: &SharedState,
     ids: &[i64],
 ) -> Result<(), Box<HttpResponse>> {
@@ -5014,6 +6823,33 @@ mod tests {
         assert_eq!(
             stats_window("7h", now_ms),
             Some((now_ms - 7 * MILLIS_PER_HOUR, now_ms))
+        );
+    }
+
+    #[test]
+    fn stats_window_this_month_and_custom_date_range_use_shanghai_boundaries() {
+        // 2026-08-19 02:00:00 +08:00
+        let now_ms = 1_787_076_000_000;
+        let (month_start, month_end) = stats_window("this_month", now_ms).expect("this_month");
+        assert_eq!(month_end, now_ms);
+        // 2026-08-01 00:00:00 +08:00 = 2026-07-31 16:00:00 UTC
+        assert_eq!(month_start, 1_785_513_600_000);
+
+        let (from_ms, to_ms) = resolve_stats_overview_window(
+            Some("period=custom&start_date=2026-08-10&end_date=2026-08-12"),
+            "custom",
+            now_ms,
+        )
+        .expect("custom range");
+        assert_eq!(to_ms - from_ms + 1, 3 * MILLIS_PER_DAY);
+
+        assert!(
+            resolve_stats_overview_window(
+                Some("period=custom&start_date=2026-08-15&end_date=2026-08-10"),
+                "custom",
+                now_ms
+            )
+            .is_err()
         );
     }
 
@@ -5272,5 +7108,26 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[test]
+    fn mask_upstream_secret_never_exposes_plaintext() {
+        assert_eq!(mask_upstream_secret("abc"), "••••");
+        assert_eq!(mask_upstream_secret("12345"), "••••");
+        let medium = mask_upstream_secret("bad-key");
+        assert_eq!(medium, "••••key");
+        assert!(!medium.contains("bad-key"));
+        let long = mask_upstream_secret("sk-proj-1234567890abcd");
+        assert_eq!(long, "sk-p••••abcd");
+        assert!(!long.contains("1234567890"));
+    }
+
+    #[test]
+    fn next_auto_key_name_avoids_existing_collisions() {
+        let mut names = std::collections::HashSet::from(["Key 1".to_string(), "Key 2".to_string()]);
+        let mut counter = 0;
+        assert_eq!(next_auto_key_name(&mut names, "Key", &mut counter), "Key 3");
+        assert_eq!(next_auto_key_name(&mut names, "Key", &mut counter), "Key 4");
+        assert_eq!(next_auto_key_name(&mut names, "   ", &mut counter), "Key 5");
     }
 }

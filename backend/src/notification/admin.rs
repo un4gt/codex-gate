@@ -1055,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_platform_webhook_does_not_generate_little_gate_secret() {
+    fn chat_platform_webhook_does_not_generate_faro_secret() {
         let mut config = ChannelConfig::Webhook(crate::notification::WebhookChannelConfig {
             url: "https://open.feishu.cn/open-apis/bot/v2/hook/example".to_string(),
             format: crate::notification::WebhookFormat::Feishu,

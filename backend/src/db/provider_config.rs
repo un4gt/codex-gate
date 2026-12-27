@@ -8,132 +8,6 @@ pub struct ProviderBundle<'a> {
     pub keys: &'a [UpstreamKey],
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn bundle_rolls_back_on_failure_and_ordering_rejects_foreign_ids() {
-        let db = Database::connect("sqlite::memory:", 1).await.unwrap();
-        db.migrate().await.unwrap();
-        let provider = UpstreamProvider {
-            request_timeout_ms: None,
-            endpoint_failover: true,
-            id: 0,
-            name: "test".into(),
-            provider_type: "openai".into(),
-            enabled: true,
-            priority: 100,
-            weight: 1,
-            supports_include_usage: true,
-            websocket_enabled: false,
-            beta_features: Vec::new(),
-            request_overrides: RequestOverrides::default(),
-            key_selection_strategy: "ordered".into(),
-            max_attempts: 8,
-            max_concurrency: None,
-            circuit_breaker_enabled: true,
-            circuit_breaker_failure_threshold: 3,
-            circuit_breaker_open_ms: 30_000,
-            circuit_breaker_half_open_success_threshold: 2,
-        };
-        let endpoints = [1, 2].map(|n| UpstreamEndpoint {
-            id: 0,
-            provider_id: 0,
-            name: format!("endpoint {n}"),
-            base_url: "https://example.invalid/v1".into(),
-            enabled: true,
-            priority: n * 10,
-            weight: 1,
-        });
-        let keys = [UpstreamKey {
-            id: 0,
-            provider_id: 0,
-            name: "key".into(),
-            secret: "synthetic-key".into(),
-            enabled: true,
-            priority: 10,
-            weight: 1,
-        }];
-        let group = db.list_provider_groups().await.unwrap()[0].id;
-        let failed = db
-            .insert_provider_bundle(
-                ProviderBundle {
-                    legacy_route_weighted: false,
-                    provider: &provider,
-                    groups: &[(group, None), (group, None)],
-                    endpoints: &endpoints,
-                    keys: &keys,
-                },
-                "test-master",
-                0,
-            )
-            .await;
-        assert!(failed.is_err());
-        assert!(db.list_upstream_providers().await.unwrap().is_empty());
-        assert!(db.list_upstream_endpoints().await.unwrap().is_empty());
-        assert!(db.list_upstream_keys_meta().await.unwrap().is_empty());
-
-        let created = db
-            .insert_provider_bundle(
-                ProviderBundle {
-                    legacy_route_weighted: false,
-                    provider: &provider,
-                    groups: &[(group, None)],
-                    endpoints: &endpoints,
-                    keys: &keys,
-                },
-                "test-master",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(created.endpoint_ids.len(), 2);
-        assert_eq!(created.key_ids.len(), 1);
-        assert_eq!(
-            db.list_upstream_providers().await.unwrap()[0].max_attempts,
-            8
-        );
-        assert!(
-            !db.reorder_provider_children(created.id, false, &[created.endpoint_ids[1], 99999], 1)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            db.list_upstream_endpoints_by_provider(created.id)
-                .await
-                .unwrap()[0]
-                .id,
-            created.endpoint_ids[0]
-        );
-        let reversed = [created.endpoint_ids[1], created.endpoint_ids[0]];
-        assert!(
-            db.reorder_provider_children(created.id, false, &reversed, 2)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            db.list_upstream_endpoints_by_provider(created.id)
-                .await
-                .unwrap()[0]
-                .id,
-            reversed[0]
-        );
-        let Database::Sqlite(pool) = &db else {
-            unreachable!()
-        };
-        let secret: String = sqlx::query_scalar("SELECT secret_enc FROM upstream_keys")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        assert!(!secret.contains("synthetic-key"));
-        assert_eq!(
-            crypto::decrypt_secret("test-master", &secret).unwrap(),
-            "synthetic-key"
-        );
-    }
-}
-
 #[derive(serde::Serialize)]
 pub struct CreatedProviderBundle {
     pub id: i64,
@@ -150,6 +24,21 @@ impl Database {
         now_ms: i64,
     ) -> Result<CreatedProviderBundle, DbError> {
         let p = bundle.provider;
+        let encrypted_proxy = match p
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => Some(
+                crypto::encrypt_secret(master_key, url).map_err(|e| DbError::new(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let cost_multiplier_str = p
+            .cost_multiplier
+            .filter(|d| *d > rust_decimal::Decimal::ZERO && *d != rust_decimal::Decimal::ONE)
+            .map(|d| d.normalize().to_string());
         let encrypted = bundle
             .keys
             .iter()
@@ -174,8 +63,8 @@ impl Database {
                 });
                 query.push(" RETURNING id");
                 let id: i64 = query.build_query_scalar().fetch_one(&mut *tx).await?;
-                let mut options=QueryBuilder::<$db>::new("INSERT INTO upstream_request_options (provider_id,timeout_ms,endpoint_failover) ");
-                options.push_values([()],|mut row,()| { row.push_bind(id).push_bind(p.request_timeout_ms.map(|n|n as i64)).push_bind(p.endpoint_failover); });
+                let mut options=QueryBuilder::<$db>::new("INSERT INTO upstream_request_options (provider_id,timeout_ms,endpoint_failover,proxy_url_enc,cost_multiplier) ");
+                options.push_values([()],|mut row,()| { row.push_bind(id).push_bind(p.request_timeout_ms.map(|n|n as i64)).push_bind(p.endpoint_failover).push_bind(&encrypted_proxy).push_bind(&cost_multiplier_str); });
                 options.build().execute(&mut *tx).await?;
                 for (group_id, priority) in bundle.groups {
                     let mut query = QueryBuilder::<$db>::new("INSERT INTO provider_group_providers (group_id, provider_id, priority_override, created_at_ms, updated_at_ms) ");
@@ -295,5 +184,133 @@ impl Database {
             Self::Sqlite(pool) => reorder!(pool, Sqlite, "BEGIN IMMEDIATE"),
             Self::Postgres(pool) => reorder!(pool, Postgres, "BEGIN"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bundle_rolls_back_on_failure_and_ordering_rejects_foreign_ids() {
+        let db = Database::connect("sqlite::memory:", 1).await.unwrap();
+        db.migrate().await.unwrap();
+        let provider = UpstreamProvider {
+            request_timeout_ms: None,
+            endpoint_failover: true,
+            proxy_url: None,
+            cost_multiplier: None,
+            id: 0,
+            name: "test".into(),
+            provider_type: "openai".into(),
+            enabled: true,
+            priority: 100,
+            weight: 1,
+            supports_include_usage: true,
+            websocket_enabled: false,
+            beta_features: Vec::new(),
+            request_overrides: RequestOverrides::default(),
+            key_selection_strategy: "ordered".into(),
+            max_attempts: 8,
+            max_concurrency: None,
+            circuit_breaker_enabled: true,
+            circuit_breaker_failure_threshold: 3,
+            circuit_breaker_open_ms: 30_000,
+            circuit_breaker_half_open_success_threshold: 2,
+        };
+        let endpoints = [1, 2].map(|n| UpstreamEndpoint {
+            id: 0,
+            provider_id: 0,
+            name: format!("endpoint {n}"),
+            base_url: "https://example.invalid/v1".into(),
+            enabled: true,
+            priority: n * 10,
+            weight: 1,
+        });
+        let keys = [UpstreamKey {
+            id: 0,
+            provider_id: 0,
+            name: "key".into(),
+            secret: "synthetic-key".into(),
+            enabled: true,
+            priority: 10,
+            weight: 1,
+        }];
+        let group = db.list_provider_groups().await.unwrap()[0].id;
+        let failed = db
+            .insert_provider_bundle(
+                ProviderBundle {
+                    legacy_route_weighted: false,
+                    provider: &provider,
+                    groups: &[(group, None), (group, None)],
+                    endpoints: &endpoints,
+                    keys: &keys,
+                },
+                "test-master",
+                0,
+            )
+            .await;
+        assert!(failed.is_err());
+        assert!(db.list_upstream_providers().await.unwrap().is_empty());
+        assert!(db.list_upstream_endpoints().await.unwrap().is_empty());
+        assert!(db.list_upstream_keys_meta().await.unwrap().is_empty());
+
+        let created = db
+            .insert_provider_bundle(
+                ProviderBundle {
+                    legacy_route_weighted: false,
+                    provider: &provider,
+                    groups: &[(group, None)],
+                    endpoints: &endpoints,
+                    keys: &keys,
+                },
+                "test-master",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.endpoint_ids.len(), 2);
+        assert_eq!(created.key_ids.len(), 1);
+        assert_eq!(
+            db.list_upstream_providers().await.unwrap()[0].max_attempts,
+            8
+        );
+        assert!(
+            !db.reorder_provider_children(created.id, false, &[created.endpoint_ids[1], 99999], 1)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.list_upstream_endpoints_by_provider(created.id)
+                .await
+                .unwrap()[0]
+                .id,
+            created.endpoint_ids[0]
+        );
+        let reversed = [created.endpoint_ids[1], created.endpoint_ids[0]];
+        assert!(
+            db.reorder_provider_children(created.id, false, &reversed, 2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.list_upstream_endpoints_by_provider(created.id)
+                .await
+                .unwrap()[0]
+                .id,
+            reversed[0]
+        );
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let secret: String = sqlx::query_scalar("SELECT secret_enc FROM upstream_keys")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(!secret.contains("synthetic-key"));
+        assert_eq!(
+            crypto::decrypt_secret("test-master", &secret).unwrap(),
+            "synthetic-key"
+        );
     }
 }

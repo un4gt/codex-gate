@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::affinity::AffinityBook;
 use crate::cache::Caches;
+use crate::cli_auth::CliAuthManager;
 use crate::codex_oauth::CodexOAuthManager;
 use crate::config::Config;
 use crate::db::Database;
@@ -29,6 +30,7 @@ pub struct AppState {
     pub provider_runtime: Arc<ProviderRuntimeBook>,
     pub quota: Arc<QuotaBook>,
     pub api_key_usage: crate::api_key_usage::ApiKeyUsageLimiter,
+    pub cli_auth: CliAuthManager,
     pub codex_oauth: CodexOAuthManager,
     pub metrics: Arc<Metrics>,
     pub system_status: SystemStatusMonitor,

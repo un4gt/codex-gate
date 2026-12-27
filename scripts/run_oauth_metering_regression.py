@@ -553,7 +553,7 @@ def main():
     binary = target_dir / 'debug' / ('backend.exe' if os.name == 'nt' else 'backend')
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
-    with tempfile.TemporaryDirectory(prefix='little-gate-metering-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='faro-metering-') as tmp:
         port = free_port()
         db = Path(tmp) / 'gateway.sqlite'
         env = {**os.environ, 'LISTEN_ADDR': f'127.0.0.1:{port}', 'PRICE_SYNC_ENABLED': 'false', 'CODEX_CLIENT_VERSION_AUTO_SYNC': 'false', 'DB_DSN': f'sqlite://{db}', 'ADMIN_TOKEN': ADMIN,

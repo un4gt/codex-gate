@@ -1,5 +1,5 @@
 ---
-preheader: "little-gate notification: {{ rule.name }}"
+preheader: "Faro notification: {{ rule.name }}"
 lang: en-US
 ---
 
@@ -40,5 +40,5 @@ Requests **{{ display.requests }}** · Failed **{{ display.failed }}** · Tokens
 {% endif %}
 
 ::: footer
-Sent automatically by little-gate · instance {{ instance.id }}
+Sent automatically by Faro · instance {{ instance.id }}
 :::

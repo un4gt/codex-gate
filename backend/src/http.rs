@@ -63,9 +63,20 @@ pub fn bearer_token(req: &Request<Incoming>) -> Option<&str> {
     Some(rest)
 }
 
-/// Client credential extraction for proxy endpoints. Anthropic SDKs send
-/// x-api-key, while OpenAI-compatible clients use Authorization: Bearer.
+/// Client credential extraction for proxy endpoints. Gemini SDKs send
+/// x-goog-api-key, Anthropic SDKs send x-api-key, while OpenAI-compatible
+/// clients use Authorization: Bearer.
 pub fn api_key_token(req: &Request<Incoming>) -> Option<&str> {
+    if let Some(raw) = req
+        .headers()
+        .get("x-goog-api-key")
+        .and_then(|value| value.to_str().ok())
+    {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return Some(raw);
+        }
+    }
     if let Some(raw) = req
         .headers()
         .get("x-api-key")
@@ -77,6 +88,19 @@ pub fn api_key_token(req: &Request<Incoming>) -> Option<&str> {
         }
     }
     bearer_token(req)
+}
+
+pub fn gemini_error(status: StatusCode, message: impl Into<String>) -> HttpResponse {
+    json(
+        status,
+        &serde_json::json!({
+            "error": {
+                "code": status.as_u16(),
+                "message": message.into(),
+                "status": crate::gemini::error_status_string(status),
+            }
+        }),
+    )
 }
 
 pub fn anthropic_error(

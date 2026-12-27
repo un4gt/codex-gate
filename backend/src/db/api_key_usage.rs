@@ -5,7 +5,9 @@ use rust_decimal::Decimal;
 use sqlx::Row;
 
 use super::{Database, DbError};
-use crate::api_key_usage::{ApiKeyLimit, ApiKeyUsage};
+use crate::api_key_usage::{
+    ApiKeyLimit, ApiKeyPolicyLimits, ApiKeyUsage, ApiKeyWindowSpend, window_boundaries_ms,
+};
 use crate::pricing::{PriceCard, PricedCost};
 use crate::types::Usage;
 
@@ -17,6 +19,33 @@ CREATE TABLE IF NOT EXISTS api_key_lifetime_usage (
   priced_tokens BIGINT NOT NULL DEFAULT 0,
   cost_usd TEXT
 )
+"#;
+
+const CREATE_POLICY_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS api_key_policies (
+  api_key_id BIGINT PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE,
+  policy_json TEXT NOT NULL
+)
+"#;
+
+const CREATE_SPEND_EVENTS_TABLE_SQLITE: &str = r#"
+CREATE TABLE IF NOT EXISTS api_key_spend_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  api_key_id BIGINT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  time_ms BIGINT NOT NULL,
+  cost_usd TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_key_spend_events_key_time ON api_key_spend_events(api_key_id, time_ms DESC);
+"#;
+
+const CREATE_SPEND_EVENTS_TABLE_POSTGRES: &str = r#"
+CREATE TABLE IF NOT EXISTS api_key_spend_events (
+  id BIGSERIAL PRIMARY KEY,
+  api_key_id BIGINT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  time_ms BIGINT NOT NULL,
+  cost_usd TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_key_spend_events_key_time ON api_key_spend_events(api_key_id, time_ms DESC);
 "#;
 
 pub(super) fn decode_limit(value: Option<String>) -> Result<Option<ApiKeyLimit>, DbError> {
@@ -196,11 +225,19 @@ impl Database {
                         .execute(&mut *tx)
                         .await?;
                 }
+                sqlx::query(CREATE_POLICY_TABLE).execute(&mut *tx).await?;
+                sqlx::raw_sql(CREATE_SPEND_EVENTS_TABLE_SQLITE)
+                    .execute(&mut *tx)
+                    .await?;
                 backfill_usage!(tx)
             }
             Self::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 sqlx::query("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS usage_limit TEXT")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(CREATE_POLICY_TABLE).execute(&mut *tx).await?;
+                sqlx::raw_sql(CREATE_SPEND_EVENTS_TABLE_POSTGRES)
                     .execute(&mut *tx)
                     .await?;
                 backfill_usage!(tx)
@@ -244,17 +281,165 @@ WHERE k.id = $1 AND k.enabled = TRUE AND (k.expires_at_ms IS NULL OR k.expires_a
         })
     }
 
+    pub async fn list_api_key_policies(&self) -> Result<HashMap<i64, ApiKeyPolicyLimits>, DbError> {
+        with_pool!(self, pool, {
+            let rows = sqlx::query("SELECT api_key_id, policy_json FROM api_key_policies")
+                .fetch_all(pool)
+                .await?;
+            let mut out = HashMap::with_capacity(rows.len());
+            for row in rows {
+                let id: i64 = row.get("api_key_id");
+                let raw: String = row.get("policy_json");
+                let policy: ApiKeyPolicyLimits =
+                    serde_json::from_str(&raw).map_err(|e| DbError::new(e.to_string()))?;
+                out.insert(id, policy);
+            }
+            Ok(out)
+        })
+    }
+
+    pub async fn get_api_key_policy(&self, key_id: i64) -> Result<ApiKeyPolicyLimits, DbError> {
+        with_pool!(self, pool, {
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT policy_json FROM api_key_policies WHERE api_key_id = $1",
+            )
+            .bind(key_id)
+            .fetch_optional(pool)
+            .await?;
+            match raw {
+                Some(json) => serde_json::from_str(&json).map_err(|e| DbError::new(e.to_string())),
+                None => Ok(ApiKeyPolicyLimits::default()),
+            }
+        })
+    }
+
+    pub async fn save_api_key_policy(
+        &self,
+        key_id: i64,
+        policy: &ApiKeyPolicyLimits,
+    ) -> Result<(), DbError> {
+        with_pool!(self, pool, {
+            if policy.is_empty() {
+                sqlx::query("DELETE FROM api_key_policies WHERE api_key_id = $1")
+                    .bind(key_id)
+                    .execute(pool)
+                    .await?;
+            } else {
+                let json =
+                    serde_json::to_string(policy).map_err(|e| DbError::new(e.to_string()))?;
+                sqlx::query(
+                    "INSERT INTO api_key_policies (api_key_id, policy_json) VALUES ($1, $2) \
+                     ON CONFLICT(api_key_id) DO UPDATE SET policy_json = excluded.policy_json",
+                )
+                .bind(key_id)
+                .bind(json)
+                .execute(pool)
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
+    pub async fn get_api_key_window_spend(
+        &self,
+        key_id: i64,
+        now_ms: i64,
+    ) -> Result<ApiKeyWindowSpend, DbError> {
+        let bounds = window_boundaries_ms(now_ms);
+        let earliest = bounds.earliest_ms();
+        with_pool!(self, pool, {
+            let rows = sqlx::query(
+                "SELECT time_ms, cost_usd FROM api_key_spend_events WHERE api_key_id = $1 AND time_ms >= $2",
+            )
+            .bind(key_id)
+            .bind(earliest)
+            .fetch_all(pool)
+            .await?;
+            let mut spend = ApiKeyWindowSpend::default();
+            for row in rows {
+                let ts: i64 = row.get("time_ms");
+                let raw: String = row.get("cost_usd");
+                let Ok(amount) = Decimal::from_str(raw.trim()) else {
+                    continue;
+                };
+                if amount <= Decimal::ZERO {
+                    continue;
+                }
+                if ts >= bounds.rolling_5h_ms {
+                    spend.spend_5h_usd += amount;
+                }
+                if ts >= bounds.daily_ms {
+                    spend.spend_daily_usd += amount;
+                }
+                if ts >= bounds.weekly_ms {
+                    spend.spend_weekly_usd += amount;
+                }
+                if ts >= bounds.monthly_ms {
+                    spend.spend_monthly_usd += amount;
+                }
+            }
+            Ok(spend)
+        })
+    }
+
+    pub async fn list_all_api_key_window_spend(
+        &self,
+        now_ms: i64,
+    ) -> Result<HashMap<i64, ApiKeyWindowSpend>, DbError> {
+        let bounds = window_boundaries_ms(now_ms);
+        let earliest = bounds.earliest_ms();
+        with_pool!(self, pool, {
+            let rows = sqlx::query(
+                "SELECT api_key_id, time_ms, cost_usd FROM api_key_spend_events WHERE time_ms >= $1",
+            )
+            .bind(earliest)
+            .fetch_all(pool)
+            .await?;
+            let mut out: HashMap<i64, ApiKeyWindowSpend> = HashMap::new();
+            for row in rows {
+                let key_id: i64 = row.get("api_key_id");
+                let ts: i64 = row.get("time_ms");
+                let raw: String = row.get("cost_usd");
+                let Ok(amount) = Decimal::from_str(raw.trim()) else {
+                    continue;
+                };
+                if amount <= Decimal::ZERO {
+                    continue;
+                }
+                let spend = out.entry(key_id).or_default();
+                if ts >= bounds.rolling_5h_ms {
+                    spend.spend_5h_usd += amount;
+                }
+                if ts >= bounds.daily_ms {
+                    spend.spend_daily_usd += amount;
+                }
+                if ts >= bounds.weekly_ms {
+                    spend.spend_weekly_usd += amount;
+                }
+                if ts >= bounds.monthly_ms {
+                    spend.spend_monthly_usd += amount;
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub async fn add_api_key_usage(
         &self,
         key_id: i64,
         usage: &Usage,
         cost: Option<PricedCost>,
+        now_ms: i64,
     ) -> Result<(), DbError> {
         let (begin, lock) = match self {
             Self::Sqlite(_) => ("BEGIN IMMEDIATE", ""),
             Self::Postgres(_) => ("BEGIN", " FOR UPDATE"),
         };
         let tokens = ApiKeyUsage::tokens(usage);
+        let delta_cost_usd = cost
+            .map(|c| c.input_usd + c.output_usd)
+            .filter(|amount| *amount > Decimal::ZERO);
+        let prune_before_ms = now_ms.saturating_sub(35 * 86_400_000);
         with_pool!(self, pool, {
             let mut tx = pool.begin_with(begin).await?;
             sqlx::query(
@@ -287,6 +472,23 @@ WHERE k.id = $1 AND k.enabled = TRUE AND (k.expires_at_ms IS NULL OR k.expires_a
                 .bind(key_id)
                 .execute(&mut *tx)
                 .await?;
+                if let Some(delta) = delta_cost_usd {
+                    sqlx::query(
+                        "INSERT INTO api_key_spend_events (api_key_id, time_ms, cost_usd) VALUES ($1, $2, $3)",
+                    )
+                    .bind(key_id)
+                    .bind(now_ms)
+                    .bind(delta.normalize().to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                    let _ = sqlx::query(
+                        "DELETE FROM api_key_spend_events WHERE api_key_id = $1 AND time_ms < $2",
+                    )
+                    .bind(key_id)
+                    .bind(prune_before_ms)
+                    .execute(&mut *tx)
+                    .await;
+                }
             }
             tx.commit().await?;
             Ok(())

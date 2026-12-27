@@ -20,10 +20,10 @@ use crate::request_overrides::RequestOverrides;
 use crate::types::{
     ApiKeyAuth, GatewayModelPolicy, ModelAlias, ModelAliasTarget, ModelPrice, ModelRoute,
     PricingReconciliationKeyRow, PricingUsageGroupRow, ProviderGroup, ProviderGroupMembership,
-    ProviderGroupRef, ProviderModel, RequestLogRow, RuntimeSettingRow, StatsDailyRow,
-    StatsEventRow, StatsHourlyRow, StatsOverviewAggRow, StatsProviderUsageTotalsRow,
-    StatsUsageBreakdownRow, UpstreamEndpoint, UpstreamKey, UpstreamKeyMeta, UpstreamKeyModel,
-    UpstreamProvider,
+    ProviderGroupRef, ProviderModel, RequestLogRow, RuntimeSettingRow, StatsApiKeyBreakdownRow,
+    StatsDailyRow, StatsEventRow, StatsHourlyRow, StatsOverviewAggRow, StatsProviderUsageTotalsRow,
+    StatsSeriesCostGroupRow, StatsUpstreamKeyUsageRow, StatsUsageBreakdownRow, UpstreamEndpoint,
+    UpstreamKey, UpstreamKeyMeta, UpstreamKeyModel, UpstreamProvider,
 };
 
 const REQUEST_LOG_SELECT_COLUMNS: &str = r#"
@@ -239,6 +239,7 @@ LIMIT 1
                     id: row.get::<i64, _>("id"),
                     created_at_ms: row.get("created_at_ms"),
                     usage_limit: api_key_usage::decode_limit(row.get("usage_limit"))?,
+                    policy_limits: crate::api_key_usage::ApiKeyPolicyLimits::default(),
                     enabled: row.get::<i64, _>("enabled") != 0,
                     expires_at_ms: row.get::<Option<i64>, _>("expires_at_ms"),
                     log_enabled: row.get::<i64, _>("log_enabled") != 0,
@@ -268,6 +269,7 @@ LIMIT 1
                     id: row.get::<i64, _>("id"),
                     created_at_ms: row.get("created_at_ms"),
                     usage_limit: api_key_usage::decode_limit(row.get("usage_limit"))?,
+                    policy_limits: crate::api_key_usage::ApiKeyPolicyLimits::default(),
                     enabled: row.get::<bool, _>("enabled"),
                     expires_at_ms: row.get::<Option<i64>, _>("expires_at_ms"),
                     log_enabled: row.get::<bool, _>("log_enabled"),
@@ -280,6 +282,7 @@ LIMIT 1
         if let Some(value) = item.as_mut() {
             value.provider_groups = self.list_api_key_provider_groups(value.id).await?;
             value.allowed_provider_ids = self.allowed_provider_ids(value.id).await?;
+            value.policy_limits = self.get_api_key_policy(value.id).await?;
         }
         Ok(item)
     }
@@ -352,6 +355,7 @@ ORDER BY id DESC
                             id: row.get::<i64, _>("id"),
                             created_at_ms: row.get("created_at_ms"),
                             usage_limit: api_key_usage::decode_limit(row.get("usage_limit"))?,
+                            policy_limits: crate::api_key_usage::ApiKeyPolicyLimits::default(),
                             enabled: row.get::<i64, _>("enabled") != 0,
                             expires_at_ms: row.get::<Option<i64>, _>("expires_at_ms"),
                             log_enabled: row.get::<i64, _>("log_enabled") != 0,
@@ -378,6 +382,7 @@ ORDER BY id DESC
                             id: row.get::<i64, _>("id"),
                             created_at_ms: row.get("created_at_ms"),
                             usage_limit: api_key_usage::decode_limit(row.get("usage_limit"))?,
+                            policy_limits: crate::api_key_usage::ApiKeyPolicyLimits::default(),
                             enabled: row.get::<bool, _>("enabled"),
                             expires_at_ms: row.get::<Option<i64>, _>("expires_at_ms"),
                             log_enabled: row.get::<bool, _>("log_enabled"),
@@ -390,9 +395,11 @@ ORDER BY id DESC
             }
         };
         let groups_by_key = self.list_all_api_key_provider_groups().await?;
+        let policies_by_key = self.list_api_key_policies().await?;
         for item in &mut items {
             item.provider_groups = groups_by_key.get(&item.id).cloned().unwrap_or_default();
             item.allowed_provider_ids = self.allowed_provider_ids(item.id).await?;
+            item.policy_limits = policies_by_key.get(&item.id).copied().unwrap_or_default();
         }
         Ok(items)
     }
@@ -418,6 +425,7 @@ LIMIT 1
                     id: row.get::<i64, _>("id"),
                     created_at_ms: row.get("created_at_ms"),
                     usage_limit: api_key_usage::decode_limit(row.get("usage_limit"))?,
+                    policy_limits: crate::api_key_usage::ApiKeyPolicyLimits::default(),
                     enabled: row.get::<i64, _>("enabled") != 0,
                     expires_at_ms: row.get::<Option<i64>, _>("expires_at_ms"),
                     log_enabled: row.get::<i64, _>("log_enabled") != 0,
@@ -445,6 +453,7 @@ LIMIT 1
                     id: row.get::<i64, _>("id"),
                     created_at_ms: row.get("created_at_ms"),
                     usage_limit: api_key_usage::decode_limit(row.get("usage_limit"))?,
+                    policy_limits: crate::api_key_usage::ApiKeyPolicyLimits::default(),
                     enabled: row.get::<bool, _>("enabled"),
                     expires_at_ms: row.get::<Option<i64>, _>("expires_at_ms"),
                     log_enabled: row.get::<bool, _>("log_enabled"),
@@ -457,6 +466,7 @@ LIMIT 1
         if let Some(value) = item.as_mut() {
             value.provider_groups = self.list_api_key_provider_groups(value.id).await?;
             value.allowed_provider_ids = self.allowed_provider_ids(value.id).await?;
+            value.policy_limits = self.get_api_key_policy(value.id).await?;
         }
         Ok(item)
     }
@@ -1653,6 +1663,49 @@ WHERE id = $7
         }
     }
 
+    pub async fn aggregate_stats_series_cost_groups(
+        &self,
+        time_from_ms: i64,
+        time_to_ms: i64,
+        interval_ms: i64,
+    ) -> Result<Vec<StatsSeriesCostGroupRow>, DbError> {
+        match self {
+            Database::Sqlite(pool) => {
+                aggregate_stats_series_cost_groups_sqlite(
+                    pool,
+                    time_from_ms,
+                    time_to_ms,
+                    interval_ms,
+                )
+                .await
+            }
+            Database::Postgres(pool) => {
+                aggregate_stats_series_cost_groups_postgres(
+                    pool,
+                    time_from_ms,
+                    time_to_ms,
+                    interval_ms,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn aggregate_stats_api_key_breakdown(
+        &self,
+        time_from_ms: i64,
+        time_to_ms: i64,
+    ) -> Result<Vec<StatsApiKeyBreakdownRow>, DbError> {
+        match self {
+            Database::Sqlite(pool) => {
+                aggregate_stats_api_key_breakdown_sqlite(pool, time_from_ms, time_to_ms).await
+            }
+            Database::Postgres(pool) => {
+                aggregate_stats_api_key_breakdown_postgres(pool, time_from_ms, time_to_ms).await
+            }
+        }
+    }
+
     #[cfg(test)]
     pub async fn aggregate_stats_events_range(
         &self,
@@ -1718,6 +1771,20 @@ WHERE id = $7
         match self {
             Database::Sqlite(pool) => aggregate_stats_provider_usage_totals_sqlite(pool).await,
             Database::Postgres(pool) => aggregate_stats_provider_usage_totals_postgres(pool).await,
+        }
+    }
+
+    pub async fn aggregate_stats_upstream_key_usage_totals(
+        &self,
+        provider_id: i64,
+    ) -> Result<Vec<StatsUpstreamKeyUsageRow>, DbError> {
+        match self {
+            Database::Sqlite(pool) => {
+                aggregate_stats_upstream_key_usage_totals_sqlite(pool, provider_id).await
+            }
+            Database::Postgres(pool) => {
+                aggregate_stats_upstream_key_usage_totals_postgres(pool, provider_id).await
+            }
         }
     }
 
@@ -1859,6 +1926,8 @@ ORDER BY priority ASC, id ASC
                     .map(|row| UpstreamProvider {
                         request_timeout_ms: None,
                         endpoint_failover: true,
+                        proxy_url: None,
+                        cost_multiplier: None,
                         id: row.get::<i64, _>("id"),
                         name: row.get::<String, _>("name"),
                         provider_type: row.get::<String, _>("provider_type"),
@@ -1905,6 +1974,8 @@ ORDER BY priority ASC, id ASC
                     .map(|row| UpstreamProvider {
                         request_timeout_ms: None,
                         endpoint_failover: true,
+                        proxy_url: None,
+                        cost_multiplier: None,
                         id: row.get::<i64, _>("id"),
                         name: row.get::<String, _>("name"),
                         provider_type: row.get::<String, _>("provider_type"),
@@ -4026,6 +4097,7 @@ SELECT
   NULLIF(event.price_version_id, 0) AS price_version_id,
   CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
   COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END) AS failed_requests,
+  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0) AS duration_ms_sum,
   COUNT(*) AS request_count,
   COALESCE(SUM(event.input_tokens), 0) AS input_tokens,
   COALESCE(SUM(event.output_tokens), 0) AS output_tokens,
@@ -4062,6 +4134,7 @@ ORDER BY (
         .map(|row| StatsUsageBreakdownRow {
             usage_observed: row.get("usage_observed"),
             failed_requests: row.get("failed_requests"),
+            duration_ms_sum: row.get("duration_ms_sum"),
             model: row.get::<Option<String>, _>("model"),
             provider_id: row.get::<Option<i64>, _>("provider_id"),
             provider_name: Some(row.get::<String, _>("provider_name"))
@@ -4093,6 +4166,7 @@ SELECT
   NULLIF(event.price_version_id, 0) AS price_version_id,
   CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
   COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END)::BIGINT AS failed_requests,
+  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0)::BIGINT AS duration_ms_sum,
   COUNT(*)::BIGINT AS request_count,
   COALESCE(SUM(event.input_tokens), 0)::BIGINT AS input_tokens,
   COALESCE(SUM(event.output_tokens), 0)::BIGINT AS output_tokens,
@@ -4129,6 +4203,7 @@ ORDER BY (
         .map(|row| StatsUsageBreakdownRow {
             usage_observed: row.get("usage_observed"),
             failed_requests: row.get("failed_requests"),
+            duration_ms_sum: row.get("duration_ms_sum"),
             model: row.get::<Option<String>, _>("model"),
             provider_id: row.get::<Option<i64>, _>("provider_id"),
             provider_name: Some(row.get::<String, _>("provider_name"))
@@ -4208,6 +4283,72 @@ GROUP BY provider_id
             cache_read_input_tokens: row.get::<i64, _>("cache_read_input_tokens"),
             cache_creation_input_tokens: row.get::<i64, _>("cache_creation_input_tokens"),
             total_tokens: row.get::<i64, _>("total_tokens"),
+        })
+        .collect())
+}
+
+async fn aggregate_stats_upstream_key_usage_totals_sqlite(
+    pool: &SqlitePool,
+    provider_id: i64,
+) -> Result<Vec<StatsUpstreamKeyUsageRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  upstream_key_id,
+  COALESCE(SUM(request_success), 0) AS request_success,
+  COALESCE(SUM(request_failed), 0) AS request_failed,
+  COALESCE(SUM(input_tokens + output_tokens + cache_read_input_tokens + cache_creation_input_tokens), 0) AS total_tokens,
+  MAX(bucket_ms) AS last_bucket_ms
+FROM stats_hourly
+WHERE provider_id = ? AND upstream_key_id > 0
+GROUP BY upstream_key_id
+"#,
+    )
+    .bind(provider_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| StatsUpstreamKeyUsageRow {
+            upstream_key_id: row.get::<i64, _>("upstream_key_id"),
+            request_success: row.get::<i64, _>("request_success"),
+            request_failed: row.get::<i64, _>("request_failed"),
+            total_tokens: row.get::<i64, _>("total_tokens"),
+            last_bucket_ms: row.get::<Option<i64>, _>("last_bucket_ms"),
+        })
+        .collect())
+}
+
+async fn aggregate_stats_upstream_key_usage_totals_postgres(
+    pool: &PgPool,
+    provider_id: i64,
+) -> Result<Vec<StatsUpstreamKeyUsageRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  upstream_key_id,
+  COALESCE(SUM(request_success), 0)::BIGINT AS request_success,
+  COALESCE(SUM(request_failed), 0)::BIGINT AS request_failed,
+  COALESCE(SUM(input_tokens::BIGINT + output_tokens::BIGINT + cache_read_input_tokens::BIGINT + cache_creation_input_tokens::BIGINT), 0)::BIGINT AS total_tokens,
+  MAX(bucket_ms)::BIGINT AS last_bucket_ms
+FROM stats_hourly
+WHERE provider_id = $1 AND upstream_key_id > 0
+GROUP BY upstream_key_id
+"#,
+    )
+    .bind(provider_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| StatsUpstreamKeyUsageRow {
+            upstream_key_id: row.get::<i64, _>("upstream_key_id"),
+            request_success: row.get::<i64, _>("request_success"),
+            request_failed: row.get::<i64, _>("request_failed"),
+            total_tokens: row.get::<i64, _>("total_tokens"),
+            last_bucket_ms: row.get::<Option<i64>, _>("last_bucket_ms"),
         })
         .collect())
 }
@@ -8380,6 +8521,17 @@ CREATE TABLE stats_events (
             .find(|row| row.provider_id == 3)
             .expect("provider 3 totals");
         assert_eq!(provider_3.request_count, 4);
+
+        let key_totals = db
+            .aggregate_stats_upstream_key_usage_totals(2)
+            .await
+            .expect("upstream key totals");
+        assert_eq!(key_totals.len(), 1);
+        assert_eq!(key_totals[0].upstream_key_id, 200);
+        assert_eq!(key_totals[0].request_success, 2);
+        assert_eq!(key_totals[0].request_failed, 0);
+        assert_eq!(key_totals[0].total_tokens, 38);
+        assert_eq!(key_totals[0].last_bucket_ms, Some(1_500));
     }
 
     #[tokio::test]
@@ -9952,6 +10104,218 @@ ORDER BY bucket_start_ms
                 row.get("bucket_start_ms"),
                 row_to_stats_overview_agg_postgres(row),
             )
+        })
+        .collect())
+}
+
+async fn aggregate_stats_series_cost_groups_sqlite(
+    pool: &SqlitePool,
+    time_from_ms: i64,
+    time_to_ms: i64,
+    interval_ms: i64,
+) -> Result<Vec<StatsSeriesCostGroupRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  ((time_ms + 28800000) / ?3) * ?3 - 28800000 AS bucket_start_ms,
+  provider_id,
+  NULLIF(price_version_id, 0) AS price_version_id,
+  CASE WHEN price_tier_index < 0 THEN NULL ELSE price_tier_index END AS price_tier_index,
+  COUNT(*) AS request_count,
+  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+  COALESCE(SUM(cache_read_input_tokens), 0) AS cache_read_input_tokens,
+  COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens
+FROM stats_events
+WHERE time_ms >= ?1 AND time_ms <= ?2 AND usage_observed != 0
+GROUP BY
+  bucket_start_ms,
+  provider_id,
+  price_version_id,
+  price_tier_index
+ORDER BY bucket_start_ms
+"#,
+    )
+    .bind(time_from_ms)
+    .bind(time_to_ms)
+    .bind(interval_ms)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StatsSeriesCostGroupRow {
+            bucket_start_ms: row.get("bucket_start_ms"),
+            provider_id: row.get("provider_id"),
+            price_version_id: row.get("price_version_id"),
+            price_tier_index: row.get("price_tier_index"),
+            request_count: row.get("request_count"),
+            input_tokens: row.get("input_tokens"),
+            output_tokens: row.get("output_tokens"),
+            cache_read_input_tokens: row.get("cache_read_input_tokens"),
+            cache_creation_input_tokens: row.get("cache_creation_input_tokens"),
+        })
+        .collect())
+}
+
+async fn aggregate_stats_series_cost_groups_postgres(
+    pool: &PgPool,
+    time_from_ms: i64,
+    time_to_ms: i64,
+    interval_ms: i64,
+) -> Result<Vec<StatsSeriesCostGroupRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  ((time_ms + 28800000) / $3) * $3 - 28800000 AS bucket_start_ms,
+  provider_id,
+  NULLIF(price_version_id, 0) AS price_version_id,
+  CASE WHEN price_tier_index < 0 THEN NULL ELSE price_tier_index END AS price_tier_index,
+  COUNT(*)::BIGINT AS request_count,
+  COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+  COALESCE(SUM(cache_read_input_tokens), 0)::BIGINT AS cache_read_input_tokens,
+  COALESCE(SUM(cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
+FROM stats_events
+WHERE time_ms >= $1 AND time_ms <= $2 AND usage_observed
+GROUP BY
+  bucket_start_ms,
+  provider_id,
+  price_version_id,
+  price_tier_index
+ORDER BY bucket_start_ms
+"#,
+    )
+    .bind(time_from_ms)
+    .bind(time_to_ms)
+    .bind(interval_ms)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StatsSeriesCostGroupRow {
+            bucket_start_ms: row.get("bucket_start_ms"),
+            provider_id: row.get("provider_id"),
+            price_version_id: row.get("price_version_id"),
+            price_tier_index: row.get("price_tier_index"),
+            request_count: row.get("request_count"),
+            input_tokens: row.get("input_tokens"),
+            output_tokens: row.get("output_tokens"),
+            cache_read_input_tokens: row.get("cache_read_input_tokens"),
+            cache_creation_input_tokens: row.get("cache_creation_input_tokens"),
+        })
+        .collect())
+}
+
+async fn aggregate_stats_api_key_breakdown_sqlite(
+    pool: &SqlitePool,
+    time_from_ms: i64,
+    time_to_ms: i64,
+) -> Result<Vec<StatsApiKeyBreakdownRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  event.api_key_id,
+  COALESCE(key.name, '') AS api_key_name,
+  event.provider_id,
+  event.usage_observed,
+  NULLIF(event.price_version_id, 0) AS price_version_id,
+  CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
+  COUNT(*) AS request_count,
+  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END) AS failed_requests,
+  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0) AS duration_ms_sum,
+  COALESCE(SUM(event.input_tokens), 0) AS input_tokens,
+  COALESCE(SUM(event.output_tokens), 0) AS output_tokens,
+  COALESCE(SUM(event.cache_read_input_tokens), 0) AS cache_read_input_tokens,
+  COALESCE(SUM(event.cache_creation_input_tokens), 0) AS cache_creation_input_tokens
+FROM stats_events event
+LEFT JOIN api_keys key ON key.id = event.api_key_id
+WHERE event.time_ms >= ?1 AND event.time_ms <= ?2
+GROUP BY
+  event.api_key_id,
+  key.name,
+  event.provider_id,
+  event.usage_observed,
+  event.price_version_id,
+  event.price_tier_index
+"#,
+    )
+    .bind(time_from_ms)
+    .bind(time_to_ms)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StatsApiKeyBreakdownRow {
+            api_key_id: row.get("api_key_id"),
+            api_key_name: Some(row.get::<String, _>("api_key_name")).filter(|s| !s.is_empty()),
+            provider_id: row.get("provider_id"),
+            usage_observed: row.get::<i64, _>("usage_observed") != 0,
+            price_version_id: row.get("price_version_id"),
+            price_tier_index: row.get("price_tier_index"),
+            request_count: row.get("request_count"),
+            failed_requests: row.get("failed_requests"),
+            duration_ms_sum: row.get("duration_ms_sum"),
+            input_tokens: row.get("input_tokens"),
+            output_tokens: row.get("output_tokens"),
+            cache_read_input_tokens: row.get("cache_read_input_tokens"),
+            cache_creation_input_tokens: row.get("cache_creation_input_tokens"),
+        })
+        .collect())
+}
+
+async fn aggregate_stats_api_key_breakdown_postgres(
+    pool: &PgPool,
+    time_from_ms: i64,
+    time_to_ms: i64,
+) -> Result<Vec<StatsApiKeyBreakdownRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  event.api_key_id,
+  COALESCE(key.name, '') AS api_key_name,
+  event.provider_id,
+  event.usage_observed,
+  NULLIF(event.price_version_id, 0) AS price_version_id,
+  CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
+  COUNT(*)::BIGINT AS request_count,
+  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END)::BIGINT AS failed_requests,
+  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0)::BIGINT AS duration_ms_sum,
+  COALESCE(SUM(event.input_tokens), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(event.output_tokens), 0)::BIGINT AS output_tokens,
+  COALESCE(SUM(event.cache_read_input_tokens), 0)::BIGINT AS cache_read_input_tokens,
+  COALESCE(SUM(event.cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
+FROM stats_events event
+LEFT JOIN api_keys key ON key.id = event.api_key_id
+WHERE event.time_ms >= $1 AND event.time_ms <= $2
+GROUP BY
+  event.api_key_id,
+  key.name,
+  event.provider_id,
+  event.usage_observed,
+  event.price_version_id,
+  event.price_tier_index
+"#,
+    )
+    .bind(time_from_ms)
+    .bind(time_to_ms)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StatsApiKeyBreakdownRow {
+            api_key_id: row.get("api_key_id"),
+            api_key_name: Some(row.get::<String, _>("api_key_name")).filter(|s| !s.is_empty()),
+            provider_id: row.get("provider_id"),
+            usage_observed: row.get("usage_observed"),
+            price_version_id: row.get("price_version_id"),
+            price_tier_index: row.get("price_tier_index"),
+            request_count: row.get("request_count"),
+            failed_requests: row.get("failed_requests"),
+            duration_ms_sum: row.get("duration_ms_sum"),
+            input_tokens: row.get("input_tokens"),
+            output_tokens: row.get("output_tokens"),
+            cache_read_input_tokens: row.get("cache_read_input_tokens"),
+            cache_creation_input_tokens: row.get("cache_creation_input_tokens"),
         })
         .collect())
 }

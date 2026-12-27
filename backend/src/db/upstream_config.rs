@@ -1,8 +1,29 @@
 use super::{Database, DbError};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamRequestOptions {
+    pub timeout_ms: Option<u64>,
+    pub endpoint_failover: bool,
+    pub proxy_url: Option<String>,
+    pub cost_multiplier: Option<Decimal>,
+}
+
+impl Default for UpstreamRequestOptions {
+    fn default() -> Self {
+        Self {
+            timeout_ms: None,
+            endpoint_failover: true,
+            proxy_url: None,
+            cost_multiplier: None,
+        }
+    }
+}
 
 macro_rules! with_pool {
     ($db:expr, $pool:ident, $body:block) => {
@@ -19,6 +40,97 @@ fn default_true() -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Returns true if `pattern` is a valid non-default wildcard model rule (contains `*`
+/// and at least one non-`*` character so it never shadows the `"*"` default route).
+pub fn is_valid_wildcard_model_name(pattern: &str) -> bool {
+    pattern.contains('*') && pattern.chars().any(|ch| ch != '*')
+}
+
+/// Linear-time glob match where `*` matches zero or more arbitrary characters.
+pub fn model_pattern_matches(pattern: &str, model: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == model;
+    }
+    let p = pattern.as_bytes();
+    let s = model.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = si;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            si = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn pattern_specificity(
+    policy: &RoutePolicy,
+) -> (
+    usize,
+    usize,
+    std::cmp::Reverse<usize>,
+    std::cmp::Reverse<&str>,
+) {
+    let literal_chars = policy.model_name.chars().filter(|ch| *ch != '*').count();
+    let prefix_len = policy
+        .model_name
+        .find('*')
+        .unwrap_or(policy.model_name.len());
+    let wildcards = policy.model_name.chars().filter(|ch| *ch == '*').count();
+    (
+        literal_chars,
+        prefix_len,
+        std::cmp::Reverse(wildcards),
+        std::cmp::Reverse(policy.model_name.as_str()),
+    )
+}
+
+/// Resolves the highest-precedence non-default route policy for `requested_model`.
+///
+/// Precedence:
+/// 1. Exact `model_name == requested_model` (even if disabled, so disabled exact rules keep their semantics).
+/// 2. Most-specific **enabled** wildcard pattern rule (`*` glob, excluding default route `"*"`),
+///    ordered by literal character count desc, literal prefix length desc, wildcard count asc, name asc.
+pub fn resolve_matching_policy<'a>(
+    policies: &'a HashMap<String, RoutePolicy>,
+    requested_model: &str,
+) -> Option<&'a RoutePolicy> {
+    if requested_model == "*" {
+        return policies.get("*");
+    }
+    if let Some(exact) = policies.get(requested_model) {
+        return Some(exact);
+    }
+    policies
+        .values()
+        .filter(|policy| {
+            policy.enabled
+                && policy.is_pattern()
+                && model_pattern_matches(&policy.model_name, requested_model)
+        })
+        .max_by(|a, b| pattern_specificity(a).cmp(&pattern_specificity(b)))
 }
 
 pub fn normalize_target_upstream_model(
@@ -62,14 +174,31 @@ pub struct RoutePolicy {
     pub mode: String,
     pub sticky: bool,
     pub failover: bool,
+    /// Cross-model automatic fallback (e.g. `gpt-5.4 -> gpt-5.3`). Disabled by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub model_fallback: bool,
     pub targets: Vec<RouteTarget>,
 }
 
 impl RoutePolicy {
+    pub fn is_pattern(&self) -> bool {
+        self.model_name != "*" && self.model_name.contains('*')
+    }
+
     pub fn has_model_mapping(&self) -> bool {
         self.targets
             .iter()
             .any(|target| target.effective_upstream_model(&self.model_name) != self.model_name)
+    }
+
+    /// Primary upstream model for an ordered rule (from the lowest-priority enabled target).
+    pub fn primary_upstream_model<'a>(&'a self, requested_model: &'a str) -> Option<&'a str> {
+        self.targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| target.enabled)
+            .min_by_key(|(idx, target)| (target.priority, *idx))
+            .map(|(_, target)| target.effective_upstream_model(requested_model))
     }
 }
 
@@ -128,7 +257,7 @@ impl Database {
 CREATE TABLE IF NOT EXISTS api_key_authorization (api_key_id BIGINT PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE, direct BOOLEAN NOT NULL DEFAULT FALSE);
 CREATE TABLE IF NOT EXISTS api_key_allowed_providers (api_key_id BIGINT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE, provider_id BIGINT NOT NULL REFERENCES upstream_providers(id) ON DELETE CASCADE, PRIMARY KEY(api_key_id,provider_id));
 CREATE TABLE IF NOT EXISTS model_route_policies (model_name TEXT PRIMARY KEY, data_json TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS upstream_request_options (provider_id BIGINT PRIMARY KEY REFERENCES upstream_providers(id) ON DELETE CASCADE, timeout_ms BIGINT, endpoint_failover BOOLEAN NOT NULL DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS upstream_request_options (provider_id BIGINT PRIMARY KEY REFERENCES upstream_providers(id) ON DELETE CASCADE, timeout_ms BIGINT, endpoint_failover BOOLEAN NOT NULL DEFAULT TRUE, proxy_url_enc TEXT, cost_multiplier TEXT);
 CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY REFERENCES upstream_providers(id) ON DELETE CASCADE, last_attempt_ms BIGINT, last_success_ms BIGINT, error TEXT);").execute(&mut *tx).await?;
             let exists = sqlx::query("SELECT version FROM upstream_migrations WHERE version=1")
                 .fetch_optional(&mut *tx)
@@ -167,6 +296,7 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
                     .into(),
                     sticky: true,
                     failover: true,
+                    model_fallback: false,
                     targets,
                 };
                 let data =
@@ -343,6 +473,7 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
                             mode: normalized_mode.to_string(),
                             sticky: default_sticky,
                             failover: default_failover,
+                            model_fallback: false,
                             targets: alias_targets,
                         }
                     };
@@ -370,8 +501,43 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
                     .await?;
             }
             tx.commit().await?;
-            Ok(())
-        })
+            Ok::<(), DbError>(())
+        })?;
+        match self {
+            Database::Sqlite(pool) => {
+                if !super::sqlite_column_exists(pool, "upstream_request_options", "proxy_url_enc")
+                    .await?
+                {
+                    sqlx::query(
+                        "ALTER TABLE upstream_request_options ADD COLUMN proxy_url_enc TEXT",
+                    )
+                    .execute(pool)
+                    .await?;
+                }
+                if !super::sqlite_column_exists(pool, "upstream_request_options", "cost_multiplier")
+                    .await?
+                {
+                    sqlx::query(
+                        "ALTER TABLE upstream_request_options ADD COLUMN cost_multiplier TEXT",
+                    )
+                    .execute(pool)
+                    .await?;
+                }
+            }
+            Database::Postgres(pool) => {
+                sqlx::query(
+                    "ALTER TABLE upstream_request_options ADD COLUMN IF NOT EXISTS proxy_url_enc TEXT",
+                )
+                .execute(pool)
+                .await?;
+                sqlx::query(
+                    "ALTER TABLE upstream_request_options ADD COLUMN IF NOT EXISTS cost_multiplier TEXT",
+                )
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
     }
     pub async fn delete_upstream_provider(&self, id: i64) -> Result<bool, DbError> {
         with_pool!(self, pool, {
@@ -412,32 +578,86 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
             Ok(deleted)
         })
     }
-    pub async fn request_options(&self) -> Result<HashMap<i64, (Option<u64>, bool)>, DbError> {
+    pub async fn request_options(
+        &self,
+        master_key: &str,
+    ) -> Result<HashMap<i64, UpstreamRequestOptions>, DbError> {
         with_pool!(self, pool, {
-            Ok(sqlx::query("SELECT * FROM upstream_request_options")
-                .fetch_all(pool)
-                .await?
-                .iter()
-                .map(|r| {
-                    (
-                        r.get("provider_id"),
-                        (
-                            r.get::<Option<i64>, _>("timeout_ms").map(|n| n as u64),
-                            r.get("endpoint_failover"),
-                        ),
-                    )
-                })
-                .collect())
+            let rows = sqlx::query(
+                "SELECT provider_id, timeout_ms, endpoint_failover, proxy_url_enc, cost_multiplier FROM upstream_request_options",
+            )
+            .fetch_all(pool)
+            .await?;
+            let mut out = HashMap::with_capacity(rows.len());
+            for r in rows {
+                let provider_id: i64 = r.get("provider_id");
+                let timeout_ms = r.get::<Option<i64>, _>("timeout_ms").map(|n| n as u64);
+                let endpoint_failover: bool = r.get("endpoint_failover");
+                let proxy_url = match r.get::<Option<String>, _>("proxy_url_enc") {
+                    Some(enc) if !enc.trim().is_empty() => {
+                        let decrypted = crate::crypto::decrypt_secret(master_key, &enc)
+                            .map_err(|e| DbError::new(e.to_string()))?;
+                        let trimmed = decrypted.trim().to_string();
+                        (!trimmed.is_empty()).then_some(trimmed)
+                    }
+                    _ => None,
+                };
+                let cost_multiplier = r
+                    .get::<Option<String>, _>("cost_multiplier")
+                    .and_then(|raw| Decimal::from_str(raw.trim()).ok())
+                    .filter(|d| *d > Decimal::ZERO);
+                out.insert(
+                    provider_id,
+                    UpstreamRequestOptions {
+                        timeout_ms,
+                        endpoint_failover,
+                        proxy_url,
+                        cost_multiplier,
+                    },
+                );
+            }
+            Ok(out)
         })
     }
     pub async fn save_request_options(
         &self,
+        master_key: &str,
         id: i64,
-        timeout: Option<u64>,
-        failover: bool,
+        options: &UpstreamRequestOptions,
     ) -> Result<(), DbError> {
+        let proxy_url_enc = match options
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => Some(
+                crate::crypto::encrypt_secret(master_key, url)
+                    .map_err(|e| DbError::new(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let cost_multiplier = options
+            .cost_multiplier
+            .filter(|d| *d > Decimal::ZERO && *d != Decimal::ONE)
+            .map(|d| d.normalize().to_string());
         with_pool!(self, pool, {
-            sqlx::query("INSERT INTO upstream_request_options VALUES ($1,$2,$3) ON CONFLICT(provider_id) DO UPDATE SET timeout_ms=excluded.timeout_ms,endpoint_failover=excluded.endpoint_failover").bind(id).bind(timeout.map(|n|n as i64)).bind(failover).execute(pool).await?;
+            sqlx::query(
+                "INSERT INTO upstream_request_options (provider_id, timeout_ms, endpoint_failover, proxy_url_enc, cost_multiplier) \
+                 VALUES ($1,$2,$3,$4,$5) \
+                 ON CONFLICT(provider_id) DO UPDATE SET \
+                 timeout_ms=excluded.timeout_ms, \
+                 endpoint_failover=excluded.endpoint_failover, \
+                 proxy_url_enc=excluded.proxy_url_enc, \
+                 cost_multiplier=excluded.cost_multiplier",
+            )
+            .bind(id)
+            .bind(options.timeout_ms.map(|n| n as i64))
+            .bind(options.endpoint_failover)
+            .bind(proxy_url_enc)
+            .bind(cost_multiplier)
+            .execute(pool)
+            .await?;
             Ok(())
         })
     }
@@ -757,6 +977,7 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
                 },
                 sticky,
                 failover,
+                model_fallback: false,
                 targets: dedupe_legacy_alias_targets(trimmed, &legacy_rows),
             };
             let data = serde_json::to_string(&policy).map_err(|e| DbError::new(e.to_string()))?;
@@ -914,8 +1135,16 @@ INSERT INTO model_alias_targets VALUES (1,1,1,'model',TRUE,100,4,0,0);").execute
         assert_eq!(states[&1]["last_success_ms"], success);
         assert_eq!(states[&1]["last_attempt_ms"], 456);
         assert!(states[&1]["error"].is_string());
-        db.save_request_options(1, Some(1234), false).await.unwrap();
-        assert_eq!(db.request_options().await.unwrap()[&1], (Some(1234), false));
+        let opts = UpstreamRequestOptions {
+            timeout_ms: Some(1234),
+            endpoint_failover: false,
+            proxy_url: Some("socks5h://u:p@127.0.0.1:1080".to_string()),
+            cost_multiplier: Some(Decimal::new(5, 1)),
+        };
+        db.save_request_options("test-master", 1, &opts)
+            .await
+            .unwrap();
+        assert_eq!(db.request_options("test-master").await.unwrap()[&1], opts);
     }
 
     #[tokio::test]
@@ -933,6 +1162,7 @@ INSERT INTO model_alias_targets VALUES (1,1,1,'model',TRUE,100,4,0,0);").execute
             mode: "ordered".into(),
             sticky: true,
             failover: true,
+            model_fallback: false,
             targets: vec![RouteTarget {
                 provider_id: 1,
                 upstream_model: Some("model-a".into()),
@@ -1001,5 +1231,68 @@ INSERT INTO model_alias_targets VALUES (1,1,1,'model',TRUE,100,4,0,0);").execute
                 .contains_key("legacy-alias")
         );
         assert!(db.list_model_aliases().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn wildcard_model_matching_specificity_and_model_fallback_default_off() {
+        assert!(is_valid_wildcard_model_name("gpt-5*"));
+        assert!(is_valid_wildcard_model_name("claude-*-sonnet"));
+        assert!(!is_valid_wildcard_model_name("gpt-5.4"));
+        assert!(!is_valid_wildcard_model_name("*"));
+        assert!(!is_valid_wildcard_model_name("**"));
+        assert!(!is_valid_wildcard_model_name("   "));
+
+        assert!(model_pattern_matches("gpt-5*", "gpt-5"));
+        assert!(model_pattern_matches("gpt-5*", "gpt-5.4-preview"));
+        assert!(!model_pattern_matches("gpt-5*", "gpt-4o"));
+        assert!(model_pattern_matches(
+            "claude-*-sonnet",
+            "claude-3-7-sonnet"
+        ));
+        assert!(!model_pattern_matches("claude-*-sonnet", "claude-3-7-opus"));
+
+        let legacy_json = r#"{"model_name":"gpt-main","enabled":true,"mode":"ordered","sticky":true,"failover":true,"targets":[{"provider_id":1,"upstream_model":"gpt-5.4","enabled":true,"priority":10,"weight":1}]}"#;
+        let parsed: RoutePolicy = serde_json::from_str(legacy_json).unwrap();
+        assert!(
+            !parsed.model_fallback,
+            "model_fallback must default to false"
+        );
+
+        let mk = |name: &str, enabled: bool| RoutePolicy {
+            model_name: name.to_string(),
+            enabled,
+            mode: "ordered".to_string(),
+            sticky: true,
+            failover: true,
+            model_fallback: false,
+            targets: vec![RouteTarget {
+                provider_id: 1,
+                upstream_model: None,
+                enabled: true,
+                priority: 10,
+                weight: 1,
+            }],
+        };
+        let mut policies = HashMap::new();
+        policies.insert("*".to_string(), mk("*", true));
+        policies.insert("gpt-*".to_string(), mk("gpt-*", true));
+        policies.insert("gpt-5*".to_string(), mk("gpt-5*", true));
+        policies.insert("gpt-5.4-*".to_string(), mk("gpt-5.4-*", false));
+        policies.insert("gpt-5.4".to_string(), mk("gpt-5.4", true));
+
+        assert_eq!(
+            resolve_matching_policy(&policies, "gpt-5.4").map(|p| p.model_name.as_str()),
+            Some("gpt-5.4")
+        );
+        // Disabled wildcard "gpt-5.4-*" must be skipped in favor of enabled "gpt-5*".
+        assert_eq!(
+            resolve_matching_policy(&policies, "gpt-5.4-mini").map(|p| p.model_name.as_str()),
+            Some("gpt-5*")
+        );
+        assert_eq!(
+            resolve_matching_policy(&policies, "gpt-4o").map(|p| p.model_name.as_str()),
+            Some("gpt-*")
+        );
+        assert!(resolve_matching_policy(&policies, "gemini-2.5-pro").is_none());
     }
 }

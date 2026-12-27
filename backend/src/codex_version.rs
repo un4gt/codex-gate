@@ -30,7 +30,7 @@ const TAG_PREFIX: &str = "rust-v";
 const MAX_VERSION_LEN: usize = 64;
 const LATEST_BODY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const LIST_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
-const GITHUB_USER_AGENT: &str = "little-gate";
+const GITHUB_USER_AGENT: &str = "faro";
 
 static SYNC_GATE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -354,6 +354,7 @@ async fn fetch_github_json(
     url: &str,
     timeout: Duration,
     max_bytes: usize,
+    proxy_url: Option<&str>,
 ) -> Result<Bytes, String> {
     tokio::time::timeout(timeout, async {
         let request = Request::builder()
@@ -365,7 +366,7 @@ async fn fetch_github_json(
             .body(Full::new(Bytes::new()))
             .map_err(|err| err.to_string())?;
         let response = client
-            .request(request)
+            .request_with_proxy(request, proxy_url)
             .await
             .map_err(|err| format!("GitHub release request failed: {err}"))?;
         if !response.status().is_success() {
@@ -395,9 +396,18 @@ async fn fetch_latest_stable_version_from(
     latest_url: &str,
     list_url: &str,
     timeout: Duration,
+    proxy_url: Option<&str>,
 ) -> Result<String, String> {
     let mut latest_error: Option<String> = None;
-    match fetch_github_json(client, latest_url, timeout, LATEST_BODY_MAX_BYTES).await {
+    match fetch_github_json(
+        client,
+        latest_url,
+        timeout,
+        LATEST_BODY_MAX_BYTES,
+        proxy_url,
+    )
+    .await
+    {
         Ok(bytes) => match serde_json::from_slice::<GitHubRelease>(&bytes) {
             Ok(release) => {
                 if let Some(version) = extract_stable_release_version(&[release]) {
@@ -413,7 +423,7 @@ async fn fetch_latest_stable_version_from(
         }
     }
 
-    match fetch_github_json(client, list_url, timeout, LIST_BODY_MAX_BYTES).await {
+    match fetch_github_json(client, list_url, timeout, LIST_BODY_MAX_BYTES, proxy_url).await {
         Ok(bytes) => {
             let releases = serde_json::from_slice::<Vec<GitHubRelease>>(&bytes)
                 .map_err(|err| format!("invalid GitHub releases list JSON: {err}"))?;
@@ -435,11 +445,13 @@ pub async fn sync_now(state: &SharedState) -> Result<CodexClientVersionView, Str
             .replace_codex_client_version(loaded.codex_client_version_config());
     }
 
+    let global_proxy = state.runtime_settings.outbound_proxy_url();
     let fetched = fetch_latest_stable_version_from(
         &state.upstream,
         GITHUB_LATEST_RELEASE_URL,
         GITHUB_RECENT_RELEASES_URL,
         SYNC_TIMEOUT,
+        global_proxy.as_deref(),
     )
     .await;
 
@@ -747,6 +759,7 @@ mod tests {
             &format!("http://{addr}/latest"),
             &format!("http://{addr}/list"),
             Duration::from_secs(2),
+            None,
         )
         .await
         .expect("synced version");

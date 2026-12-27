@@ -177,12 +177,12 @@ enabled = false
 name = "catalog-regression"
 base_url = "{base}"
 model_catalog_url = "{base}/models"
-env_key = "LITTLE_GATE_CATALOG_TEST_KEY"
+env_key = "FARO_CATALOG_TEST_KEY"
 wire_api = "responses"
 ''', encoding='utf-8')
     env = {key: value for key, value in os.environ.items()
            if key not in {'OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'}}
-    env.update(CODEX_HOME=str(home), LITTLE_GATE_CATALOG_TEST_KEY=test.token)
+    env.update(CODEX_HOME=str(home), FARO_CATALOG_TEST_KEY=test.token)
     version = subprocess.check_output([executable, '--version'], env=env, text=True).strip()
     with open(directory / 'codex-stderr.log', 'w+', encoding='utf-8') as log:
         process = subprocess.Popen([executable, 'app-server'], cwd=directory, env=env,
@@ -252,7 +252,7 @@ def main():
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
     try:
-        with tempfile.TemporaryDirectory(prefix='little-gate-catalog-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='faro-catalog-') as tmp:
             directory = Path(tmp)
             port = free_port()
             db = directory / 'gateway.sqlite'

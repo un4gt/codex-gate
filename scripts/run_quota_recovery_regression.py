@@ -254,7 +254,7 @@ def main():
     binary = target_dir / 'debug' / ('backend.exe' if os.name == 'nt' else 'backend')
     mock = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
     threading.Thread(target=mock.serve_forever, daemon=True).start()
-    with tempfile.TemporaryDirectory(prefix='little-gate-quota-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='faro-quota-') as tmp:
         port = free_port()
         db = Path(tmp) / 'gateway.sqlite'
         env = {

@@ -16,6 +16,7 @@ pub(crate) fn reasoning_effort(value: &Value) -> Option<String> {
         .filter(|value| !value.is_empty() && value.len() <= 64)
         .map(str::to_owned)
         .or_else(|| value.as_object().and_then(anthropic_reasoning_effort))
+        .or_else(|| value.as_object().and_then(crate::gemini::reasoning_effort))
 }
 
 /// Anthropic Messages has no `reasoning_effort`; Claude Code sends
@@ -88,7 +89,9 @@ fn output_item(value: &Value) -> bool {
 /// Keep the source so completed-output timing is not presented as an exact token arrival.
 /// Lifecycle/usage-only/error events and opaque encrypted reasoning are not output.
 pub(crate) fn output_event_kind(value: &Value) -> Option<&'static str> {
-    let kind = value.get("type").and_then(Value::as_str)?;
+    let Some(kind) = value.get("type").and_then(Value::as_str) else {
+        return crate::gemini::has_output(value).then_some("delta");
+    };
     if kind == "content_block_delta" {
         let delta = value.get("delta")?;
         let has_output = match delta.get("type").and_then(Value::as_str) {
@@ -340,6 +343,7 @@ pub(crate) fn event_usage(value: &Value) -> Option<Usage> {
         .and_then(|r| r.get("usage"))
         .and_then(parse_usage)
         .or_else(|| value.get("usage").and_then(parse_usage))
+        .or_else(|| crate::gemini::parse_usage(value))
 }
 
 fn messages_usage(value: &Value) -> Option<&Value> {
@@ -637,7 +641,10 @@ fn anthropic_error_status(value: &Value) -> Option<StatusCode> {
 
 fn status_from_value(value: Option<&Value>) -> Option<StatusCode> {
     let value = value?;
-    let status = value.get("status").or_else(|| value.get("status_code"))?;
+    let status = value
+        .get("status")
+        .or_else(|| value.get("status_code"))
+        .or_else(|| value.get("code"))?;
     let status = status.as_u64().or_else(|| {
         status
             .as_str()

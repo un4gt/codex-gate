@@ -20,6 +20,7 @@ pub struct AttemptBudget {
     deadline: Instant,
     setup_credit: bool,
     sent_by_provider: HashMap<i64, usize>,
+    sent_by_target: HashMap<(i64, String), usize>,
 }
 
 impl AttemptBudget {
@@ -29,6 +30,7 @@ impl AttemptBudget {
             deadline: Instant::now() + timeout,
             setup_credit: false,
             sent_by_provider: HashMap::new(),
+            sent_by_target: HashMap::new(),
         }
     }
 
@@ -52,8 +54,36 @@ impl AttemptBudget {
             < configured_max.max(1) as usize
     }
 
+    /// When cross-model automatic fallback is enabled, each `(provider_id, upstream_model)`
+    /// target gets its own per-target attempt quota while total sends stay capped at `MAX_ATTEMPTS`.
+    pub fn target_available(
+        &self,
+        provider_id: i64,
+        upstream_model: &str,
+        configured_max: i32,
+        model_fallback: bool,
+    ) -> bool {
+        if model_fallback {
+            self.sent_by_target
+                .get(&(provider_id, upstream_model.to_string()))
+                .copied()
+                .unwrap_or(0)
+                < configured_max.max(1) as usize
+        } else {
+            self.provider_available(provider_id, configured_max)
+        }
+    }
+
     pub fn note_send(&mut self, provider_id: i64) {
         *self.sent_by_provider.entry(provider_id).or_default() += 1;
+    }
+
+    pub fn note_send_for_target(&mut self, provider_id: i64, upstream_model: &str) {
+        self.note_send(provider_id);
+        *self
+            .sent_by_target
+            .entry((provider_id, upstream_model.to_string()))
+            .or_default() += 1;
     }
 
     pub async fn begin_for_provider(

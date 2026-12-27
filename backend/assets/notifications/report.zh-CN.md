@@ -1,5 +1,5 @@
 ---
-preheader: "little-gate 通知：{{ rule.name }}"
+preheader: "Faro 通知：{{ rule.name }}"
 lang: zh-CN
 ---
 
@@ -40,5 +40,5 @@ lang: zh-CN
 {% endif %}
 
 ::: footer
-由 little-gate 自动发送 · 实例 {{ instance.id }}
+由 Faro 自动发送 · 实例 {{ instance.id }}
 :::

@@ -193,6 +193,35 @@ impl CodexOAuthRoutingAccount {
             .quota_checked_at_ms
             .is_some_and(|checked_at| now_ms.saturating_sub(checked_at) < block_cap_ms.max(1_000))
     }
+
+    pub fn remaining_quota_score(&self) -> u32 {
+        let Some(quota) = self.quota.as_ref() else {
+            return 5_000;
+        };
+        if quota.credits.unlimited {
+            return 10_001;
+        }
+        let mut min_remaining: Option<f64> = None;
+        for window in [
+            self.quota.as_ref().and_then(|q| q.primary_window.as_ref()),
+            self.quota
+                .as_ref()
+                .and_then(|q| q.secondary_window.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let pct = window.remaining_percent.clamp(0.0, 100.0);
+            min_remaining = Some(match min_remaining {
+                Some(prev) => prev.min(pct),
+                None => pct,
+            });
+        }
+        match min_remaining {
+            Some(pct) => (pct * 100.0).round().clamp(0.0, 10_000.0) as u32,
+            None => 5_000,
+        }
+    }
 }
 
 impl CodexOAuthAccount {
@@ -2491,6 +2520,7 @@ fn random_uuid_v4() -> String {
 fn installation_id_for_account(account_id: &str) -> String {
     let digest = Sha256::digest(
         [
+            // Legacy domain separator preserved for deterministic installation IDs.
             b"little-gate/codex-installation/v1\0".as_slice(),
             account_id.as_bytes(),
         ]
@@ -2999,17 +3029,23 @@ async fn send_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<(StatusCode, Bytes), CodexOAuthError> {
-    let response = tokio::time::timeout(timeout, state.upstream.request(request))
-        .await
-        .map_err(|_| {
-            CodexOAuthError::temporary("oauth_request_timeout", "upstream OAuth request timed out")
-        })?
-        .map_err(|_| {
-            CodexOAuthError::temporary(
-                "oauth_request_unavailable",
-                "upstream OAuth endpoint is unavailable",
-            )
-        })?;
+    let global_proxy = state.runtime_settings.outbound_proxy_url();
+    let response = tokio::time::timeout(
+        timeout,
+        state
+            .upstream
+            .request_with_proxy(request, global_proxy.as_deref()),
+    )
+    .await
+    .map_err(|_| {
+        CodexOAuthError::temporary("oauth_request_timeout", "upstream OAuth request timed out")
+    })?
+    .map_err(|_| {
+        CodexOAuthError::temporary(
+            "oauth_request_unavailable",
+            "upstream OAuth endpoint is unavailable",
+        )
+    })?;
     let status = response.status();
     let bytes = Limited::new(response.into_body(), max_bytes)
         .collect()
@@ -4785,5 +4821,52 @@ mod tests {
             sanitize_persisted_error("refresh_token=secret"),
             "upstream OAuth request failed"
         );
+    }
+
+    #[test]
+    fn remaining_quota_score_prioritizes_unlimited_then_highest_bottleneck_window() {
+        let mk = |primary: Option<f64>, secondary: Option<f64>, unlimited: bool| {
+            CodexOAuthRoutingAccount {
+                auth_status: AUTH_STATUS_ACTIVE.to_string(),
+                quota: Some(CodexQuotaSnapshot {
+                    plan_type: None,
+                    allowed: Some(true),
+                    primary_window: primary.map(|rem| CodexQuotaWindow {
+                        used_percent: 100.0 - rem,
+                        remaining_percent: rem,
+                        window_seconds: Some(18_000),
+                        reset_at_ms: None,
+                    }),
+                    secondary_window: secondary.map(|rem| CodexQuotaWindow {
+                        used_percent: 100.0 - rem,
+                        remaining_percent: rem,
+                        window_seconds: Some(604_800),
+                        reset_at_ms: None,
+                    }),
+                    code_review_window: None,
+                    credits: CodexQuotaCredits {
+                        has_credits: unlimited,
+                        unlimited,
+                        balance: None,
+                        reset_credits: None,
+                        subscription_end_at_ms: None,
+                    },
+                }),
+                quota_checked_at_ms: Some(1_000),
+            }
+        };
+        let unlimited = mk(Some(10.0), Some(10.0), true);
+        let healthy_high = mk(Some(90.0), Some(80.0), false);
+        let bottlenecked = mk(Some(95.0), Some(15.0), false);
+        let unknown = CodexOAuthRoutingAccount {
+            auth_status: AUTH_STATUS_ACTIVE.to_string(),
+            quota: None,
+            quota_checked_at_ms: None,
+        };
+        assert!(unlimited.remaining_quota_score() > healthy_high.remaining_quota_score());
+        assert!(healthy_high.remaining_quota_score() > unknown.remaining_quota_score());
+        assert!(unknown.remaining_quota_score() > bottlenecked.remaining_quota_score());
+        assert_eq!(healthy_high.remaining_quota_score(), 8_000);
+        assert_eq!(bottlenecked.remaining_quota_score(), 1_500);
     }
 }

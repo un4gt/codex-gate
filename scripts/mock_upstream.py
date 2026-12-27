@@ -9,9 +9,9 @@ from urllib.parse import parse_qs, urlparse
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Local mock upstream for little-gate validation.')
+    parser = argparse.ArgumentParser(description='Local mock upstream for Faro validation.')
     parser.add_argument('--listen', default='127.0.0.1:19090')
-    parser.add_argument('--default-format', choices=['chat', 'responses', 'messages'], default='chat')
+    parser.add_argument('--default-format', choices=['chat', 'responses', 'messages', 'gemini'], default='chat')
     parser.add_argument('--default-status', type=int, default=200)
     parser.add_argument('--default-body-text', default='mock-ok')
     parser.add_argument('--default-auth', default='')
@@ -25,6 +25,13 @@ def parse_args():
     parser.add_argument('--models-chat', default='gpt-4o-mini,gpt-4.1-mini')
     parser.add_argument('--models-responses', default='gpt-4.1-mini')
     parser.add_argument('--models-messages', default='claude-sonnet-4-5')
+    parser.add_argument('--models-gemini', default='gemini-2.5-pro,gemini-2.5-flash')
+    parser.add_argument(
+        '--tool-mode',
+        choices=['auto', 'never', 'prompt-trigger'],
+        default='auto',
+        help='Controls mock tool-call emission when tools are declared in requests',
+    )
     return parser.parse_args()
 
 
@@ -57,6 +64,12 @@ class MockState:
         with self.lock:
             route.hits += 1
 
+    def reset(self):
+        with self.lock:
+            self.recent_requests = []
+            for route in self.routes + [self.default_route]:
+                route.hits = 0
+
     def note_request(self, method, path, payload, headers):
         with self.lock:
             self.recent_requests.append({
@@ -64,10 +77,14 @@ class MockState:
                 'path': path,
                 'model': payload.get('model'),
                 'stream': payload.get('stream', False),
+                'has_tools': bool(payload.get('tools')),
+                'user_agent': headers.get('User-Agent'),
                 'prompt_cache_key': payload.get('prompt_cache_key'),
                 'session_id': headers.get('session-id'),
                 'authorization': headers.get('Authorization'),
                 'x_api_key': headers.get('x-api-key'),
+                'x_goog_api_key': headers.get('x-goog-api-key'),
+                'x_goog_api_client': headers.get('x-goog-api-client'),
                 'anthropic_version': headers.get('anthropic-version'),
                 'anthropic_beta': headers.get('anthropic-beta'),
                 'payload': payload,
@@ -113,7 +130,7 @@ def parse_route(raw, default_format):
 
 
 class MockHandler(BaseHTTPRequestHandler):
-    server_version = 'little-gate-mock/0.1'
+    server_version = 'Faro-mock/0.1'
     protocol_version = 'HTTP/1.1'
 
     def setup(self):
@@ -130,7 +147,13 @@ class MockHandler(BaseHTTPRequestHandler):
         self.respond_not_found()
 
     def do_POST(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == '/__admin/reset':
+            self.server.state.reset()
+            self.respond_json(200, {'ok': True})
+            return
+        query = parse_qs(parsed.query)
         route = self.server.state.resolve(path)
         self.server.state.note_hit(route)
 
@@ -138,18 +161,21 @@ class MockHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(content_length) if content_length > 0 else b''
         auth = self.headers.get('Authorization', '')
         api_key = self.headers.get('x-api-key', '')
+        goog_api_key = self.headers.get('x-goog-api-key', '')
         try:
             payload = json.loads(body.decode('utf-8')) if body else {}
         except Exception:
             payload = {}
-        self.server.state.note_request('POST', path, payload, self.headers)
+        self.server.state.note_request('POST', self.path, payload, self.headers)
 
         if route.delay_ms > 0:
             time.sleep(route.delay_ms / 1000.0)
 
-        if route.auth and auth != f'Bearer {route.auth}' and api_key != route.auth:
+        if route.auth and auth != f'Bearer {route.auth}' and api_key != route.auth and goog_api_key != route.auth:
             self.respond_json(401, {
                 'error': {
+                    'code': 401,
+                    'status': 'UNAUTHENTICATED',
                     'message': 'invalid upstream credential',
                     'type': 'invalid_api_key',
                 }
@@ -157,17 +183,41 @@ class MockHandler(BaseHTTPRequestHandler):
             return
 
         if route.status >= 400:
-            self.respond_json(route.status, {
-                'error': {
-                    'message': route.body_text,
-                    'type': route.error_type or f'http_{route.status}',
-                }
-            })
+            is_gemini_err = (
+                path.endswith(':generateContent')
+                or path.endswith(':streamGenerateContent')
+                or path.endswith(':countTokens')
+                or route.response_format == 'gemini'
+            )
+            err_body = {
+                'message': route.body_text,
+                'type': route.error_type or f'http_{route.status}',
+            }
+            if is_gemini_err:
+                err_body['code'] = route.status
+                err_body['status'] = route.error_type or f'HTTP_{route.status}'
+            self.respond_json(route.status, {'error': err_body})
             return
 
         response_format = route.response_format
+        is_gemini = (
+            path.endswith(':generateContent')
+            or path.endswith(':streamGenerateContent')
+            or path.endswith(':countTokens')
+            or response_format == 'gemini'
+        )
         is_messages = path.endswith('/messages') or path.endswith('/messages/count_tokens')
-        if is_messages and path.endswith('/messages/count_tokens'):
+        if is_gemini and path.endswith(':countTokens'):
+            self.respond_json(200, {'totalTokens': 64})
+        elif is_gemini and path.endswith(':streamGenerateContent'):
+            alt = (query.get('alt') or [''])[0].lower()
+            if alt == 'sse':
+                self.respond_gemini_sse(route.body_text)
+            else:
+                self.respond_json(200, build_gemini_stream_array(route.body_text))
+        elif is_gemini:
+            self.respond_json(200, build_gemini_body(route.body_text))
+        elif is_messages and path.endswith('/messages/count_tokens'):
             self.respond_json(200, {'input_tokens': 42})
         elif is_messages:
             if payload.get('stream'):
@@ -177,7 +227,10 @@ class MockHandler(BaseHTTPRequestHandler):
         elif payload.get('stream') and response_format == 'chat' and not path.endswith('/responses'):
             self.respond_chat_sse(route.body_text, payload)
         elif response_format == 'responses' or path.endswith('/responses'):
-            self.respond_json(200, build_responses_body(route.body_text, body))
+            if payload.get('stream'):
+                self.respond_responses_sse(route.body_text, payload)
+            else:
+                self.respond_json(200, build_responses_body(route.body_text, body))
         else:
             self.respond_json(200, build_chat_body(route.body_text, body))
 
@@ -196,7 +249,8 @@ class MockHandler(BaseHTTPRequestHandler):
             time.sleep(route.delay_ms / 1000.0)
         auth = self.headers.get('Authorization', '')
         api_key = self.headers.get('x-api-key', '')
-        if route.auth and auth != f'Bearer {route.auth}' and api_key != route.auth:
+        goog_api_key = self.headers.get('x-goog-api-key', '')
+        if route.auth and auth != f'Bearer {route.auth}' and api_key != route.auth and goog_api_key != route.auth:
             self.respond_json(401, {
                 'error': {
                     'message': 'invalid upstream credential',
@@ -219,6 +273,32 @@ class MockHandler(BaseHTTPRequestHandler):
             return
         query = parse_qs(query_raw)
         requested_format = (query.get('api_format') or [route.response_format])[0]
+        if goog_api_key or requested_format == 'gemini' or '/v1beta/' in path or '/gemini/' in path:
+            models = self.server.gemini_models
+            page_token = (query.get('pageToken') or [''])[0]
+            if len(models) > 1 and not page_token:
+                page = models[:1]
+                next_token = 'page-2'
+            elif page_token == 'page-2':
+                page = models[1:]
+                next_token = None
+            else:
+                page = models
+                next_token = None
+            payload = {
+                'models': [
+                    {
+                        'name': f'models/{model_id}',
+                        'displayName': model_id,
+                        'supportedGenerationMethods': ['generateContent', 'countTokens'],
+                    }
+                    for model_id in page
+                ]
+            }
+            if next_token:
+                payload['nextPageToken'] = next_token
+            self.respond_json(200, payload)
+            return
         if self.headers.get('anthropic-version') or (api_key and not auth):
             models = self.server.messages_models
             data = [
@@ -280,6 +360,9 @@ class MockHandler(BaseHTTPRequestHandler):
             for message in payload.get('messages', [])
         )
         tools = payload.get('tools') or []
+        tool_mode = getattr(self.server, 'tool_mode', 'auto')
+        emit_tool = should_emit_tool(tool_mode, payload, has_tool_output)
+        effective_text = 'FARO_TOOL_ROUNDTRIP_OK' if (tool_mode == 'prompt-trigger' and has_tool_output) else body_text
         events = [
             {
                 'type': 'message_start',
@@ -304,7 +387,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 'content_block': {'type': 'text', 'text': ''},
             },
         ]
-        if tools and not has_tool_output:
+        if emit_tool:
             name = tools[0].get('name') or 'mock_tool'
             arguments = json.dumps({'input': 'mock'}, separators=(',', ':'))
             mid = max(1, len(arguments) // 2)
@@ -343,8 +426,8 @@ class MockHandler(BaseHTTPRequestHandler):
                 },
             ])
         else:
-            mid = max(1, len(body_text) // 2)
-            for text in (body_text[:mid], body_text[mid:]):
+            mid = max(1, len(effective_text) // 2)
+            for text in (effective_text[:mid], effective_text[mid:]):
                 if text:
                     events.append({
                         'type': 'content_block_delta',
@@ -381,6 +464,9 @@ class MockHandler(BaseHTTPRequestHandler):
             if isinstance(message, dict)
         )
         tools = payload.get('tools') or []
+        tool_mode = getattr(self.server, 'tool_mode', 'auto')
+        emit_tool = should_emit_tool(tool_mode, payload, has_tool_output)
+        effective_text = 'FARO_TOOL_ROUNDTRIP_OK' if (tool_mode == 'prompt-trigger' and has_tool_output) else body_text
         chunks = [{
             'id': 'chatcmpl-mock-stream',
             'object': 'chat.completion.chunk',
@@ -388,7 +474,7 @@ class MockHandler(BaseHTTPRequestHandler):
             'model': model,
             'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}],
         }]
-        if tools and not has_tool_output:
+        if emit_tool:
             function = tools[0].get('function', {})
             name = function.get('name', 'mock_tool')
             properties = function.get('parameters', {}).get('properties', {})
@@ -424,8 +510,8 @@ class MockHandler(BaseHTTPRequestHandler):
                 },
             ])
         else:
-            midpoint = max(1, len(body_text) // 2)
-            for text in (body_text[:midpoint], body_text[midpoint:]):
+            midpoint = max(1, len(effective_text) // 2)
+            for text in (effective_text[:midpoint], effective_text[midpoint:]):
                 if text:
                     chunks.append({
                         'id': 'chatcmpl-mock-stream',
@@ -467,6 +553,181 @@ class MockHandler(BaseHTTPRequestHandler):
         for offset in range(0, len(raw), 17):
             self.wfile.write(raw[offset:offset + 17])
             self.wfile.flush()
+
+    def respond_responses_sse(self, body_text, payload):
+        model = payload.get('model') or 'unknown'
+        created_at = int(time.time())
+        resp_id = 'resp_mock_stream'
+        inputs = payload.get('input') if isinstance(payload.get('input'), list) else []
+        has_tool_output = any(
+            isinstance(item, dict) and item.get('type') == 'function_call_output'
+            for item in inputs
+        )
+        tools = payload.get('tools') or []
+        tool_mode = getattr(self.server, 'tool_mode', 'auto')
+        emit_tool = should_emit_tool(tool_mode, payload, has_tool_output)
+        effective_text = 'FARO_TOOL_ROUNDTRIP_OK' if (tool_mode == 'prompt-trigger' and has_tool_output) else body_text
+
+        base_response = {
+            'id': resp_id,
+            'object': 'response',
+            'created_at': created_at,
+            'status': 'in_progress',
+            'model': model,
+            'output': [],
+        }
+        usage = {
+            'input_tokens': 14,
+            'output_tokens': 6,
+            'total_tokens': 20,
+            'input_tokens_details': {'cached_tokens': 2},
+            'output_tokens_details': {'reasoning_tokens': 0},
+        }
+
+        events = []
+
+        def push(event_type, extra):
+            seq = len(events)
+            obj = {'type': event_type, 'sequence_number': seq}
+            obj.update(extra)
+            events.append((event_type, obj))
+
+        push('response.created', {'response': dict(base_response)})
+        push('response.in_progress', {'response': dict(base_response)})
+
+        if emit_tool:
+            fn = tools[0] if isinstance(tools[0], dict) else {}
+            name = fn.get('name') or (fn.get('function') or {}).get('name') or 'mock_tool'
+            arguments = json.dumps({'command': 'echo mock'}, separators=(',', ':'))
+            mid = max(1, len(arguments) // 2)
+            item_id = 'fc_mock_1'
+            call_id = 'call_mock_1'
+            item_in_progress = {
+                'id': item_id,
+                'type': 'function_call',
+                'status': 'in_progress',
+                'call_id': call_id,
+                'name': name,
+                'arguments': '',
+            }
+            item_done = dict(item_in_progress, status='completed', arguments=arguments)
+            push('response.output_item.added', {'output_index': 0, 'item': item_in_progress})
+            push('response.function_call_arguments.delta', {'item_id': item_id, 'output_index': 0, 'delta': arguments[:mid]})
+            push('response.function_call_arguments.delta', {'item_id': item_id, 'output_index': 0, 'delta': arguments[mid:]})
+            push('response.function_call_arguments.done', {'item_id': item_id, 'output_index': 0, 'arguments': arguments})
+            push('response.output_item.done', {'output_index': 0, 'item': item_done})
+            completed = dict(base_response, status='completed', output=[item_done], usage=usage)
+            push('response.completed', {'response': completed})
+        else:
+            item_id = 'msg_mock_1'
+            mid = max(1, len(effective_text) // 2)
+            part_empty = {'type': 'output_text', 'text': '', 'annotations': []}
+            part_done = {'type': 'output_text', 'text': effective_text, 'annotations': []}
+            msg_in_progress = {
+                'id': item_id,
+                'type': 'message',
+                'status': 'in_progress',
+                'role': 'assistant',
+                'content': [],
+            }
+            msg_done = {
+                'id': item_id,
+                'type': 'message',
+                'status': 'completed',
+                'role': 'assistant',
+                'content': [part_done],
+            }
+            push('response.output_item.added', {'output_index': 0, 'item': msg_in_progress})
+            push('response.content_part.added', {'item_id': item_id, 'output_index': 0, 'content_index': 0, 'part': part_empty})
+            for chunk_text in (effective_text[:mid], effective_text[mid:]):
+                if chunk_text:
+                    push('response.output_text.delta', {'item_id': item_id, 'output_index': 0, 'content_index': 0, 'delta': chunk_text})
+            push('response.output_text.done', {'item_id': item_id, 'output_index': 0, 'content_index': 0, 'text': effective_text})
+            push('response.content_part.done', {'item_id': item_id, 'output_index': 0, 'content_index': 0, 'part': part_done})
+            push('response.output_item.done', {'output_index': 0, 'item': msg_done})
+            completed = dict(base_response, status='completed', output=[msg_done], usage=usage)
+            push('response.completed', {'response': completed})
+
+        raw = ''.join(
+            f'event: {etype}\r\ndata: {json.dumps(obj, ensure_ascii=False)}\r\n\r\n'
+            for etype, obj in events
+        ).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        for offset in range(0, len(raw), 29):
+            self.wfile.write(raw[offset:offset + 29])
+            self.wfile.flush()
+
+    def respond_gemini_sse(self, body_text):
+        mid = max(1, len(body_text) // 2)
+        chunks = [
+            {
+                'candidates': [{
+                    'index': 0,
+                    'content': {
+                        'role': 'model',
+                        'parts': [{'text': body_text[:mid]}],
+                    },
+                }],
+                'usageMetadata': {
+                    'promptTokenCount': 100,
+                    'cachedContentTokenCount': 40,
+                    'candidatesTokenCount': 4,
+                    'thoughtsTokenCount': 10,
+                    'totalTokenCount': 114,
+                },
+            },
+            {
+                'candidates': [{
+                    'index': 0,
+                    'content': {
+                        'role': 'model',
+                        'parts': [{'text': body_text[mid:] or '!'}],
+                    },
+                    'finishReason': 'STOP',
+                }],
+                'usageMetadata': {
+                    'promptTokenCount': 100,
+                    'cachedContentTokenCount': 40,
+                    'candidatesTokenCount': 12,
+                    'thoughtsTokenCount': 20,
+                    'totalTokenCount': 132,
+                },
+            },
+        ]
+        raw = ''.join(
+            f'data: {json.dumps(chunk, ensure_ascii=False)}\r\n\r\n'
+            for chunk in chunks
+        ).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        for offset in range(0, len(raw), 19):
+            self.wfile.write(raw[offset:offset + 19])
+            self.wfile.flush()
+
+
+def payload_contains_sentinel(payload, sentinel):
+    try:
+        return sentinel in json.dumps(payload, ensure_ascii=False)
+    except Exception:
+        return False
+
+
+def should_emit_tool(tool_mode, payload, has_tool_output):
+    tools = payload.get('tools') or []
+    if not tools or has_tool_output:
+        return False
+    if tool_mode == 'never':
+        return False
+    if tool_mode == 'prompt-trigger':
+        return payload_contains_sentinel(payload, 'FARO_TRIGGER_TOOL')
+    return True
 
 
 def build_chat_body(body_text, request_body):
@@ -563,6 +824,64 @@ def build_responses_body(body_text, request_body):
     }
 
 
+def build_gemini_body(body_text):
+    return {
+        'candidates': [
+            {
+                'index': 0,
+                'content': {
+                    'role': 'model',
+                    'parts': [{'text': body_text}],
+                },
+                'finishReason': 'STOP',
+            }
+        ],
+        'usageMetadata': {
+            'promptTokenCount': 120,
+            'cachedContentTokenCount': 50,
+            'candidatesTokenCount': 15,
+            'thoughtsTokenCount': 25,
+            'totalTokenCount': 160,
+        },
+    }
+
+
+def build_gemini_stream_array(body_text):
+    mid = max(1, len(body_text) // 2)
+    return [
+        {
+            'candidates': [
+                {
+                    'index': 0,
+                    'content': {
+                        'role': 'model',
+                        'parts': [{'text': body_text[:mid]}],
+                    },
+                }
+            ],
+        },
+        {
+            'candidates': [
+                {
+                    'index': 0,
+                    'content': {
+                        'role': 'model',
+                        'parts': [{'text': body_text[mid:] or '!'}],
+                    },
+                    'finishReason': 'STOP',
+                }
+            ],
+            'usageMetadata': {
+                'promptTokenCount': 90,
+                'cachedContentTokenCount': 30,
+                'candidatesTokenCount': 10,
+                'thoughtsTokenCount': 5,
+                'totalTokenCount': 105,
+            },
+        },
+    ]
+
+
 def parse_models(raw):
     out = []
     for item in raw.split(','):
@@ -591,6 +910,8 @@ def main():
     server.chat_models = parse_models(args.models_chat)
     server.responses_models = parse_models(args.models_responses)
     server.messages_models = parse_models(args.models_messages)
+    server.gemini_models = parse_models(args.models_gemini)
+    server.tool_mode = args.tool_mode
     print(f'mock upstream listening on http://{args.listen}', flush=True)
     try:
         server.serve_forever()

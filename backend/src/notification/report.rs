@@ -162,7 +162,12 @@ struct MutableAggregate {
 }
 
 impl MutableAggregate {
-    fn add(&mut self, row: &UsageGroupRow, price: Option<&PriceVersion>) {
+    fn add(
+        &mut self,
+        row: &UsageGroupRow,
+        price: Option<&PriceVersion>,
+        multiplier: Option<Decimal>,
+    ) {
         let requests = row.request_success.saturating_add(row.request_failed);
         self.requests = self.requests.saturating_add(requests);
         self.failed = self.failed.saturating_add(row.request_failed);
@@ -197,7 +202,11 @@ impl MutableAggregate {
             return;
         };
         let tier_index = row.price_tier_index.unwrap_or(0);
-        if let Some(cost) = price.card.cost_for_usage(&row.usage, tier_index) {
+        if let Some(cost) = price
+            .card
+            .cost_for_usage(&row.usage, tier_index)
+            .map(|c| c.scaled(multiplier))
+        {
             self.estimated_cost_usd += cost.input_usd + cost.output_usd;
         } else {
             self.unpriced_requests = self
@@ -276,19 +285,32 @@ pub async fn build_payload(
         .map(|key| (key.id, key.name))
         .collect::<HashMap<_, _>>();
 
+    let provider_multipliers = state
+        .caches
+        .upstream
+        .get(&state.db, &state.config.master_key)
+        .await
+        .map_err(crate::db::DbError::new)?
+        .cost_multipliers();
     let mut totals = MutableAggregate::default();
     let mut by_provider = HashMap::<i64, MutableAggregate>::new();
     let mut by_client_key = HashMap::<i64, MutableAggregate>::new();
     for row in &rows {
         let price = row.price_version_id.and_then(|id| prices.get(&id));
-        totals.add(row, price);
+        let multiplier = row
+            .provider_id
+            .and_then(|pid| provider_multipliers.get(&pid).copied());
+        totals.add(row, price, multiplier);
         if let Some(provider_id) = row.provider_id {
-            by_provider.entry(provider_id).or_default().add(row, price);
+            by_provider
+                .entry(provider_id)
+                .or_default()
+                .add(row, price, multiplier);
         }
         by_client_key
             .entry(row.api_key_id)
             .or_default()
-            .add(row, price);
+            .add(row, price, multiplier);
     }
 
     let mut provider_rows = by_provider
@@ -380,10 +402,12 @@ pub async fn build_payload(
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty()),
-            version: option_env!("LITTLE_GATE_VERSION")
+            version: option_env!("FARO_VERSION")
+                .or(option_env!("LITTLE_GATE_VERSION"))
                 .unwrap_or(concat!("v", env!("CARGO_PKG_VERSION")))
                 .to_string(),
-            commit: option_env!("LITTLE_GATE_COMMIT")
+            commit: option_env!("FARO_COMMIT")
+                .or(option_env!("LITTLE_GATE_COMMIT"))
                 .unwrap_or("unknown")
                 .to_string(),
             started_at_ms: state.started_at_ms,
@@ -678,7 +702,7 @@ mod tests {
             },
         };
         let mut aggregate = MutableAggregate::default();
-        aggregate.add(&row, None);
+        aggregate.add(&row, None, None);
         assert_eq!(aggregate.finish().unpriced_requests, 2);
     }
 

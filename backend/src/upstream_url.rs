@@ -26,6 +26,14 @@ pub(crate) fn build_upstream_uri(
     base_url: &str,
     endpoint_path_and_query: &str,
 ) -> Result<Uri, String> {
+    build_upstream_uri_with_default_base(base_url, endpoint_path_and_query, DEFAULT_API_BASE_PATH)
+}
+
+pub(crate) fn build_upstream_uri_with_default_base(
+    base_url: &str,
+    endpoint_path_and_query: &str,
+    default_base_path: &str,
+) -> Result<Uri, String> {
     let normalized = normalize_base_url(base_url)?;
     let base_uri = normalized
         .parse::<Uri>()
@@ -39,7 +47,7 @@ pub(crate) fn build_upstream_uri(
 
     let configured_path = base_uri.path().trim_end_matches('/');
     let api_base_path = if configured_path.is_empty() {
-        DEFAULT_API_BASE_PATH
+        default_base_path
     } else {
         configured_path
     };
@@ -177,5 +185,30 @@ mod tests {
             normalize_base_url("api.example.com/v1").expect_err("relative URL should be rejected");
 
         assert_eq!(error, "invalid base_url");
+    }
+
+    #[test]
+    fn gemini_default_base_adds_v1beta_for_bare_origin_and_preserves_custom_paths() {
+        let bare = build_upstream_uri_with_default_base(
+            "https://generativelanguage.googleapis.com",
+            "/models/gemini-2.5-pro:generateContent",
+            "/v1beta",
+        )
+        .expect("uri");
+        assert_eq!(
+            bare,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+
+        let explicit = build_upstream_uri_with_default_base(
+            "https://relay.example.com/gemini/v1",
+            "/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "/v1beta",
+        )
+        .expect("uri");
+        assert_eq!(
+            explicit,
+            "https://relay.example.com/gemini/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
     }
 }

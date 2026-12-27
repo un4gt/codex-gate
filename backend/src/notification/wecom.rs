@@ -186,7 +186,7 @@ fn markdown(payload: &NotificationPayload) -> String {
             label(payload, "告警与提示", "Alerts and warnings")
         ));
     }
-    let footer = format!("\n> little-gate · {}", plain(&payload.instance.id, 40));
+    let footer = format!("\n> Faro · {}", plain(&payload.instance.id, 40));
     let budget = 4096usize.saturating_sub(message.len() + footer.len()) / 2;
     message.push_str(&usage_section(
         &payload.usage.providers,
@@ -323,7 +323,7 @@ pub(super) fn build_message(
                     ));
                 }
             }
-            let mut card = json!({"card_type": "text_notice", "source": {"desc": "little-gate", "desc_color": color},
+            let mut card = json!({"card_type": "text_notice", "source": {"desc": "Faro", "desc_color": color},
                 "main_title": {"title": truncate_chars(&title(payload), 26)},
                 "horizontal_content_list": rows,
                 "quote_area": {"title": label(payload, "用量与提示", "Usage and notices"), "quote_text": truncate_chars(details.trim(), 700)},

@@ -34,4 +34,4 @@ WARNINGS
 {% endfor %}
 {% endif %}
 
-Sent automatically by little-gate · instance {{ instance.id }}
+Sent automatically by Faro · instance {{ instance.id }}

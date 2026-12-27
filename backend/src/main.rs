@@ -3,14 +3,17 @@ mod affinity;
 mod anthropic;
 mod api_key_usage;
 mod cache;
+mod cli_auth;
 mod codex_catalog;
 mod codex_oauth;
 mod codex_oauth_callback;
 mod codex_version;
 mod config;
+mod config_backup;
 mod crypto;
 mod db;
 mod encrypted_content;
+mod gemini;
 mod health;
 mod http;
 mod key_rotation;
@@ -98,11 +101,15 @@ async fn handle(
         return Ok(response);
     }
 
+    if req.method() == hyper::Method::POST && path == "/api/v1/cli-auth/exchange" {
+        return Ok(crate::cli_auth::handle_exchange(req, state).await);
+    }
+
     if path.starts_with("/api/v1/") {
         return Ok(crate::admin::handle(req, state).await);
     }
 
-    if path.starts_with("/v1/") {
+    if path.starts_with("/v1/") || path.starts_with("/v1beta/") {
         return Ok(crate::proxy::handle(req, state).await);
     }
 
@@ -291,6 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let provider_runtime = Arc::new(provider_runtime::ProviderRuntimeBook::new());
     let quota = Arc::new(provider_runtime::QuotaBook::new());
     let codex_oauth = codex_oauth::CodexOAuthManager::new();
+    let cli_auth = cli_auth::CliAuthManager::new();
 
     let metrics = Arc::new(metrics::Metrics::new());
     let system_status = system_status::SystemStatusMonitor::new();
@@ -318,6 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         provider_runtime,
         quota,
         api_key_usage: Default::default(),
+        cli_auth,
         codex_oauth,
         metrics,
         system_status,

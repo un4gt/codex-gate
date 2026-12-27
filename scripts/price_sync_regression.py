@@ -76,7 +76,7 @@ def main():
     def prices():
         return {p['model_name']: p for p in api('GET', 'prices') if p['provider_id'] is None}
 
-    with tempfile.TemporaryDirectory(prefix='little-gate-price-sync-') as work:
+    with tempfile.TemporaryDirectory(prefix='faro-price-sync-') as work:
         db_path = Path(work) / 'test.sqlite'
         env = dict(os.environ, ADMIN_TOKEN=TOKEN, MASTER_KEY=TOKEN, LISTEN_ADDR=f'127.0.0.1:{port}', DB_DSN=f'sqlite://{db_path}', STATIC_DIR=str(ROOT / 'frontend/dist'), PRICE_SYNC_ENABLED='true', PRICE_SYNC_SOURCE_URL=f'http://127.0.0.1:{server.server_port}/models.json', PRICE_SYNC_INTERVAL_MINUTES='30')
         with (Path(work) / 'gateway.log').open('w+') as log:
