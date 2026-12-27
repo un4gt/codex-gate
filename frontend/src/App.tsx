@@ -103,6 +103,10 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import useMediaQuery from "@mui/material/useMediaQuery";
 const OverviewPage = lazy(() => import("@/components/OverviewPage"));
+const PharosPrototypePage =
+  process.env.NODE_ENV === "production"
+    ? null
+    : lazy(() => import("@/prototype/PharosPrototypePage"));
 const brandWordmarkSx = {
   color: "var(--mui-palette-primary-main)",
 } as const;
@@ -2243,6 +2247,16 @@ export default function Root() {
   > | null>(null);
   useEffect(() => {
     const instance = createBrowserRouter([
+      ...(PharosPrototypePage
+        ? ["/prototype/pharos", "/prototype/redesign"].map((path) => ({
+            path,
+            element: (
+              <Suspense fallback={<OverviewSkeleton />}>
+                <PharosPrototypePage />
+              </Suspense>
+            ),
+          }))
+        : []),
       { path: "*", element: <ConsoleRoot /> },
     ]);
     setRouter(instance);
