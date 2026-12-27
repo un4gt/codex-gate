@@ -88,6 +88,17 @@ pub fn build_catalog(
             .and_then(|name| templates.get(name))
             .cloned()
             .unwrap_or_else(|| fallback_model(&candidate.slug));
+        // Codex also lists agent modes (Ultra and Persistent) alongside API efforts.
+        if candidate.metadata_model.as_deref() == Some("gpt-6.3-astra")
+            && let Some(levels) = model["supported_reasoning_levels"].as_array_mut()
+        {
+            levels.retain(|level| {
+                matches!(
+                    level["effort"].as_str(),
+                    Some("low" | "medium" | "high" | "xhigh" | "max")
+                )
+            });
+        }
         if model["slug"].as_str() != Some(&candidate.slug) {
             model["display_name"] = json!(candidate.slug);
             model["upgrade"] = Value::Null;
@@ -95,7 +106,10 @@ pub fn build_catalog(
         }
         model["slug"] = json!(candidate.slug);
         model["priority"] = json!(index);
-        model["visibility"] = json!("list");
+        // A bridge or alias can have the same public name as an unrelated bundled model.
+        if candidate.metadata_model.as_ref() != Some(&candidate.slug) {
+            model["faro_allow_local_metadata"] = json!(false);
+        }
         // Every candidate is authorized through this gateway's Responses API.
         // This describes gateway access, not eligibility for a direct OpenAI API key.
         model["supported_in_api"] = json!(true);
@@ -235,7 +249,7 @@ mod tests {
         for (name, value) in original.as_object().unwrap() {
             if !matches!(
                 name.as_str(),
-                "priority" | "visibility" | "supported_in_api" | "base_instructions"
+                "priority" | "supported_in_api" | "base_instructions"
             ) {
                 assert_eq!(actual.get(name), Some(value), "{name}");
             }
@@ -248,6 +262,40 @@ mod tests {
                 .len()
                 > 100
         );
+    }
+
+    #[test]
+    fn codex_picker_prioritizes_astra_and_keeps_review_hidden() {
+        let response = build_catalog(
+            vec![
+                candidate("codex-auto-review", Some("codex-auto-review")),
+                candidate("gpt-6.2-sol", Some("gpt-6.2-sol")),
+                candidate("gpt-6.3-astra", Some("gpt-6.3-astra")),
+                candidate("my-astra", Some("gpt-6.3-astra")),
+            ],
+            "0.180.0",
+        )
+        .unwrap();
+        let payload: Value = serde_json::from_slice(&response.body).unwrap();
+        let models = &payload["models"];
+        assert_eq!(models[0]["slug"], "gpt-6.3-astra");
+        assert_eq!(models[0]["visibility"], "list");
+        assert_eq!(models[0]["default_reasoning_level"], "low");
+        let efforts: Vec<_> = models[0]["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(models[1]["slug"], "my-astra");
+        assert_eq!(
+            models[1]["supported_reasoning_levels"],
+            models[0]["supported_reasoning_levels"]
+        );
+        assert_eq!(models[3]["slug"], "codex-auto-review");
+        assert_eq!(models[3]["visibility"], "hide");
+        assert_eq!(models[3]["supported_in_api"], true);
     }
 
     #[test]

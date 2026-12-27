@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from run_oauth_metering_regression import ADMIN, ROOT, Regression, free_port
 
-MODEL = 'gpt-6.2-sol'
+MODEL = 'gpt-6.3-astra'
 UNKNOWN = 'catalog-unknown-model'
 ALIAS = 'catalog-native-alias'
 MIXED = 'catalog-mixed-alias'
@@ -46,7 +46,7 @@ class Mock(BaseHTTPRequestHandler):
 
 
 class CatalogRegression(Regression):
-    def catalog(self, token=None, version='0.170.0'):
+    def catalog(self, token=None, version='0.180.0'):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
         try:
             conn.request('GET', f'/v1/models?client_version={version}',
@@ -76,7 +76,9 @@ class CatalogRegression(Regression):
         self.token = client['api_key']
         for name, targets in [(ALIAS, [(self.provider, MODEL)]),
                               (MIXED, [(self.provider, MODEL), (private, CHAT)])]:
-            alias = self.api('POST', '/model-aliases', {'name': name})['id']
+            # Ordered routes only use their primary model unless cross-model fallback is enabled.
+            mode = 'weighted' if name == MIXED else 'ordered'
+            alias = self.api('POST', '/model-aliases', {'name': name, 'mode': mode})['id']
             for provider, model in targets:
                 self.api('POST', f'/model-aliases/{alias}/targets', {'providerId': provider, 'upstreamModel': model})
 
@@ -222,6 +224,9 @@ wire_api = "responses"
             assert set(models) == set(test.catalog()), list(models)
             assert models[ALIAS]['displayName'] == ALIAS
             assert models[ALIAS]['supportedReasoningEfforts'] == models[MODEL]['supportedReasoningEfforts']
+            assert models[MODEL]['defaultReasoningEffort'] == 'low'
+            efforts = [item['reasoningEffort'] for item in models[MODEL]['supportedReasoningEfforts']]
+            assert efforts == ['low', 'medium', 'high', 'xhigh', 'max'], efforts
             assert models[UNKNOWN]['supportedReasoningEfforts'] == []
             print(f'{version} app-server model/list with isolated CODEX_HOME and gateway API key: PASS', flush=True)
         except Exception:
