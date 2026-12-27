@@ -9,7 +9,7 @@ RUN npm run build
 
 FROM rust:1.93-bookworm AS backend-builder
 WORKDIR /work
-ARG APP_VERSION=v0.0.67-beta
+ARG APP_VERSION=v0.0.68-beta
 ARG APP_COMMIT=unknown
 ENV FARO_VERSION=${APP_VERSION} \
     FARO_COMMIT=${APP_COMMIT}
