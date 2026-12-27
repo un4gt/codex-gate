@@ -7,7 +7,8 @@ export type Locale = 'zh' | 'en';
 type Dictionary = Record<string, string>;
 type TranslationParams = Record<string, string | number>;
 
-const LOCALE_KEY = 'little_gate_locale';
+const LOCALE_KEY = 'faro_locale';
+const LEGACY_LOCALE_KEY = 'little_gate_locale';
 const DEFAULT_LOCALE: Locale = 'zh';
 
 const DICTIONARIES: Record<Locale, Dictionary> = { zh, en };
@@ -27,7 +28,11 @@ function normalizeLocale(value?: string | null): Locale {
 
 function readStoredLocale(): Locale {
   if (typeof window === 'undefined') return DEFAULT_LOCALE;
-  return normalizeLocale(window.localStorage.getItem(LOCALE_KEY) ?? window.navigator.language);
+  return normalizeLocale(
+    window.localStorage.getItem(LOCALE_KEY)
+      ?? window.localStorage.getItem(LEGACY_LOCALE_KEY)
+      ?? window.navigator.language,
+  );
 }
 
 function persistLocale(value: Locale) {

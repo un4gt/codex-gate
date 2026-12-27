@@ -271,7 +271,7 @@ function ModelInventory(props: InventoryProps) {
   const [addOpen, setAddOpen] = useState(false);
   const search = params.get("q") ?? "";
   const providerId = params.get("provider_id") ?? "";
-  const protocol = ["chat_completions", "responses", "messages"].includes(
+  const protocol = ["chat_completions", "responses", "messages", "gemini"].includes(
     params.get("protocol") ?? "",
   )
     ? params.get("protocol")!
@@ -311,7 +311,7 @@ function ModelInventory(props: InventoryProps) {
           if (
             protocol &&
             !model.native_api_formats.includes(
-              protocol as "chat_completions" | "responses" | "messages",
+              protocol as "chat_completions" | "responses" | "messages" | "gemini",
             )
           )
             return false;
@@ -470,6 +470,7 @@ function ModelInventory(props: InventoryProps) {
                   <MenuItem value="chat_completions">Chat Completions</MenuItem>
                   <MenuItem value="responses">Responses</MenuItem>
                   <MenuItem value="messages">Messages</MenuItem>
+                  <MenuItem value="gemini">Gemini</MenuItem>
                 </Select>
                 <Select
                   displayEmpty
@@ -574,7 +575,7 @@ function ModelInventory(props: InventoryProps) {
               aria-label={t("模型库存")}
               sx={{
                 minWidth: 760,
-                "& .MuiTableCell-root": { py: 0.875, px: 1.5 },
+                "& .MuiTableCell-root": { py: 1.35, px: 2.25 },
               }}
             >
               <TableHead>
@@ -633,7 +634,9 @@ function ModelInventory(props: InventoryProps) {
                                   ? "Responses"
                                   : format === "messages"
                                     ? "Messages"
-                                    : "Chat"
+                                    : format === "gemini"
+                                      ? "Gemini"
+                                      : "Chat"
                               }
                               sx={{
                                 height: 18,
@@ -971,7 +974,9 @@ function ModelInventory(props: InventoryProps) {
                                 ? "Responses"
                                 : format === "messages"
                                   ? "Messages"
-                                  : "Chat Completions"
+                                  : format === "gemini"
+                                    ? "Gemini"
+                                    : "Chat Completions"
                             }
                           />
                         ))}

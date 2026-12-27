@@ -1,4 +1,5 @@
 import AddOutlined from "@mui/icons-material/AddOutlined";
+import AltRouteOutlined from "@mui/icons-material/AltRouteOutlined";
 import ArrowDownwardOutlined from "@mui/icons-material/ArrowDownwardOutlined";
 import ArrowUpwardOutlined from "@mui/icons-material/ArrowUpwardOutlined";
 import CloseOutlined from "@mui/icons-material/CloseOutlined";
@@ -53,8 +54,18 @@ import {
 import { resetModelRoutePolicy, saveModelRoutePolicy } from "@/lib/api";
 import { formatDisplayedRows } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import {
+  distinctUpstreamModelsForTargets,
+  effectiveTargetModel,
+  isValidWildcardModelName,
+  isWildcardModelName,
+  policyHasDistinctUpstreamModels,
+  previewModelRoute,
+  sortRouteTargets,
+} from "@/lib/modelRouteMatch";
 import type {
   ConnectionSettings,
+  ModelRouteMode,
   ModelRoutePolicy,
   ModelRouteTarget,
   ProviderModelInventory,
@@ -64,6 +75,12 @@ import { paginate, useListQuery } from "@/lib/useListQuery";
 import { TableSkeleton } from "./console/TableSkeleton";
 
 const NEW_RULE_KEY = "__new__";
+
+function routeModeShortLabel(mode: ModelRouteMode): string {
+  if (mode === "weighted") return "按权重";
+  if (mode === "round_robin") return "按轮询";
+  return "按顺序";
+}
 
 interface ModelAliasesPageProps {
   settings: ConnectionSettings;
@@ -84,14 +101,7 @@ interface TargetDraft {
 }
 
 function sortTargetsByPriority(targets: ModelRouteTarget[]): ModelRouteTarget[] {
-  return [...targets]
-    .map((target, index) => ({ target, index }))
-    .sort((left, right) =>
-      left.target.priority !== right.target.priority
-        ? left.target.priority - right.target.priority
-        : left.index - right.index,
-    )
-    .map(({ target }) => target);
+  return sortRouteTargets(targets);
 }
 
 function weightSharePercent(weight: number, total: number): number {
@@ -103,8 +113,7 @@ function effectiveUpstreamModel(
   target: Pick<ModelRouteTarget, "upstream_model">,
   modelName: string,
 ): string {
-  const trimmed = target.upstream_model?.trim() ?? "";
-  return trimmed || modelName;
+  return effectiveTargetModel(target, modelName);
 }
 
 function defaultFallbackPolicy(providers: ProviderWorkspace[]): ModelRoutePolicy {
@@ -128,6 +137,7 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
   const { params, update, filter, page, pageSize } = useListQuery();
   const [toggleBusy, setToggleBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [previewQuery, setPreviewQuery] = useState("");
 
   const search = params.get("q") ?? "";
   const providerId = params.get("provider_id") ?? "";
@@ -215,6 +225,56 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
     [defaultActiveTargets],
   );
 
+  const routePreview = useMemo(
+    () => previewModelRoute(previewQuery, customPolicies, defaultPolicy),
+    [customPolicies, defaultPolicy, previewQuery],
+  );
+
+  const promoteTarget = async (
+    policy: ModelRoutePolicy,
+    targetIndex: number,
+  ) => {
+    if (toggleBusy) return;
+    const sorted = sortTargetsByPriority(policy.targets);
+    if (targetIndex <= 0 || targetIndex >= sorted.length) return;
+    const chosen = sorted[targetIndex];
+    if (chosen.enabled === false) return;
+    const reordered = [
+      chosen,
+      ...sorted.filter((_, index) => index !== targetIndex),
+    ].map((target, index) => ({
+      ...target,
+      priority: (index + 1) * 10,
+    }));
+    const providerName =
+      providerMap.get(chosen.provider_id)?.name ??
+      t("上游 #{{id}}", { id: chosen.provider_id });
+    const mapped = chosen.upstream_model?.trim();
+    const targetLabel =
+      mapped && mapped !== policy.model_name
+        ? `${providerName} → ${mapped}`
+        : providerName;
+
+    setToggleBusy(policy.model_name);
+    setActionError(null);
+    try {
+      await saveModelRoutePolicy(props.settings, {
+        ...policy,
+        targets: reordered,
+      });
+      await props.onRefresh(
+        t("已将 {{name}} 主用切换为 {{target}}。", {
+          name: policy.model_name,
+          target: targetLabel,
+        }),
+      );
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setToggleBusy(null);
+    }
+  };
+
   const toggleRuleEnabled = async (policy: ModelRoutePolicy, enabled: boolean) => {
     if (toggleBusy) return;
     setToggleBusy(policy.model_name);
@@ -284,9 +344,7 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
               <>
                 <Chip
                   variant="filled"
-                  label={t(
-                    defaultPolicy.mode === "weighted" ? "按权重" : "按顺序",
-                  )}
+                  label={t(routeModeShortLabel(defaultPolicy.mode))}
                   sx={{
                     height: 20,
                     borderRadius: "4px",
@@ -346,7 +404,7 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                         variant="caption"
                         color="text.disabled"
                       >
-                        {defaultPolicy.mode === "weighted" ? "·" : "→"}
+                        {defaultPolicy.mode === "ordered" ? "→" : "·"}
                       </Typography>
                     ) : null}
                     <Chip
@@ -396,7 +454,9 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
             color="text.secondary"
             sx={{ display: "block", mt: 0.25 }}
           >
-            {t("为指定模型或自定义别名设置目标上游与选路方式。")}
+            {t(
+              "为指定模型、通配符（如 gpt-5*）或别名配置上游与多模型切换链；按顺序规则可直接点击备选一键切为主用。",
+            )}
           </Typography>
         </Box>
         <Box
@@ -421,7 +481,7 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
               value={search}
               placeholder={t("搜索请求模型、上游或目标模型")}
               onChange={(event) => filter("q", event.target.value, true)}
-              sx={{ flex: "1 1 240px", maxWidth: 360 }}
+              sx={{ flex: "1 1 220px", maxWidth: 320 }}
               slotProps={{
                 input: {
                   startAdornment: (
@@ -432,6 +492,39 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                 },
                 htmlInput: {
                   "aria-label": t("搜索请求模型、上游或目标模型"),
+                },
+              }}
+            />
+            <TextField
+              value={previewQuery}
+              placeholder={t("路由试算：输入模型名（如 gpt-5.4）")}
+              onChange={(event) => setPreviewQuery(event.target.value)}
+              sx={{ flex: "1 1 220px", maxWidth: 320 }}
+              slotProps={{
+                input: {
+                  startAdornment: (
+                    <InputAdornment position="start">
+                      <AltRouteOutlined fontSize="small" />
+                    </InputAdornment>
+                  ),
+                  ...(previewQuery
+                    ? {
+                        endAdornment: (
+                          <InputAdornment position="end">
+                            <IconButton
+                              size="small"
+                              aria-label={t("清空试算")}
+                              onClick={() => setPreviewQuery("")}
+                            >
+                              <CloseOutlined fontSize="small" />
+                            </IconButton>
+                          </InputAdornment>
+                        ),
+                      }
+                    : {}),
+                },
+                htmlInput: {
+                  "aria-label": t("路由试算"),
                 },
               }}
             />
@@ -446,6 +539,168 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
             {t("新增规则")}
           </Button>
         </Box>
+        {routePreview ? (
+          <Paper
+            variant="outlined"
+            sx={{
+              p: 1.5,
+              borderRadius: 2,
+              display: "grid",
+              gap: 0.75,
+              bgcolor: "background.paper",
+            }}
+          >
+            <Box
+              sx={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 1,
+              }}
+            >
+              <Box
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 0.75,
+                }}
+              >
+                <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                  {routePreview.matchKind === "exact"
+                    ? t("命中精确规则：{{name}}", {
+                        name: routePreview.policy.model_name,
+                      })
+                    : routePreview.matchKind === "wildcard"
+                      ? t("命中通配符规则：{{name}}", {
+                          name: routePreview.policy.model_name,
+                        })
+                      : t("命中默认路由（*）")}
+                </Typography>
+                <Chip
+                  size="small"
+                  variant="filled"
+                  label={t(routeModeShortLabel(routePreview.policy.mode))}
+                  sx={{
+                    height: 20,
+                    borderRadius: "4px",
+                    fontSize: 11,
+                    bgcolor: "action.selected",
+                    color: "text.secondary",
+                    "& .MuiChip-label": { px: 0.75 },
+                  }}
+                />
+                {!routePreview.ruleEnabled ? (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    variant="outlined"
+                    label={t("规则已停用")}
+                    sx={{ height: 20, fontSize: 11 }}
+                  />
+                ) : null}
+              </Box>
+              <Button
+                variant="text"
+                size="small"
+                sx={{ minWidth: 0, px: 1, fontSize: 12 }}
+                onClick={() =>
+                  update({
+                    rule: routePreview.policy.model_name,
+                    prefill: null,
+                  })
+                }
+              >
+                {t("编辑命中规则")}
+              </Button>
+            </Box>
+            {routePreview.activeTargets.length > 0 ? (
+              <Box
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 0.75,
+                }}
+              >
+                <Typography variant="caption" color="text.secondary">
+                  {t("生效链路")}
+                </Typography>
+                {routePreview.activeTargets.map((item, index) => {
+                  const providerName =
+                    providerMap.get(item.target.provider_id)?.name ??
+                    t("上游 #{{id}}", { id: item.target.provider_id });
+                  const label = `${providerName} → ${item.upstreamModel}`;
+                  return (
+                    <Box
+                      key={`${item.target.provider_id}:${item.upstreamModel}:${index}`}
+                      sx={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 0.75,
+                      }}
+                    >
+                      {index > 0 ? (
+                        <Typography
+                          component="span"
+                          variant="caption"
+                          color="text.disabled"
+                        >
+                          {routePreview.policy.mode === "ordered" ? "→" : "·"}
+                        </Typography>
+                      ) : null}
+                      <Chip
+                        size="small"
+                        color={index === 0 ? "primary" : "default"}
+                        variant={index === 0 ? "filled" : "outlined"}
+                        label={index === 0 ? `#1 ${label}` : label}
+                        sx={{ height: 22, fontSize: 12 }}
+                      />
+                    </Box>
+                  );
+                })}
+              </Box>
+            ) : (
+              <Typography variant="caption" color="warning.main">
+                {t("无可用目标")}
+              </Typography>
+            )}
+            {routePreview.standbyTargets.length > 0 ? (
+              <Box
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 0.75,
+                }}
+              >
+                <Typography variant="caption" color="text.secondary">
+                  {t("跨模型自动回退已关闭（仅作手动切换备选）：")}
+                </Typography>
+                {routePreview.standbyTargets.map((item, index) => {
+                  const providerName =
+                    providerMap.get(item.target.provider_id)?.name ??
+                    t("上游 #{{id}}", { id: item.target.provider_id });
+                  return (
+                    <Chip
+                      key={`standby:${item.target.provider_id}:${item.upstreamModel}:${index}`}
+                      size="small"
+                      variant="outlined"
+                      label={`${providerName} → ${item.upstreamModel}`}
+                      sx={{ height: 20, fontSize: 11.5, opacity: 0.72 }}
+                    />
+                  );
+                })}
+              </Box>
+            ) : routePreview.hasDistinctModels &&
+              routePreview.modelFallbackEnabled ? (
+              <Typography variant="caption" color="primary.main">
+                {t("跨模型自动回退已开启：主用不可用、限流或报错时将按顺位自动回退。")}
+              </Typography>
+            ) : null}
+          </Paper>
+        ) : null}
       </Stack>
 
       <Typography variant="caption" color="text.secondary">
@@ -487,7 +742,7 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
               sx={{
                 minWidth: 680,
                 tableLayout: "fixed",
-                "& .MuiTableCell-root": { py: 0.875, px: 1.5 },
+                "& .MuiTableCell-root": { py: 1.35, px: 2.25 },
               }}
             >
               <TableHead>
@@ -496,7 +751,7 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                     [
                       ["请求模型", 240, "left"],
                       ["转发目标", undefined, "left"],
-                      ["方式", 112, "left"],
+                      ["方式", 140, "left"],
                       ["状态", 80, "center"],
                       ["操作", 72, "right"],
                     ] as const
@@ -525,7 +780,17 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                   const modeLabel =
                     activeTargets.length <= 1
                       ? t("单目标")
-                      : t(policy.mode === "weighted" ? "按权重" : "按顺序");
+                      : t(routeModeShortLabel(policy.mode));
+                  const isPattern = isWildcardModelName(policy.model_name);
+                  const hasDistinctModels =
+                    policyHasDistinctUpstreamModels(policy);
+                  const canQuickPromote =
+                    policy.mode === "ordered" &&
+                    activeTargets.length >= 2 &&
+                    !props.error;
+                  const primaryIndex = targets.findIndex(
+                    (target) => target.enabled !== false,
+                  );
                   return (
                     <TableRow key={policy.model_name} hover>
                       <TableCell
@@ -533,12 +798,44 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                           fontSize: 13,
                           fontWeight: 500,
                           overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
                         }}
                         title={policy.model_name}
                       >
-                        {policy.model_name}
+                        <Box
+                          sx={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 0.75,
+                            minWidth: 0,
+                          }}
+                        >
+                          <Typography
+                            component="span"
+                            variant="body2"
+                            sx={{
+                              fontSize: 13,
+                              fontWeight: 500,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {policy.model_name}
+                          </Typography>
+                          {isPattern ? (
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              label={t("通配符")}
+                              sx={{
+                                height: 18,
+                                fontSize: 10.5,
+                                flexShrink: 0,
+                                "& .MuiChip-label": { px: 0.625 },
+                              }}
+                            />
+                          ) : null}
+                        </Box>
                       </TableCell>
                       <TableCell sx={{ overflow: "hidden" }}>
                         {targets.length === 0 ? (
@@ -552,11 +849,10 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                               alignItems: "center",
                               gap: 0.5,
                               minWidth: 0,
-                              flexWrap: "nowrap",
-                              overflow: "hidden",
+                              flexWrap: "wrap",
                             }}
                           >
-                            {targets.slice(0, 2).map((target) => {
+                            {targets.slice(0, 4).map((target, targetIndex) => {
                               const providerName =
                                 providerMap.get(target.provider_id)?.name ??
                                 t("上游 #{{id}}", { id: target.provider_id });
@@ -565,17 +861,61 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                                 mapped && mapped !== policy.model_name
                                   ? `${providerName} → ${mapped}`
                                   : providerName;
-                              const label =
+                              const weightedLabel =
                                 policy.mode === "weighted" &&
                                 activeTargets.length >= 2 &&
                                 target.enabled !== false
                                   ? `${baseLabel} · ${weightSharePercent(target.weight, totalWeight)}%`
                                   : baseLabel;
+                              const isPrimary =
+                                canQuickPromote && targetIndex === primaryIndex;
+                              const canPromoteThis =
+                                canQuickPromote &&
+                                target.enabled !== false &&
+                                targetIndex !== primaryIndex;
+                              const chipLabel = isPrimary
+                                ? `#1 ${weightedLabel}`
+                                : weightedLabel;
                               return (
                                 <Chip
-                                  key={`${target.provider_id}:${mapped ?? ""}`}
-                                  label={label}
-                                  title={label}
+                                  key={`${target.provider_id}:${mapped ?? ""}:${targetIndex}`}
+                                  label={chipLabel}
+                                  color={isPrimary ? "primary" : "default"}
+                                  variant={
+                                    isPrimary
+                                      ? "filled"
+                                      : canPromoteThis
+                                        ? "outlined"
+                                        : "filled"
+                                  }
+                                  clickable={canPromoteThis}
+                                  disabled={
+                                    canPromoteThis &&
+                                    toggleBusy === policy.model_name
+                                  }
+                                  aria-label={
+                                    canPromoteThis
+                                      ? t("切为主用：{{label}}", {
+                                          label: baseLabel,
+                                        })
+                                      : undefined
+                                  }
+                                  title={
+                                    canPromoteThis
+                                      ? t("点击一键切为主用：{{label}}", {
+                                          label: baseLabel,
+                                        })
+                                      : chipLabel
+                                  }
+                                  onClick={
+                                    canPromoteThis
+                                      ? () =>
+                                          void promoteTarget(
+                                            policy,
+                                            targetIndex,
+                                          )
+                                      : undefined
+                                  }
                                   sx={{
                                     height: 22,
                                     fontSize: 12,
@@ -585,13 +925,13 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                                 />
                               );
                             })}
-                            {targets.length > 2 ? (
+                            {targets.length > 4 ? (
                               <Typography
                                 variant="caption"
                                 color="text.secondary"
                                 sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
                               >
-                                +{targets.length - 2}
+                                +{targets.length - 4}
                               </Typography>
                             ) : null}
                           </Box>
@@ -601,6 +941,24 @@ export function ModelAliasesPage(props: ModelAliasesPageProps) {
                         <Typography variant="body2" sx={{ fontSize: 12.5 }}>
                           {modeLabel}
                         </Typography>
+                        {hasDistinctModels ? (
+                          <Typography
+                            variant="caption"
+                            color={
+                              policy.model_fallback
+                                ? "primary.main"
+                                : "text.secondary"
+                            }
+                            component="div"
+                            sx={{ fontSize: 11 }}
+                          >
+                            {t(
+                              policy.model_fallback
+                                ? "跨模型自动回退已开"
+                                : "跨模型回退关",
+                            )}
+                          </Typography>
+                        ) : null}
                         {!policy.sticky || (!policy.failover && activeTargets.length > 1) ? (
                           <Typography
                             variant="caption"
@@ -832,7 +1190,7 @@ function DefaultRouteDrawer(props: {
 }) {
   const { t } = useI18n();
   const formId = useId();
-  const [mode, setMode] = useState<"ordered" | "weighted">(props.policy.mode);
+  const [mode, setMode] = useState<ModelRouteMode>(props.policy.mode);
   const [sticky, setSticky] = useState(props.policy.sticky);
   const [failover, setFailover] = useState(props.policy.failover);
   const [rows, setRows] = useState(() => {
@@ -1049,18 +1407,21 @@ function DefaultRouteDrawer(props: {
             value={mode}
             disabled={busy}
             aria-label={t("选路方式")}
-            onChange={(_, next: "ordered" | "weighted" | null) => {
+            onChange={(_, next: ModelRouteMode | null) => {
               if (next) setMode(next);
             }}
           >
             <ToggleButton value="ordered">{t("按顺序（主备）")}</ToggleButton>
+            <ToggleButton value="round_robin">{t("按轮询（均衡）")}</ToggleButton>
             <ToggleButton value="weighted">{t("按权重（分流）")}</ToggleButton>
           </ToggleButtonGroup>
           <Typography variant="caption" color="text.secondary">
             {t(
               mode === "ordered"
                 ? "从上到下依次尝试，优先使用排在前面的上游。"
-                : "按权重比例分流，数字越大分配的请求越多。",
+                : mode === "round_robin"
+                  ? "按确定顺序依次轮换参与的上游；开启「保持会话」时同会话固定在同一上游，关闭则同会话每次请求也跨上游轮询。"
+                  : "按权重比例分流，数字越大分配的请求越多。",
             )}
           </Typography>
         </Stack>
@@ -1270,7 +1631,9 @@ function DefaultRouteDrawer(props: {
                     {t("保持会话")}
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
-                    {t("同一会话尽量复用上次命中的上游。")}
+                    {t(
+                      "同一会话尽量复用上次命中的上游（该上游内若配置按请求轮询多 Key，仍会按请求轮换 Key）。",
+                    )}
                   </Typography>
                 </Box>
                 <Switch
@@ -1363,7 +1726,7 @@ function RuleEditorDrawer(props: {
   const [modelName, setModelName] = useState(
     props.policy?.model_name ?? props.prefillModelName,
   );
-  const [mode, setMode] = useState<"ordered" | "weighted">(
+  const [mode, setMode] = useState<ModelRouteMode>(
     props.policy?.mode ?? "ordered",
   );
   const [enabled, setEnabled] = useState(props.policy?.enabled ?? true);
@@ -1372,6 +1735,9 @@ function RuleEditorDrawer(props: {
   );
   const [failover, setFailover] = useState(
     props.policy?.failover ?? props.defaultPolicy.failover,
+  );
+  const [modelFallback, setModelFallback] = useState(
+    Boolean(props.policy?.model_fallback),
   );
   const [targets, setTargets] = useState<TargetDraft[]>(() => {
     if (props.policy && props.policy.targets.length > 0) {
@@ -1466,19 +1832,24 @@ function RuleEditorDrawer(props: {
   }, [props.inventory]);
 
   const trimmedModelName = modelName.trim();
+  const isPatternRule = isWildcardModelName(trimmedModelName);
   const hasModelMapping = targets.some((target) => {
     const mapped = target.upstream_model.trim();
     return Boolean(mapped && mapped !== trimmedModelName);
   });
+  const distinctTargetModels = distinctUpstreamModelsForTargets(
+    targets,
+    trimmedModelName,
+    true,
+  );
+  const hasDistinctUpstreamModels = distinctTargetModels.length >= 2;
+  const primaryDraftModel = distinctTargetModels[0] ?? trimmedModelName;
 
   const selectedProviderIds = new Set(
     targets
       .map((target) => target.provider_id)
       .filter((id): id is number => typeof id === "number"),
   );
-  const allProvidersUsed =
-    props.providers.length > 0 &&
-    props.providers.every((item) => selectedProviderIds.has(item.provider.id));
 
   const totalWeight = targets.reduce((sum, target) => {
     if (!target.enabled) return sum;
@@ -1509,11 +1880,19 @@ function RuleEditorDrawer(props: {
     const firstUnused = props.providers.find(
       (item) => !selectedProviderIds.has(item.provider.id),
     );
+    const lastSelectedProvider = [...targets]
+      .reverse()
+      .find((target) => typeof target.provider_id === "number")?.provider_id;
+    const nextProviderId: number | "" = firstUnused
+      ? firstUnused.provider.id
+      : typeof lastSelectedProvider === "number"
+        ? lastSelectedProvider
+        : (props.providers[0]?.provider.id ?? "");
     setTargets((current) => [
       ...current,
       {
         key: makeKey(),
-        provider_id: firstUnused ? firstUnused.provider.id : "",
+        provider_id: nextProviderId,
         upstream_model: "",
         weight: "1",
         enabled: true,
@@ -1542,6 +1921,12 @@ function RuleEditorDrawer(props: {
       setError(t("请求模型名不能为 *，请在默认路由中编辑。"));
       return;
     }
+    if (!isValidWildcardModelName(trimmedModelName)) {
+      setError(
+        t("通配符规则不能仅包含 *，请至少包含前缀或字面字符（如 gpt-5*）。"),
+      );
+      return;
+    }
     if (
       (!editing || trimmedModelName !== props.policy?.model_name) &&
       props.existingRuleNames.includes(trimmedModelName)
@@ -1554,9 +1939,9 @@ function RuleEditorDrawer(props: {
       return;
     }
 
-    const seenProviders = new Set<number>();
+    const seenTargetKeys = new Set<string>();
     const payloadTargets: ModelRouteTarget[] = [];
-    const effectiveMode: "ordered" | "weighted" =
+    const effectiveMode: ModelRouteMode =
       targets.length >= 2 ? mode : "ordered";
 
     for (let index = 0; index < targets.length; index += 1) {
@@ -1565,11 +1950,20 @@ function RuleEditorDrawer(props: {
         setError(t("请为每个转发目标选择上游。"));
         return;
       }
-      if (seenProviders.has(target.provider_id)) {
-        setError(t("同一条规则中不能重复选择相同上游。"));
+      const mapped = target.upstream_model.trim();
+      if (mapped.includes("*")) {
+        setError(
+          t("上游模型不能包含通配符 *，请填写具体上游模型名或留空透传。"),
+        );
         return;
       }
-      seenProviders.add(target.provider_id);
+      const effectiveUpstream = mapped || trimmedModelName;
+      const dedupeKey = `${target.provider_id}\0${effectiveUpstream}`;
+      if (seenTargetKeys.has(dedupeKey)) {
+        setError(t("同一条规则中不能重复配置相同的「上游 + 上游模型」组合。"));
+        return;
+      }
+      seenTargetKeys.add(dedupeKey);
       const weight =
         effectiveMode === "weighted" ? Number(target.weight) : 1;
       if (
@@ -1579,7 +1973,6 @@ function RuleEditorDrawer(props: {
         setError(t("权重必须是正整数。"));
         return;
       }
-      const mapped = target.upstream_model.trim();
       payloadTargets.push({
         provider_id: target.provider_id,
         upstream_model:
@@ -1600,6 +1993,11 @@ function RuleEditorDrawer(props: {
         mode: effectiveMode,
         sticky,
         failover,
+        ...(modelFallback
+          ? { model_fallback: true }
+          : props.policy?.model_fallback
+            ? { model_fallback: false }
+            : {}),
         targets: payloadTargets,
       });
       await props.onSaved(
@@ -1725,7 +2123,7 @@ function RuleEditorDrawer(props: {
               placeholder={t("例如 gpt-5 或自定义别名")}
               required
               helperText={t(
-                "客户端请求中传来的 model 字段；填已有模型可单独指定上游，填新名称即为别名。",
+                "客户端请求中传来的 model 字段；支持精确模型、自定义别名或通配符（如 gpt-5*、claude-sonnet-*），精确规则优先于通配符。",
               )}
             />
           )}
@@ -1748,11 +2146,12 @@ function RuleEditorDrawer(props: {
                 value={mode}
                 disabled={busy}
                 aria-label={t("选路方式")}
-                onChange={(_, next: "ordered" | "weighted" | null) => {
+                onChange={(_, next: ModelRouteMode | null) => {
                   if (next) setMode(next);
                 }}
               >
                 <ToggleButton value="ordered">{t("按顺序")}</ToggleButton>
+                <ToggleButton value="round_robin">{t("按轮询")}</ToggleButton>
                 <ToggleButton value="weighted">{t("按权重")}</ToggleButton>
               </ToggleButtonGroup>
             ) : null}
@@ -1778,7 +2177,8 @@ function RuleEditorDrawer(props: {
               if (
                 typeof target.provider_id === "number" &&
                 providerInventory.length > 0 &&
-                resolvedUpstream
+                resolvedUpstream &&
+                !resolvedUpstream.includes("*")
               ) {
                 if (!inventoryMatch) {
                   inventoryHint = t(
@@ -1928,22 +2328,11 @@ function RuleEditorDrawer(props: {
                           {t("上游 #{{id}}", { id: target.provider_id })}
                         </MenuItem>
                       ) : null}
-                      {props.providers.map(({ provider }) => {
-                        const usedElsewhere =
-                          selectedProviderIds.has(provider.id) &&
-                          target.provider_id !== provider.id;
-                        return (
-                          <MenuItem
-                            key={provider.id}
-                            value={provider.id}
-                            disabled={usedElsewhere}
-                          >
-                            {usedElsewhere
-                              ? `${provider.name} (${t("已添加")})`
-                              : provider.name}
-                          </MenuItem>
-                        );
-                      })}
+                      {props.providers.map(({ provider }) => (
+                        <MenuItem key={provider.id} value={provider.id}>
+                          {provider.name}
+                        </MenuItem>
+                      ))}
                     </TextField>
 
                     <Autocomplete
@@ -1965,11 +2354,13 @@ function RuleEditorDrawer(props: {
                           {...params}
                           label={t("上游模型")}
                           placeholder={
-                            trimmedModelName
-                              ? t("留空则同名（{{name}}）", {
-                                  name: trimmedModelName,
-                                })
-                              : t("留空则与请求名一致")
+                            isPatternRule
+                              ? t("留空则透传客户端请求的原始模型名")
+                              : trimmedModelName
+                                ? t("留空则同名（{{name}}）", {
+                                    name: trimmedModelName,
+                                  })
+                                : t("留空则与请求名一致")
                           }
                           helperText={inventoryHint}
                           slotProps={{
@@ -2022,22 +2413,77 @@ function RuleEditorDrawer(props: {
             })}
           </Stack>
 
-          <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
+          <Box
+            sx={{
+              display: "flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 1.5,
+            }}
+          >
             <Button
               variant="outlined"
-              disabled={busy || allProvidersUsed}
+              disabled={busy || props.providers.length === 0}
               onClick={addTarget}
             >
               <AddOutlined fontSize="small" />
               {t("添加备选目标")}
             </Button>
-            {allProvidersUsed ? (
-              <Typography variant="caption" color="text.secondary">
-                {t("已添加全部可用上游")}
-              </Typography>
-            ) : null}
+            <Typography variant="caption" color="text.secondary">
+              {t("可在同一上游下添加多个不同模型（如 gpt-5.4 与 gpt-5.3）。")}
+            </Typography>
           </Box>
         </Stack>
+
+        {hasDistinctUpstreamModels || modelFallback ? (
+          <Paper variant="outlined" sx={{ px: 2, py: 1.25, borderRadius: 2 }}>
+            <Box
+              sx={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 2,
+              }}
+            >
+              <Box>
+                <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                  {t("跨模型自动回退")}
+                </Typography>
+                <Typography variant="caption" color="text.secondary">
+                  {mode === "ordered"
+                    ? modelFallback
+                      ? t(
+                          "已开启：主用模型（{{primary}}）不可用、限流或报错时，将自动按顺位回退到后续备选模型（支持同上游切模型）。",
+                          { primary: primaryDraftModel || trimmedModelName },
+                        )
+                      : t(
+                          "默认关闭：仅使用主用模型（{{primary}}），其他备选模型仅用于一键切换，不会自动降级。",
+                          { primary: primaryDraftModel || trimmedModelName },
+                        )
+                    : modelFallback
+                      ? t(
+                          "已开启：故障或限流时允许自动回退到规则中的其他备选模型（支持同上游切模型）。",
+                        )
+                      : t(
+                          "默认关闭：故障重试仅在同模型目标间切换，不会自动跨模型降级。",
+                        )}
+                </Typography>
+              </Box>
+              <Switch
+                size="small"
+                checked={modelFallback}
+                disabled={busy}
+                slotProps={{
+                  input: {
+                    role: "switch",
+                    "aria-label": t("跨模型自动回退"),
+                  },
+                }}
+                onChange={(_, checked) => setModelFallback(checked)}
+              />
+            </Box>
+          </Paper>
+        ) : null}
 
         <Paper variant="outlined" sx={{ px: 2, py: 1.25, borderRadius: 2 }}>
           <Box

@@ -57,7 +57,7 @@ function ReceiptPaper({ receipt }: { receipt: StatsReceipt }) {
     '@media print': { mask: 'none', backgroundImage: 'none', maxWidth: 'none' },
   }}>
     <Stack spacing={0.75} sx={{ textAlign: 'center', alignItems: 'center' }}>
-      <Typography variant="overline">LITTLE GATE</Typography>
+      <Typography variant="overline">FARO</Typography>
       <Typography variant="h1" component="h2">{t(receipt.from === receipt.to ? '每日 Token 小票' : 'Token 小票')}</Typography>
       <Typography>{receipt.from}{receipt.from !== receipt.to && ` — ${receipt.to}`}</Typography>
       <Typography variant="caption" color="text.secondary">{t('开具于北京时间 {{time}}', { time: issued })}</Typography>
@@ -123,7 +123,7 @@ export function ReceiptDialog({ settings, onClose }: { settings: ConnectionSetti
     receipt && data && data.pages.length === 1
       ? {
           href: `data:image/png;base64,${data.pages[0]}`,
-          filename: `little-gate-${receipt.from}-${receipt.to}-1.png`,
+          filename: `faro-${receipt.from}-${receipt.to}-1.png`,
         }
       : null;
   return <Dialog open onClose={onClose} aria-labelledby="receipt-title" sx={{
@@ -183,7 +183,7 @@ export function ReceiptDialog({ settings, onClose }: { settings: ConnectionSetti
                 disabled={!canExport}
                 startIcon={<DownloadOutlined />}
                 href={canExport ? image : undefined}
-                download={canExport ? `little-gate-${displayReceipt.from}-${displayReceipt.to}-${index + 1}.png` : undefined}
+                download={canExport ? `faro-${displayReceipt.from}-${displayReceipt.to}-${index + 1}.png` : undefined}
                 sx={{ displayPrint: 'none' }}
               >
                 {t('下载 PNG')} ({index + 1})

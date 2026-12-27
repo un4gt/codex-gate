@@ -125,6 +125,7 @@ export const REQUEST_TYPE_OPTIONS = [
   { value: "chat_completions", endpoint: "v1/chat/completions" },
   { value: "responses", endpoint: "v1/responses" },
   { value: "messages", endpoint: "v1/messages" },
+  { value: "gemini", endpoint: "v1beta/generateContent" },
 ] as const;
 
 const requestTypeEndpointMap = new Map<string, string>(

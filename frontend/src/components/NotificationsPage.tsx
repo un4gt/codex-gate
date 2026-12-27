@@ -196,7 +196,7 @@ function emptyChannelDraft(kind: "smtp" | "webhook"): ChannelDraft {
     savedUsername: "",
     password: "",
     hasPassword: false,
-    fromName: "little-gate",
+    fromName: "Faro",
     fromEmail: "",
     recipients: "",
     webhookUrl: "",
@@ -2865,7 +2865,7 @@ function ChannelDialog(props: {
                     <FormHelperText>
                       {t(
                         draft.webhookFormat === "generic"
-                          ? "发送版本化 little-gate 事件 JSON。"
+                          ? "发送版本化 Faro 事件 JSON。"
                           : draft.webhookFormat === "wecom"
                             ? "支持 Markdown、消息卡片和图文消息。"
                             : "发送该平台机器人可直接接收的文本消息。",
@@ -2881,7 +2881,7 @@ function ChannelDialog(props: {
                       onChange={(event) =>
                         update("webhookUrl", event.target.value)
                       }
-                      placeholder="https://example.com/hooks/little-gate"
+                      placeholder="https://example.com/hooks/faro"
                       label={t(
                         draft.id === null
                           ? "Webhook 地址"
@@ -2989,7 +2989,7 @@ function ChannelDialog(props: {
                     ) : null}
                     <FormHelperText>
                       {t(
-                        "请求使用 X-Little-Gate-Signature: v1=<HMAC-SHA256>。",
+                        "请求使用 X-Faro-Signature: v1=<HMAC-SHA256>。",
                       )}
                     </FormHelperText>
                   </FormControl>

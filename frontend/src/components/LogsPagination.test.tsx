@@ -57,7 +57,7 @@ function mount() {
   );
 }
 beforeEach(() => {
-  localStorage.setItem("little_gate_locale", "en");
+  localStorage.setItem("faro_locale", "en");
   initializeI18n();
   rs.stubGlobal("fetch", fetchMock);
 });

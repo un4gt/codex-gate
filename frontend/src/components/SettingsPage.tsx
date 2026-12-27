@@ -1,8 +1,15 @@
 import DarkModeOutlined from "@mui/icons-material/DarkModeOutlined";
+import DownloadOutlined from "@mui/icons-material/DownloadOutlined";
 import ExpandMoreOutlined from "@mui/icons-material/ExpandMoreOutlined";
 import LightModeOutlined from "@mui/icons-material/LightModeOutlined";
 import SettingsBrightnessOutlined from "@mui/icons-material/SettingsBrightnessOutlined";
 import SyncOutlined from "@mui/icons-material/SyncOutlined";
+import UploadOutlined from "@mui/icons-material/UploadOutlined";
+import Dialog from "@mui/material/Dialog";
+import DialogActions from "@mui/material/DialogActions";
+import DialogContent from "@mui/material/DialogContent";
+import DialogContentText from "@mui/material/DialogContentText";
+import DialogTitle from "@mui/material/DialogTitle";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
@@ -28,6 +35,8 @@ import { Link } from "react-router";
 import {
   syncCodexClientVersion,
   updateCodexClientVersion,
+  exportConfigBackup,
+  restoreConfigBackup,
   updateRuntimeSetting,
 } from "../lib/api";
 import {
@@ -43,6 +52,8 @@ import type {
   RuntimeEnvPreviewResponse,
   RuntimeSettingView,
   RuntimeSettingsResponse,
+  ConfigBackupDocument,
+  ConfigRestoreSummary,
   SystemConfigResponse,
 } from "../lib/types";
 interface SettingsPageProps {
@@ -228,6 +239,13 @@ export function SettingsPage(props: SettingsPageProps) {
           {saveError.message}
         </Alert>
       ) : null}
+      {setting.key === "outbound_proxy_url" ? (
+        <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+          {t(
+            "支持 http://、https://、socks5://、socks5h://（可带用户名密码，保存后自动加密并脱敏展示）；留空表示直连，单渠道可在渠道高级设置中覆盖或填 direct 跳过全局代理。",
+          )}
+        </Typography>
+      ) : null}
       {setting.key === "encrypted_content_recovery" ? (
         <Box
           sx={{
@@ -274,7 +292,7 @@ export function SettingsPage(props: SettingsPageProps) {
           }}
           component="span"
         >
-          默认 {formatSettingValue(setting.default_value)}
+          {t("默认")} {formatSettingValue(setting.default_value)}
         </Box>
         <Button
           type="submit"
@@ -318,12 +336,12 @@ export function SettingsPage(props: SettingsPageProps) {
                 sx={{
                   display: "inline-flex",
                   alignItems: "center",
-                  gap: 0.25,
-                  p: 0.375,
+                  gap: "2px",
+                  p: "2px",
                   borderRadius: 1.5,
                   border: "1px solid",
                   borderColor: "divider",
-                  bgcolor: "background.default",
+                  bgcolor: "background.paper",
                 }}
               >
                 {(
@@ -343,20 +361,21 @@ export function SettingsPage(props: SettingsPageProps) {
                       aria-pressed={active}
                       onClick={() => setMode(value)}
                       sx={{
-                        minHeight: 26,
+                        minHeight: 24,
+                        height: 24,
                         minWidth: 0,
-                        px: 1,
-                        py: 0.25,
+                        px: 1.1,
+                        py: 0,
                         fontSize: 12,
                         fontWeight: active ? 600 : 400,
                         borderRadius: 1,
-                        bgcolor: active ? "background.paper" : "transparent",
-                        color: active ? "text.primary" : "text.secondary",
-                        boxShadow: active ? 1 : "none",
+                        bgcolor: active ? "action.selected" : "transparent",
+                        color: active ? "primary.main" : "text.secondary",
+                        boxShadow: "none",
                         "& .MuiSvgIcon-root": { fontSize: 15 },
                         "&:hover": {
-                          bgcolor: active ? "background.paper" : "action.hover",
-                          color: "text.primary",
+                          bgcolor: active ? "action.selected" : "action.hover",
+                          color: active ? "primary.main" : "text.primary",
                         },
                       }}
                     >
@@ -667,6 +686,12 @@ export function SettingsPage(props: SettingsPageProps) {
         </AccordionDetails>
       </Accordion>
 
+      <ConfigBackupCard
+        settings={props.settings}
+        onRefresh={props.onRefresh}
+        onMessage={props.onMessage}
+      />
+
       <Accordion disableGutters>
         <AccordionSummary expandIcon={<ExpandMoreOutlined />}>
           {" "}
@@ -774,7 +799,7 @@ export function SettingsPage(props: SettingsPageProps) {
                                     }}
                                     component="h3"
                                   >
-                                    低内存建议
+                                    {t("低内存建议")}
                                   </Box>
                                   <Box
                                     sx={{
@@ -785,7 +810,7 @@ export function SettingsPage(props: SettingsPageProps) {
                                     }}
                                     component="p"
                                   >
-                                    适合少量用户和低请求量部署。
+                                    {t("适合少量用户和低请求量部署。")}
                                   </Box>
                                 </Box>
                                 <Chip
@@ -1779,13 +1804,384 @@ function RuntimeSettingControl(props: { setting: RuntimeSettingView }) {
     <TextField
       name={`runtime_${setting.key}`}
       defaultValue={String(setting.value ?? "")}
+      fullWidth
+      placeholder={
+        setting.key === "outbound_proxy_url"
+          ? t("例如 http://127.0.0.1:7890 或 socks5h://user:pass@127.0.0.1:1080")
+          : undefined
+      }
       disabled={!setting.editable}
     />
   );
 }
+function ConfigBackupCard(props: {
+  settings: ConnectionSettings;
+  onRefresh: (successMessage?: string) => Promise<void>;
+  onMessage: (message: string) => void;
+}) {
+  const { t } = useI18n();
+  const [includeSecrets, setIncludeSecrets] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [rawJson, setRawJson] = useState("");
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [previewSummary, setPreviewSummary] =
+    useState<ConfigRestoreSummary | null>(null);
+
+  const ensureToken = () => {
+    if (!props.settings.adminToken.trim()) {
+      props.onMessage(t("请先填写管理员口令。"));
+      return false;
+    }
+    return true;
+  };
+
+  const parseBackupDocument = (): ConfigBackupDocument | null => {
+    const trimmed = rawJson.trim();
+    if (!trimmed) {
+      setErrorMessage(t("请先选择或粘贴配置备份 JSON。"));
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as ConfigBackupDocument;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setErrorMessage(t("备份内容必须是 JSON 对象。"));
+        return null;
+      }
+      return parsed;
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? t("JSON 解析失败：{{message}}", { message: error.message })
+          : t("JSON 解析失败。"),
+      );
+      return null;
+    }
+  };
+
+  const handleExport = async () => {
+    if (exporting || !ensureToken()) return;
+    setErrorMessage(null);
+    setExporting(true);
+    try {
+      const doc = await exportConfigBackup(props.settings, includeSecrets);
+      const text = `${JSON.stringify(doc, null, 2)}\n`;
+      const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = includeSecrets
+        ? `faro-config-backup-secrets-${stamp}.json`
+        : `faro-config-backup-${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      props.onMessage(
+        t(
+          includeSecrets
+            ? "已导出完整配置备份（含明文密钥与代理密码，请妥善保管）。"
+            : "已导出脱敏配置备份 JSON。",
+        ),
+      );
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : t("导出配置备份失败。");
+      setErrorMessage(message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleFileChange = async (file: File | null) => {
+    if (!file) return;
+    setErrorMessage(null);
+    setPreviewSummary(null);
+    try {
+      const content = await file.text();
+      setRawJson(content);
+      setFileName(file.name);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : t("读取备份文件失败。"),
+      );
+    }
+  };
+
+  const handlePreview = async () => {
+    if (previewing || applying || !ensureToken()) return;
+    setErrorMessage(null);
+    const parsed = parseBackupDocument();
+    if (!parsed) return;
+    setPreviewing(true);
+    try {
+      const summary = await restoreConfigBackup(props.settings, parsed, true);
+      setPreviewSummary(summary);
+    } catch (error) {
+      setPreviewSummary(null);
+      setErrorMessage(
+        error instanceof Error ? error.message : t("校验配置备份失败。"),
+      );
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const handleApply = async () => {
+    if (applying || !ensureToken()) return;
+    setErrorMessage(null);
+    const parsed = parseBackupDocument();
+    if (!parsed) return;
+    setApplying(true);
+    try {
+      const summary = await restoreConfigBackup(props.settings, parsed, false);
+      setPreviewSummary(summary);
+      setConfirmOpen(false);
+      await props.onRefresh(
+        t(
+          "配置恢复完成：新增渠道 {{created}}、更新渠道 {{updated}}、路由 {{routes}}、价格 {{prices}}。",
+          {
+            created: summary.upstreams_created,
+            updated: summary.upstreams_updated,
+            routes: summary.routes_saved,
+            prices: summary.prices_upserted,
+          },
+        ),
+      );
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : t("恢复配置失败。"),
+      );
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  return (
+    <Card>
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 1.5,
+          px: 2.25,
+          pt: 2,
+          pb: 1,
+        }}
+      >
+        <Box>
+          <Typography component="div" sx={{ fontSize: 14, fontWeight: 600 }}>
+            {t("配置备份与恢复")}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {t(
+              "可视化导出或恢复运行时设置、上游渠道、模型路由策略与模型价格，无需手动编辑配置文件。",
+            )}
+          </Typography>
+        </Box>
+      </Box>
+      <CardContent sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
+        <Stack
+          direction={{ xs: "column", sm: "row" }}
+          spacing={1.5}
+          sx={{
+            alignItems: { xs: "flex-start", sm: "center" },
+            justifyContent: "space-between",
+            p: 1.5,
+            borderRadius: 2,
+            border: 1,
+            borderColor: "divider",
+          }}
+        >
+          <FormControlLabel
+            control={
+              <Switch
+                checked={includeSecrets}
+                onChange={(_, checked) => setIncludeSecrets(checked)}
+                disabled={exporting}
+              />
+            }
+            label={t("导出包含明文上游密钥与代理密码（默认脱敏）")}
+          />
+          <Button
+            type="button"
+            variant="outlined"
+            size="small"
+            startIcon={<DownloadOutlined fontSize="small" />}
+            loading={exporting}
+            onClick={() => void handleExport()}
+          >
+            {t("导出配置 JSON")}
+          </Button>
+        </Stack>
+
+        <Box sx={{ display: "flex", flexDirection: "column", gap: 1.25 }}>
+          <Stack
+            direction="row"
+            spacing={1}
+            useFlexGap
+            sx={{ alignItems: "center", flexWrap: "wrap" }}
+          >
+            <Button
+              component="label"
+              variant="outlined"
+              size="small"
+              startIcon={<UploadOutlined fontSize="small" />}
+              disabled={previewing || applying}
+            >
+              {t("选择备份 JSON 文件")}
+              <Box
+                component="input"
+                type="file"
+                accept="application/json,.json"
+                sx={{ display: "none" }}
+                onChange={(event) => {
+                  const input = event.currentTarget as HTMLInputElement;
+                  const file = input.files?.[0] ?? null;
+                  void handleFileChange(file);
+                  input.value = "";
+                }}
+              />
+            </Button>
+            {fileName ? (
+              <Chip size="small" variant="outlined" label={fileName} />
+            ) : null}
+          </Stack>
+          <TextField
+            multiline
+            minRows={4}
+            maxRows={10}
+            fullWidth
+            size="small"
+            label={t("配置备份 JSON 内容")}
+            placeholder={t('选择上方文件，或直接粘贴 {"schema_version": 1, ...}')}
+            value={rawJson}
+            onChange={(event) => {
+              setRawJson(event.target.value);
+              setPreviewSummary(null);
+            }}
+            disabled={previewing || applying}
+          />
+          {errorMessage ? <Alert severity="error">{errorMessage}</Alert> : null}
+          {previewSummary ? (
+            <Alert severity={previewSummary.dry_run ? "info" : "success"}>
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {t(
+                  previewSummary.dry_run
+                    ? "校验通过（Dry Run 预览，尚未写入）"
+                    : "配置已恢复生效",
+                )}
+              </Typography>
+              <Typography variant="caption" component="div" sx={{ mt: 0.5 }}>
+                {t(
+                  "运行时设置 {{settings}} · 新增渠道 {{created}} · 更新渠道 {{updated}} · 新增地址 {{endpoints}} · 新增密钥 {{keys}} · 路由策略 {{routes}} · 价格 {{prices}}",
+                  {
+                    settings: previewSummary.runtime_settings_updated,
+                    created: previewSummary.upstreams_created,
+                    updated: previewSummary.upstreams_updated,
+                    endpoints: previewSummary.endpoints_added,
+                    keys: previewSummary.keys_added,
+                    routes: previewSummary.routes_saved,
+                    prices: previewSummary.prices_upserted,
+                  },
+                )}
+              </Typography>
+              {previewSummary.warnings.length > 0 ? (
+                <Typography
+                  variant="caption"
+                  component="div"
+                  color="warning.main"
+                  sx={{ mt: 0.5 }}
+                >
+                  {t("提示：{{warnings}}", {
+                    warnings: previewSummary.warnings.join("；"),
+                  })}
+                </Typography>
+              ) : null}
+            </Alert>
+          ) : null}
+          <Stack
+            direction="row"
+            spacing={1}
+            sx={{ justifyContent: "flex-end", flexWrap: "wrap" }}
+          >
+            <Button
+              type="button"
+              variant="outlined"
+              size="small"
+              loading={previewing}
+              disabled={applying || !rawJson.trim()}
+              onClick={() => void handlePreview()}
+            >
+              {t("校验预览 (Dry Run)")}
+            </Button>
+            <Button
+              type="button"
+              size="small"
+              disabled={previewing || applying || !rawJson.trim()}
+              onClick={() => {
+                setErrorMessage(null);
+                if (parseBackupDocument()) {
+                  setConfirmOpen(true);
+                }
+              }}
+            >
+              {t("恢复配置")}
+            </Button>
+          </Stack>
+        </Box>
+      </CardContent>
+
+      <Dialog
+        open={confirmOpen}
+        onClose={applying ? undefined : () => setConfirmOpen(false)}
+        aria-label={t("确认恢复配置")}
+      >
+        <DialogTitle>{t("确认恢复配置")}</DialogTitle>
+        <DialogContent>
+          {errorMessage ? (
+            <Alert severity="error" sx={{ mb: 1.5 }}>
+              {errorMessage}
+            </Alert>
+          ) : null}
+          <DialogContentText>
+            {t(
+              "将按名称合并更新上游渠道、运行时设置、路由策略与模型价格（已存在的脱敏密钥不会被覆盖）。建议先执行校验预览再确认应用。",
+            )}
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button
+            type="button"
+            variant="outlined"
+            disabled={applying}
+            onClick={() => setConfirmOpen(false)}
+          >
+            {t("取消")}
+          </Button>
+          <Button
+            type="button"
+            color="primary"
+            loading={applying}
+            onClick={() => void handleApply()}
+          >
+            {t("确认应用恢复")}
+          </Button>
+        </DialogActions>
+      </Dialog>
+    </Card>
+  );
+}
+
 function formatSettingValue(value: RuntimeSettingView["value"]) {
   if (typeof value === "boolean") return value ? "开启" : "关闭";
-  if (value === null) return "—";
+  if (value === null || value === "") return "—";
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
 }

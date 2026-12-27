@@ -14,6 +14,7 @@ import DialogActions from "@mui/material/DialogActions";
 import DialogContent from "@mui/material/DialogContent";
 import DialogContentText from "@mui/material/DialogContentText";
 import DialogTitle from "@mui/material/DialogTitle";
+import Divider from "@mui/material/Divider";
 import Drawer from "@mui/material/Drawer";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import IconButton from "@mui/material/IconButton";
@@ -31,6 +32,7 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
+import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { createPortal } from "react-dom";
 import {
@@ -53,21 +55,35 @@ type NavigateOptions,
 import Plus from "@mui/icons-material/AddOutlined";
 import ArrowDown from "@mui/icons-material/ArrowDownwardOutlined";
 import ArrowUp from "@mui/icons-material/ArrowUpwardOutlined";
+import BlockOutlined from "@mui/icons-material/BlockOutlined";
+import ContentCopyOutlined from "@mui/icons-material/ContentCopyOutlined";
+import DeleteOutlined from "@mui/icons-material/DeleteOutlined";
 import ChevronDown from "@mui/icons-material/ExpandMoreOutlined";
 import MoreHorizontal from "@mui/icons-material/MoreHorizOutlined";
+import NetworkCheckOutlined from "@mui/icons-material/NetworkCheckOutlined";
+import PlayArrowOutlined from "@mui/icons-material/PlayArrowOutlined";
+import PlaylistAddOutlined from "@mui/icons-material/PlaylistAddOutlined";
 import RefreshCw from "@mui/icons-material/RefreshOutlined";
 
 import * as api from "@/lib/api";
 import { formatCompactInteger, formatDateTime, formatMs } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { parseBatchKeyInput } from "@/lib/keyBatchParser";
 import {
 createRequestOverridesDraft,
 parseRequestOverridesDraft,
 } from "@/lib/requestOverridesDraft";
+import { routingAvailabilityLabel } from "@/lib/routingAvailability";
 import type {
 ConnectionSettings,
+KeySelectionStrategy,
+ProviderModel,
+ProviderSummary,
 ProviderWorkspace,
 SystemConfigResponse,
+UpstreamKeyMeta,
+UpstreamKeyTestResult,
+UpstreamModelTestResult,
 UpstreamRuntimeState,
 } from "@/lib/types";
 import { CodexOAuthPanel } from "./CodexOAuthPanel";
@@ -89,7 +105,225 @@ const providerTypes = [
   ["openai_compatible_responses", "OpenAI Compatible (Responses)"],
   ["openai_codex_oauth", "OpenAI Codex OAuth"],
   ["anthropic", "Anthropic Messages"],
+  ["gemini", "Google Gemini"],
 ];
+
+interface ProviderPreset {
+  id: string;
+  label: string;
+  name: string;
+  provider_type: string;
+  base_url: string;
+}
+
+const PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    id: "openai",
+    label: "OpenAI 官方",
+    name: "OpenAI",
+    provider_type: "openai",
+    base_url: "https://api.openai.com/v1",
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic",
+    name: "Anthropic",
+    provider_type: "anthropic",
+    base_url: "https://api.anthropic.com",
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini",
+    name: "Google Gemini",
+    provider_type: "gemini",
+    base_url: "https://generativelanguage.googleapis.com/v1beta",
+  },
+  {
+    id: "deepseek",
+    label: "DeepSeek",
+    name: "DeepSeek",
+    provider_type: "openai_compatible",
+    base_url: "https://api.deepseek.com/v1",
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    name: "OpenRouter",
+    provider_type: "openai_compatible",
+    base_url: "https://openrouter.ai/api/v1",
+  },
+  {
+    id: "siliconflow",
+    label: "硅基流动",
+    name: "SiliconFlow",
+    provider_type: "openai_compatible",
+    base_url: "https://api.siliconflow.cn/v1",
+  },
+  {
+    id: "volcengine",
+    label: "火山方舟",
+    name: "Volcengine Ark",
+    provider_type: "openai_compatible",
+    base_url: "https://ark.cn-beijing.volces.com/api/v3",
+  },
+  {
+    id: "relay",
+    label: "通用中转站",
+    name: "Relay",
+    provider_type: "openai_compatible",
+    base_url: "https://your-relay.example.com/v1",
+  },
+];
+
+function providerTypeLabel(providerType: string): string {
+  switch (providerType) {
+    case "openai":
+      return "OpenAI";
+    case "openai_compatible":
+      return "OpenAI 兼容";
+    case "openai_compatible_responses":
+      return "OpenAI Responses";
+    case "openai_codex_oauth":
+      return "Codex OAuth";
+    case "anthropic":
+      return "Anthropic";
+    case "gemini":
+      return "Google Gemini";
+    default:
+      return providerType;
+  }
+}
+
+function providerHealthChip(
+  p: ProviderSummary,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): {
+  color: "success" | "warning" | "error" | "default";
+  label: string;
+  detail: string | null;
+} {
+  if (!p.enabled) {
+    return { color: "default", label: t("已停用"), detail: null };
+  }
+  const now = Date.now();
+  const retryAt =
+    p.health_summary?.open_until_ms ?? p.routing_availability?.retry_at_ms ?? null;
+  if (retryAt && retryAt > now) {
+    const secs = Math.max(1, Math.ceil((retryAt - now) / 1000));
+    return {
+      color: "warning",
+      label: t("冷却 {{secs}}s", { secs }),
+      detail: formatDateTime(retryAt),
+    };
+  }
+  if (p.routing_availability && !p.routing_availability.available) {
+    return {
+      color: "warning",
+      label: t("暂不可用"),
+      detail: routingAvailabilityLabel(p.routing_availability),
+    };
+  }
+  if ((p.health_summary?.consecutive_failures ?? 0) > 0) {
+    return {
+      color: "warning",
+      label: t("波动"),
+      detail: t("连续失败 {{count}} 次", {
+        count: p.health_summary?.consecutive_failures ?? 0,
+      }),
+    };
+  }
+  return { color: "success", label: t("正常"), detail: null };
+}
+
+function keyStrategyHelperText(strategy: KeySelectionStrategy): string {
+  if (strategy === "round_robin") {
+    return "每次请求轮换下一把可用 Key（同会话内也按请求轮询），最适合分散限流与均摊配额。";
+  }
+  if (strategy === "sticky_round_robin") {
+    return "新会话轮流分配 Key，同一会话内优先复用同一把 Key，适合提高 Prompt Cache 命中率。";
+  }
+  if (strategy === "ordered") {
+    return "优先使用排在最前的可用 Key，故障或限流时自动切到备用 Key。";
+  }
+  if (strategy === "quota_priority") {
+    return "优先调度剩余额度比例最高的健康账号（适合 Codex OAuth 多账号池）。";
+  }
+  return "当前保留旧版加权配置，切换为其他策略后将按新规则生效。";
+}
+
+function keyProbeChipMeta(
+  result: UpstreamKeyTestResult,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): { color: "success" | "warning" | "error"; label: string } {
+  if (result.ok) {
+    const models =
+      result.model_count !== null
+        ? ` · ${t("{{count}} 模型", { count: result.model_count })}`
+        : "";
+    return {
+      color: "success",
+      label: `${result.status ?? 200} · ${formatMs(result.latency_ms)}${models}`,
+    };
+  }
+  if (result.category === "auth") {
+    return {
+      color: "error",
+      label: `${result.status ?? 401} · ${t("鉴权失败")}`,
+    };
+  }
+  if (result.category === "quota") {
+    return {
+      color: "warning",
+      label: `${result.status ?? 429} · ${t("限流/额度")}`,
+    };
+  }
+  if (result.category === "endpoint_unsupported") {
+    return {
+      color: "warning",
+      label: `${result.status ?? 404} · ${t("未开放 /models")}`,
+    };
+  }
+  if (result.category === "timeout") {
+    return { color: "error", label: t("请求超时") };
+  }
+  if (result.category === "network") {
+    return { color: "error", label: t("连接失败") };
+  }
+  return {
+    color: "error",
+    label: result.status
+      ? `HTTP ${result.status} · ${formatMs(result.latency_ms)}`
+      : t("测活失败"),
+  };
+}
+
+function keyCooldownSummary(
+  key: UpstreamKeyMeta,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string | null {
+  if (!key.enabled) return null;
+  const parts: string[] = [];
+  if (key.quota?.cooldown_until_ms) {
+    parts.push(
+      t("限流冷却至 {{time}}", {
+        time: formatDateTime(key.quota.cooldown_until_ms),
+      }),
+    );
+  }
+  if (key.health?.open_until_ms) {
+    parts.push(
+      t("熔断至 {{time}}", { time: formatDateTime(key.health.open_until_ms) }),
+    );
+  }
+  if (
+    !parts.length &&
+    key.routing_availability &&
+    !key.routing_availability.available
+  ) {
+    parts.push(routingAvailabilityLabel(key.routing_availability));
+  }
+  return parts.length ? parts.join(" · ") : null;
+}
 const row = {
   display: "flex",
   alignItems: "center",
@@ -125,7 +359,48 @@ export function ProvidersPage(
     ? params.get("tab")!
     : "connection";
   const [create, setCreate] = useState(false);
+  const [cloneSource, setCloneSource] = useState<ProviderWorkspace | null>(null);
+  const [cloningId, setCloningId] = useState<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [pendingEnabled, setPendingEnabled] = useState<Partial<Record<number, boolean | null>>>({});
+
+  const startClone = async (providerId: number) => {
+    if (cloningId !== null) return;
+    setCloningId(providerId);
+    try {
+      const detail = await api.loadUpstreamConfig(props.settings, providerId);
+      setCloneSource(detail);
+      setCreate(true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      props.onMessage(`${t("加载待克隆上游失败。")} ${message}`);
+    } finally {
+      setCloningId(null);
+    }
+  };
+
+  const filteredItems = props.items.filter(({ provider: p }) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (
+      q &&
+      !p.name.toLowerCase().includes(q) &&
+      !p.provider_type.toLowerCase().includes(q) &&
+      !providerTypeLabel(p.provider_type).toLowerCase().includes(q)
+    ) {
+      return false;
+    }
+    if (typeFilter !== "all" && p.provider_type !== typeFilter) return false;
+    if (statusFilter === "enabled" && !p.enabled) return false;
+    if (statusFilter === "disabled" && p.enabled) return false;
+    if (statusFilter === "issue") {
+      if (!p.enabled) return false;
+      const chip = providerHealthChip(p, t);
+      if (chip.color === "success") return false;
+    }
+    return true;
+  });
   const toggleLocks = useRef(new Map<number, { timeout?: number }>());
   useEffect(() => {
     const locks = toggleLocks.current;
@@ -198,11 +473,66 @@ export function ProvidersPage(
           {headerActions}
         </Stack>
       )}
+      <Stack
+        direction={{ xs: "column", sm: "row" }}
+        spacing={1}
+        sx={{ alignItems: { sm: "center" } }}
+      >
+        <TextField
+          size="small"
+          label={t("搜索上游")}
+          placeholder={t("按名称或协议筛选")}
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          sx={{ minWidth: { sm: 220 } }}
+        />
+        <TextField
+          select
+          size="small"
+          label={t("协议")}
+          value={typeFilter}
+          onChange={(e) => setTypeFilter(e.target.value)}
+          sx={{ minWidth: { sm: 170 } }}
+        >
+          <MenuItem value="all">{t("全部协议")}</MenuItem>
+          {providerTypes.map(([v, l]) => (
+            <MenuItem key={v} value={v}>
+              {l}
+            </MenuItem>
+          ))}
+        </TextField>
+        <TextField
+          select
+          size="small"
+          label={t("健康筛选")}
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          sx={{ minWidth: { sm: 140 } }}
+        >
+          <MenuItem value="all">{t("全部状态")}</MenuItem>
+          <MenuItem value="enabled">{t("已启用")}</MenuItem>
+          <MenuItem value="issue">{t("异常/冷却")}</MenuItem>
+          <MenuItem value="disabled">{t("已停用")}</MenuItem>
+        </TextField>
+        {searchQuery || typeFilter !== "all" || statusFilter !== "all" ? (
+          <Button
+            variant="text"
+            size="small"
+            onClick={() => {
+              setSearchQuery("");
+              setTypeFilter("all");
+              setStatusFilter("all");
+            }}
+          >
+            {t("清空筛选")}
+          </Button>
+        ) : null}
+      </Stack>
       <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 2 }}>
         <Table
           size="small"
           aria-label={t("上游列表")}
-          sx={{ minWidth: 720, "& .MuiTableCell-root": { py: 1, px: 1.75 } }}
+          sx={{ minWidth: 840, "& .MuiTableCell-root": { py: 1.4, px: 2.25 } }}
         >
           <TableHead>
             <TableRow>
@@ -210,6 +540,7 @@ export function ProvidersPage(
                 [
                   ["名称", "left"],
                   ["协议", "left"],
+                  ["健康 / 延迟", "left"],
                   ["地址数", "right"],
                   ["凭据数", "right"],
                   ["模型数", "right"],
@@ -225,11 +556,15 @@ export function ProvidersPage(
             </TableRow>
           </TableHead>
           <TableBody>
-            {!props.items.length ? (
+            {!filteredItems.length ? (
               <TableRow>
-                <TableCell colSpan={8} align="center" sx={{ py: 6 }}>
+                <TableCell colSpan={9} align="center" sx={{ py: 6 }}>
                   {props.loading ? (
                     <CircularProgress size={24} aria-label={t("加载中")} />
+                  ) : props.items.length > 0 ? (
+                    <Typography color="text.secondary">
+                      {t("当前筛选条件下没有匹配的上游。")}
+                    </Typography>
                   ) : (
                     <>
                       <Typography variant="subtitle1">{t("暂无上游")}</Typography>
@@ -241,32 +576,76 @@ export function ProvidersPage(
                 </TableCell>
               </TableRow>
             ) : null}
-            {props.items.map(({ provider: p }) => (
+            {filteredItems.map(({ provider: p }) => {
+              const healthChip = providerHealthChip(p, t);
+              const latencyMs = p.health_summary?.latency_ewma_ms ?? null;
+              return (
               <TableRow key={p.id} hover>
                 <TableCell
                   sx={{
                     fontWeight: 500,
-                    maxWidth: 320,
+                    maxWidth: 280,
                     overflowWrap: "anywhere",
                   }}
                 >
-                  {p.name}
+                  <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+                    <Typography component="span" variant="body2" sx={{ fontWeight: 500 }}>
+                      {p.name}
+                    </Typography>
+                    {p.cost_multiplier && p.cost_multiplier !== "1" ? (
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        label={`×${p.cost_multiplier}`}
+                        title={t("计费倍率")}
+                        sx={{ height: 18, fontSize: 11, "& .MuiChip-label": { px: 0.6 } }}
+                      />
+                    ) : null}
+                    {p.proxy_url ? (
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        label={p.proxy_url === "direct" ? t("直连") : t("代理")}
+                        title={p.proxy_url}
+                        sx={{ height: 18, fontSize: 11, "& .MuiChip-label": { px: 0.6 } }}
+                      />
+                    ) : null}
+                  </Stack>
                 </TableCell>
                 <TableCell>
                   <Chip
                     variant="filled"
-                    label={p.provider_type}
-                    title={t("协议（只读）")}
+                    label={t(providerTypeLabel(p.provider_type))}
+                    title={p.provider_type}
                     sx={{
-                      height: 20,
+                      height: 22,
                       borderRadius: "4px",
-                      fontFamily: "ui-monospace, SFMono-Regular, Consolas, monospace",
                       fontSize: 11,
                       bgcolor: "action.selected",
                       color: "text.secondary",
-                      "& .MuiChip-label": { px: 0.75 },
+                      "& .MuiChip-label": { px: 0.85 },
                     }}
                   />
+                </TableCell>
+                <TableCell>
+                  <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+                    <Chip
+                      size="small"
+                      color={healthChip.color}
+                      label={healthChip.label}
+                      title={healthChip.detail ?? undefined}
+                      sx={{ height: 20, fontSize: 11 }}
+                    />
+                    {latencyMs !== null ? (
+                      <Typography
+                        variant="caption"
+                        color="text.secondary"
+                        sx={{ fontVariantNumeric: "tabular-nums" }}
+                      >
+                        {formatMs(latencyMs)}
+                      </Typography>
+                    ) : null}
+                  </Stack>
                 </TableCell>
                 <TableCell align="right" sx={{ color: "text.secondary" }}>
                   {p.endpoint_count ?? 0}
@@ -279,7 +658,7 @@ export function ProvidersPage(
                 </TableCell>
                 <TableCell
                   align="right"
-                  sx={{ fontWeight: 500 }}
+                  sx={{ fontWeight: 500, fontVariantNumeric: "tabular-nums" }}
                   title={
                     p.usage
                       ? `${t("请求")}: ${p.usage.request_count} · ${t("输入")}: ${p.usage.input_tokens} · ${t("输出")}: ${p.usage.output_tokens} · ${t("缓存读")}: ${p.usage.cache_read_input_tokens}`
@@ -310,26 +689,44 @@ export function ProvidersPage(
                   />
                 </TableCell>
                 <TableCell align="right">
-                  <Button
-                    variant="text"
-                    size="small"
-                    sx={{ minWidth: 0, px: 1, fontSize: 12 }}
-                    onClick={() => open(p.id)}
-                  >
-                    {t("管理")}
-                  </Button>
+                  <Stack direction="row" spacing={0.5} sx={{ justifyContent: "flex-end", alignItems: "center" }}>
+                    <Tooltip title={t("克隆上游配置")}>
+                      <IconButton
+                        size="small"
+                        aria-label={t("克隆上游 {{name}}", { name: p.name })}
+                        disabled={cloningId !== null}
+                        onClick={() => void startClone(p.id)}
+                      >
+                        <ContentCopyOutlined fontSize="inherit" />
+                      </IconButton>
+                    </Tooltip>
+                    <Button
+                      variant="text"
+                      size="small"
+                      sx={{ minWidth: 0, px: 1, fontSize: 12 }}
+                      onClick={() => open(p.id)}
+                    >
+                      {t("管理")}
+                    </Button>
+                  </Stack>
                 </TableCell>
               </TableRow>
-            ))}
+              );
+            })}
           </TableBody>
         </Table>
       </TableContainer>
       {create ? (
         <CreateUpstream
           {...props}
-          onClose={() => setCreate(false)}
+          cloneSource={cloneSource}
+          onClose={() => {
+            setCreate(false);
+            setCloneSource(null);
+          }}
           onCreated={(id) => {
             setCreate(false);
+            setCloneSource(null);
             open(id);
           }}
         />
@@ -355,16 +752,39 @@ export function ProvidersPage(
 }
 
 function CreateUpstream(
-  props: Props & { onClose: () => void; onCreated: (id: number) => void },
+  props: Props & {
+    cloneSource?: ProviderWorkspace | null;
+    onClose: () => void;
+    onCreated: (id: number) => void;
+  },
 ) {
   const { t } = useI18n();
-  const [type, setType] = useState("openai_compatible");
+  const src = props.cloneSource ?? null;
+  const [type, setType] = useState(src?.provider.provider_type ?? "openai_compatible");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [created, setCreated] = useState<number | null>(null);
-  const [name, setName] = useState("");
-  const [urls, setUrls] = useState(createUpstreamEntryDraft);
+  const [name, setName] = useState(src ? `${src.provider.name} (${t("副本")})` : "");
+  const [urls, setUrls] = useState(() =>
+    src && src.endpoints.length > 0
+      ? createUpstreamEntryDraft(src.endpoints.map((ep) => ep.base_url))
+      : createUpstreamEntryDraft(),
+  );
   const [secrets, setSecrets] = useState(createUpstreamEntryDraft);
+  const [keyStrategy, setKeyStrategy] = useState<KeySelectionStrategy>(
+    src?.provider.key_selection_strategy &&
+      src.provider.key_selection_strategy !== "weighted"
+      ? src.provider.key_selection_strategy
+      : "round_robin",
+  );
+  const [proxyUrl, setProxyUrl] = useState(
+    src?.provider.proxy_url && !src.provider.proxy_url.includes("****")
+      ? src.provider.proxy_url
+      : "",
+  );
+  const [costMultiplier, setCostMultiplier] = useState(
+    src?.provider.cost_multiplier ?? "",
+  );
   const oauth = type === "openai_codex_oauth";
   const sync = async (id: number) => {
     await api.syncProviderModels(props.settings, id);
@@ -396,6 +816,14 @@ function CreateUpstream(
       const result = await api.createProvider(props.settings, {
         name: name.trim(),
         provider_type: type,
+        key_selection_strategy: keyStrategy,
+        ...(proxyUrl.trim() ? { proxy_url: proxyUrl.trim() } : {}),
+        ...(costMultiplier.trim()
+          ? { cost_multiplier: costMultiplier.trim() }
+          : {}),
+        ...(src?.provider.request_overrides
+          ? { request_overrides: src.provider.request_overrides }
+          : {}),
         endpoints: nextUrls.entries.map(({ value: base_url }, i) => ({
           name: i ? "备用地址" : "主地址",
           base_url,
@@ -459,7 +887,7 @@ function CreateUpstream(
             {t("新增上游")}
           </Typography>
           <Typography color="text.secondary" sx={{ mt: 1 }}>
-            {"填写连接信息，创建后同步模型。"}
+            {t("填写连接信息，创建后同步模型。")}
           </Typography>
         </Box>
         <IconButton
@@ -483,6 +911,36 @@ function CreateUpstream(
               {error}
             </Alert>
           ) : null}
+          {!src && !created ? (
+            <Stack spacing={0.75}>
+              <Typography variant="caption" color="text.secondary">
+                {t("常用厂商预设（点击快速填充）")}
+              </Typography>
+              <Stack direction="row" useFlexGap spacing={0.75} sx={{ flexWrap: "wrap" }}>
+                {PROVIDER_PRESETS.map((preset) => (
+                  <Chip
+                    key={preset.id}
+                    size="small"
+                    variant="outlined"
+                    label={t(preset.label)}
+                    disabled={busy}
+                    onClick={() => {
+                      setName((current) => current.trim() || preset.name);
+                      setType(preset.provider_type);
+                      setUrls(createUpstreamEntryDraft([preset.base_url]));
+                    }}
+                  />
+                ))}
+              </Stack>
+            </Stack>
+          ) : null}
+          {src ? (
+            <Alert severity="info">
+              {t("已从「{{name}}」克隆协议、地址与高级规则；出于安全考虑，请重新填写 API Key。", {
+                name: src.provider.name,
+              })}
+            </Alert>
+          ) : null}
           <TextField
             label={t("名称")}
             required
@@ -503,6 +961,12 @@ function CreateUpstream(
                 ]));
               else if (e.target.value === "anthropic")
                 setUrls(createUpstreamEntryDraft(["https://api.anthropic.com"]));
+              else if (e.target.value === "gemini")
+                setUrls(
+                  createUpstreamEntryDraft([
+                    "https://generativelanguage.googleapis.com/v1beta",
+                  ]),
+                );
             }}
           >
             {providerTypes.map(([v, l]) => (
@@ -519,7 +983,9 @@ function CreateUpstream(
                   ? "仅支持 Responses 协议。"
                   : type === "anthropic"
                     ? "支持 Anthropic Messages 原生协议。官方地址自动使用 x-api-key，兼容中转自动使用 Bearer。"
-                    : "支持 OpenAI 兼容协议。",
+                    : type === "gemini"
+                      ? "支持 Google Gemini 原生协议，上游鉴权使用 x-goog-api-key。"
+                      : "支持 OpenAI 兼容协议。",
             )}
           </Typography>
           <UpstreamEntryField
@@ -529,13 +995,52 @@ function CreateUpstream(
             onChange={setUrls}
           />
           {!oauth ? (
-            <UpstreamEntryField
-              kind="key"
-              draft={secrets}
-              disabled={busy || !!created}
-              onChange={setSecrets}
-            />
+            <>
+              <UpstreamEntryField
+                kind="key"
+                draft={secrets}
+                disabled={busy || !!created}
+                onChange={setSecrets}
+              />
+              <TextField
+                select
+                size="small"
+                label={t("Key 使用方式")}
+                value={keyStrategy}
+                disabled={busy || !!created}
+                helperText={t(keyStrategyHelperText(keyStrategy))}
+                onChange={(e) =>
+                  setKeyStrategy(e.target.value as KeySelectionStrategy)
+                }
+              >
+                <MenuItem value="round_robin">{t("按请求轮询（默认）")}</MenuItem>
+                <MenuItem value="sticky_round_robin">
+                  {t("按会话轮询（同会话复用）")}
+                </MenuItem>
+                <MenuItem value="ordered">{t("主备顺序")}</MenuItem>
+              </TextField>
+            </>
           ) : null}
+          <Box sx={grid}>
+            <TextField
+              size="small"
+              label={t("出站代理（可选）")}
+              placeholder="http://127.0.0.1:7890 / socks5h://... / direct"
+              value={proxyUrl}
+              disabled={busy || !!created}
+              helperText={t("留空继承全局代理，填 direct 跳过全局代理")}
+              onChange={(e) => setProxyUrl(e.target.value)}
+            />
+            <TextField
+              size="small"
+              label={t("计费倍率（可选）")}
+              placeholder="1"
+              value={costMultiplier}
+              disabled={busy || !!created}
+              helperText={t("中转折扣或加价倍率，例如 0.5 / 1.2")}
+              onChange={(e) => setCostMultiplier(e.target.value)}
+            />
+          </Box>
           <Button
             loading={Boolean(busy)}
             type="submit"
@@ -912,17 +1417,156 @@ function ConnectionEditor({
   const [childDirty, setChildDirty] = useState(false);
   const [pending, setPending] = useState<string | null | undefined>(undefined);
   const [test, setTest] = useState<Record<number, string>>({});
+  const [keyTests, setKeyTests] = useState<Record<number, UpstreamKeyTestResult>>({});
+  const [testingKeyIds, setTestingKeyIds] = useState<Record<number, boolean>>({});
+  const [togglingKeyIds, setTogglingKeyIds] = useState<Record<number, boolean>>({});
+  const [batchImportOpen, setBatchImportOpen] = useState(false);
+  const [batchTesting, setBatchTesting] = useState<{ done: number; total: number } | null>(null);
   const [removal, setRemoval] = useState<{
     label: string;
     run: () => Promise<unknown>;
   } | null>(null);
   const choose = (next: string | null) => {
     if (childDirty) setPending(next);
-    else setEdit(next);
+    else {
+      if (next !== null) setBatchImportOpen(false);
+      setEdit(next);
+    }
   };
   const childChanged = (value: boolean) => {
     setChildDirty(value);
     mark("child", value);
+  };
+  const toggleSingleKey = async (key: UpstreamKeyMeta, nextEnabled: boolean) => {
+    if (togglingKeyIds[key.id]) return;
+    setTogglingKeyIds((current) => ({ ...current, [key.id]: true }));
+    try {
+      await run(
+        () => api.updateProviderKey(settings, key.id, { enabled: nextEnabled }),
+      );
+      onMessage(
+        t("Key {{name}} 已{{state}}。", {
+          name: key.name,
+          state: t(nextEnabled ? "启用" : "停用"),
+        }),
+      );
+    } catch {
+      // Error banner is handled by `run`.
+    } finally {
+      setTogglingKeyIds((current) => {
+        const next = { ...current };
+        delete next[key.id];
+        return next;
+      });
+    }
+  };
+  const probeSingleKey = async (key: UpstreamKeyMeta) => {
+    if (testingKeyIds[key.id]) return;
+    setTestingKeyIds((current) => ({ ...current, [key.id]: true }));
+    try {
+      const result = await api.testProviderKey(settings, key.id);
+      setKeyTests((current) => ({ ...current, [key.id]: result }));
+    } catch (cause) {
+      setKeyTests((current) => ({
+        ...current,
+        [key.id]: {
+          ok: false,
+          status: null,
+          latency_ms: 0,
+          category: "network",
+          endpoint_id: 0,
+          endpoint_name: "",
+          model_count: null,
+          message: cause instanceof Error ? cause.message : String(cause),
+        },
+      }));
+    } finally {
+      setTestingKeyIds((current) => {
+        const next = { ...current };
+        delete next[key.id];
+        return next;
+      });
+    }
+  };
+  const probeAllEnabledKeys = async () => {
+    const targets = config.keys.filter((item) => item.enabled);
+    if (!targets.length || batchTesting) return;
+    setBatchTesting({ done: 0, total: targets.length });
+    const concurrency = Math.min(3, targets.length);
+    let cursor = 0;
+    let passed = 0;
+    let failed = 0;
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const key = targets[cursor];
+        cursor += 1;
+        setTestingKeyIds((current) => ({ ...current, [key.id]: true }));
+        try {
+          const result = await api.testProviderKey(settings, key.id);
+          setKeyTests((current) => ({ ...current, [key.id]: result }));
+          if (result.ok) passed += 1;
+          else failed += 1;
+        } catch (cause) {
+          failed += 1;
+          setKeyTests((current) => ({
+            ...current,
+            [key.id]: {
+              ok: false,
+              status: null,
+              latency_ms: 0,
+              category: "network",
+              endpoint_id: 0,
+              endpoint_name: "",
+              model_count: null,
+              message: cause instanceof Error ? cause.message : String(cause),
+            },
+          }));
+        } finally {
+          setTestingKeyIds((current) => {
+            const next = { ...current };
+            delete next[key.id];
+            return next;
+          });
+          setBatchTesting((current) =>
+            current ? { ...current, done: current.done + 1 } : null,
+          );
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    setBatchTesting(null);
+    onMessage(
+      t("测活完成：{{passed}} 个通过，{{failed}} 个异常。", {
+        passed,
+        failed,
+      }),
+    );
+  };
+  const failedEnabledKeys = config.keys.filter((item) => {
+    if (!item.enabled) return false;
+    const probe = keyTests[item.id];
+    return probe && !probe.ok && probe.category !== "endpoint_unsupported";
+  });
+  const disableFailedKeys = () => {
+    if (!failedEnabledKeys.length) return;
+    action(async () => {
+      for (const item of failedEnabledKeys) {
+        await api.updateProviderKey(settings, item.id, { enabled: false });
+      }
+      onMessage(
+        t("已停用 {{count}} 个失效 Key。", { count: failedEnabledKeys.length }),
+      );
+    });
+  };
+  const keySummary = {
+    total: config.keys.length,
+    available: config.keys.filter(
+      (k) => k.enabled && k.routing_availability?.available !== false,
+    ).length,
+    cooldown: config.keys.filter(
+      (k) => k.enabled && k.routing_availability?.available === false,
+    ).length,
+    disabled: config.keys.filter((k) => !k.enabled).length,
   };
   const reorder = (
     kind: "keys" | "endpoints",
@@ -1158,109 +1802,354 @@ function ConnectionEditor({
       ) : (
         <>
           <Box component="section">
-            <Box sx={{ ...row, justifyContent: "space-between", mb: 0.5 }}>
-              <Typography component="h3" variant="subtitle2">
-                {t("API Key")}
-              </Typography>
-              {
+            <Box sx={{ ...row, justifyContent: "space-between", mb: 1 }}>
+              <Box sx={{ ...row, gap: 1 }}>
+                <Typography component="h3" variant="subtitle2">
+                  {t("API Key")}
+                </Typography>
+                <Typography variant="caption" color="text.secondary">
+                  {t("共 {{total}} 个 · {{available}} 可用", {
+                    total: keySummary.total,
+                    available: keySummary.available,
+                  })}
+                  {keySummary.cooldown > 0
+                    ? ` · ${t("{{count}} 冷却", { count: keySummary.cooldown })}`
+                    : ""}
+                  {keySummary.disabled > 0
+                    ? ` · ${t("{{count}} 停用", { count: keySummary.disabled })}`
+                    : ""}
+                </Typography>
+              </Box>
+              <Box sx={{ ...row, gap: 0.75 }}>
+                <Button
+                  variant="outlined"
+                  size="small"
+                  disabled={busy}
+                  onClick={() => {
+                    if (childDirty) {
+                      setPending(null);
+                      return;
+                    }
+                    setEdit(null);
+                    setBatchImportOpen((open) => !open);
+                  }}
+                >
+                  <PlaylistAddOutlined fontSize="small" sx={{ mr: 0.5 }} />
+                  {t("批量导入")}
+                </Button>
                 <Button
                   variant="text"
                   size="small"
+                  disabled={busy}
                   onClick={() => choose("key:new")}
                 >
+                  <Plus fontSize="small" sx={{ mr: 0.25 }} />
                   {t("添加 Key")}
                 </Button>
-              }
-            </Box>
-            {
-              <>
-                <TextField
+                <Button
+                  variant="text"
                   size="small"
-                  select
-                  label={t("Key 使用方式")}
-                  value={p.key_selection_strategy}
-                  disabled={busy}
-                  sx={{ width: { xs: "100%", sm: 240 }, my: 1 }}
-                  onChange={(e) =>
-                    action(() =>
-                      api.updateProvider(settings, p.id, {
-                        key_selection_strategy: e.target.value as
-                          "ordered" | "round_robin",
-                      }),
-                    )
+                  disabled={
+                    busy ||
+                    batchTesting !== null ||
+                    config.keys.every((k) => !k.enabled) ||
+                    config.endpoints.length === 0
                   }
+                  onClick={() => void probeAllEnabledKeys()}
                 >
-                  <MenuItem value="round_robin">{t("轮流使用")}</MenuItem>
-                  <MenuItem value="ordered">{t("主备顺序")}</MenuItem>
-                  {p.key_selection_strategy === "weighted" ? (
-                    <MenuItem value="weighted" disabled>
-                      {t("加权分配（兼容旧配置）")}
-                    </MenuItem>
-                  ) : null}
-                </TextField>
-                {config.keys.map((k, index) => (
-                  <Box
-                    key={k.id}
-                    sx={{
-                      ...row,
-                      minHeight: 44,
-                      borderBottom: 1,
-                      borderColor: "divider",
-                    }}
+                  <NetworkCheckOutlined fontSize="small" sx={{ mr: 0.5 }} />
+                  {batchTesting
+                    ? t("测活中 {{done}}/{{total}}", batchTesting)
+                    : t("全部测活")}
+                </Button>
+                {failedEnabledKeys.length > 0 ? (
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    color="warning"
+                    disabled={busy || batchTesting !== null}
+                    onClick={disableFailedKeys}
                   >
-                    <Typography
-                      variant="body2"
-                      sx={{ flex: 1, overflowWrap: "anywhere" }}
-                    >
-                      {k.name}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {t("已配置")}
-                    </Typography>
-                    <Typography variant="caption">
-                      {t(
-                        !k.enabled
-                          ? "停用"
-                          : k.routing_availability?.available === false
-                            ? "冷却 / 不可用"
-                            : "可用",
-                      )}
-                    </Typography>
-                    {p.key_selection_strategy === "ordered"
-                      ? orderButtons("keys", index)
-                      : null}
-                    <Button
-                      variant="text"
-                      size="small"
-                      onClick={() => choose(`key:${k.id}`)}
-                    >
-                      {t("编辑")}
-                    </Button>
-                  </Box>
-                ))}
-              </>
-            }
-          </Box>
-          {edit?.startsWith("key:") ? (
-            <ChildEditor
-              key={edit}
-              kind="key"
-              config={config}
-              itemId={Number(edit.split(":")[1]) || null}
-              settings={settings}
-              busy={busy}
-              run={run}
-              onDirty={childChanged}
-              onClose={() => choose(null)}
-              onSaved={() => {
-                childChanged(false);
-                setEdit(null);
-              }}
-              onDelete={(label, operation) =>
-                setRemoval({ label, run: operation })
+                    <BlockOutlined fontSize="small" sx={{ mr: 0.5 }} />
+                    {t("停用失效 Key ({{count}})", {
+                      count: failedEnabledKeys.length,
+                    })}
+                  </Button>
+                ) : null}
+              </Box>
+            </Box>
+            <TextField
+              size="small"
+              select
+              fullWidth
+              label={t("Key 使用方式")}
+              value={p.key_selection_strategy}
+              disabled={busy}
+              helperText={t(keyStrategyHelperText(p.key_selection_strategy))}
+              sx={{ mb: 1.5 }}
+              onChange={(e) =>
+                action(() =>
+                  api.updateProvider(settings, p.id, {
+                    key_selection_strategy: e.target
+                      .value as KeySelectionStrategy,
+                  }),
+                )
               }
-            />
-          ) : null}
+            >
+              <MenuItem value="round_robin">{t("按请求轮询（默认）")}</MenuItem>
+              <MenuItem value="sticky_round_robin">
+                {t("按会话轮询（同会话复用）")}
+              </MenuItem>
+              <MenuItem value="ordered">{t("主备顺序")}</MenuItem>
+              {p.key_selection_strategy === "weighted" ? (
+                <MenuItem value="weighted" disabled>
+                  {t("加权分配（兼容旧配置）")}
+                </MenuItem>
+              ) : null}
+            </TextField>
+            {batchImportOpen ? (
+              <BatchKeyImportPanel
+                providerId={p.id}
+                settings={settings}
+                busy={busy}
+                run={run}
+                onClose={() => setBatchImportOpen(false)}
+                onImported={(summary) => {
+                  setBatchImportOpen(false);
+                  onMessage(summary);
+                }}
+              />
+            ) : null}
+            {edit === "key:new" ? (
+              <Box sx={{ mb: 1.5 }}>
+                <ChildEditor
+                  key={edit}
+                  kind="key"
+                  config={config}
+                  itemId={null}
+                  settings={settings}
+                  busy={busy}
+                  run={run}
+                  onDirty={childChanged}
+                  onClose={() => choose(null)}
+                  onSaved={() => {
+                    childChanged(false);
+                    setEdit(null);
+                  }}
+                  onDelete={(label, operation) =>
+                    setRemoval({ label, run: operation })
+                  }
+                />
+              </Box>
+            ) : null}
+            {config.keys.length === 0 ? (
+              <Paper
+                variant="outlined"
+                sx={{ p: 2, borderRadius: 1.5, textAlign: "center" }}
+              >
+                <Typography variant="body2" color="text.secondary">
+                  {t("尚未配置 API Key，点击「批量导入」可一次粘贴多条 Key。")}
+                </Typography>
+              </Paper>
+            ) : (
+              <Paper variant="outlined" sx={{ borderRadius: 1.5 }}>
+                <Stack divider={<Divider />}>
+                  {config.keys.map((k, index) => {
+                    const probe = keyTests[k.id];
+                    const probeChip = probe ? keyProbeChipMeta(probe, t) : null;
+                    const cooldown = keyCooldownSummary(k, t);
+                    const isEditing = edit === `key:${k.id}`;
+                    const usage = k.usage;
+                    const usageText =
+                      usage && usage.request_count > 0
+                        ? t("成功 {{ok}} · 失败 {{failed}} · {{tokens}} tok", {
+                            ok: usage.request_success,
+                            failed: usage.request_failed,
+                            tokens: formatCompactInteger(usage.total_tokens),
+                          })
+                        : t("尚无调用记录");
+                    const statusLabel = !k.enabled
+                      ? t("停用")
+                      : k.routing_availability?.available === false
+                        ? t("冷却 / 不可用")
+                        : t("可用");
+                    const statusColor = !k.enabled
+                      ? "default"
+                      : k.routing_availability?.available === false
+                        ? "warning"
+                        : "success";
+                    return (
+                      <Box key={k.id}>
+                        <Box
+                          sx={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 1,
+                            px: 1.5,
+                            py: 1,
+                            flexWrap: "wrap",
+                            opacity: k.enabled ? 1 : 0.72,
+                          }}
+                        >
+                          <Tooltip title={t(k.enabled ? "点击停用" : "点击启用")}>
+                            <Switch
+                              size="small"
+                              checked={k.enabled}
+                              disabled={busy || Boolean(togglingKeyIds[k.id])}
+                              slotProps={{
+                                input: {
+                                  role: "switch",
+                                  "aria-label": t("启用 Key {{name}}", {
+                                    name: k.name,
+                                  }),
+                                },
+                              }}
+                              onChange={(_, checked) =>
+                                void toggleSingleKey(k, checked)
+                              }
+                            />
+                          </Tooltip>
+                          <Box sx={{ flex: "1 1 220px", minWidth: 0 }}>
+                            <Box sx={{ ...row, gap: 0.75 }}>
+                              <Typography
+                                variant="body2"
+                                sx={{
+                                  fontWeight: 500,
+                                  overflowWrap: "anywhere",
+                                }}
+                              >
+                                {k.name}
+                              </Typography>
+                              {k.secret_masked ? (
+                                <Chip
+                                  size="small"
+                                  variant="outlined"
+                                  label={k.secret_masked}
+                                  sx={{
+                                    height: 20,
+                                    borderRadius: "4px",
+                                    fontFamily:
+                                      "ui-monospace, SFMono-Regular, Consolas, monospace",
+                                    fontSize: 11,
+                                    "& .MuiChip-label": { px: 0.75 },
+                                  }}
+                                />
+                              ) : null}
+                              <Chip
+                                size="small"
+                                color={statusColor}
+                                variant={k.enabled ? "outlined" : "filled"}
+                                label={statusLabel}
+                                sx={{
+                                  height: 20,
+                                  fontSize: 11,
+                                  "& .MuiChip-label": { px: 0.75 },
+                                }}
+                              />
+                              {probeChip ? (
+                                <Chip
+                                  size="small"
+                                  color={probeChip.color}
+                                  label={probeChip.label}
+                                  sx={{
+                                    height: 20,
+                                    fontSize: 11,
+                                    "& .MuiChip-label": { px: 0.75 },
+                                  }}
+                                />
+                              ) : null}
+                            </Box>
+                            <Typography
+                              variant="caption"
+                              color="text.secondary"
+                              sx={{
+                                display: "block",
+                                mt: 0.25,
+                                overflowWrap: "anywhere",
+                              }}
+                            >
+                              {usageText}
+                              {cooldown ? ` · ${cooldown}` : ""}
+                              {probe && !probe.ok && probe.message
+                                ? ` · ${probe.message}`
+                                : ""}
+                            </Typography>
+                          </Box>
+                          <Box sx={{ ...row, gap: 0.25 }}>
+                            {p.key_selection_strategy === "ordered"
+                              ? orderButtons("keys", index)
+                              : null}
+                            <Button
+                              variant="text"
+                              size="small"
+                              disabled={
+                                busy ||
+                                Boolean(testingKeyIds[k.id]) ||
+                                config.endpoints.length === 0
+                              }
+                              onClick={() => void probeSingleKey(k)}
+                            >
+                              {testingKeyIds[k.id] ? t("测活中…") : t("测活")}
+                            </Button>
+                            <Button
+                              variant="text"
+                              size="small"
+                              onClick={() =>
+                                choose(isEditing ? null : `key:${k.id}`)
+                              }
+                            >
+                              {t(isEditing ? "收起" : "编辑")}
+                            </Button>
+                            <Tooltip title={t("删除")}>
+                              <IconButton
+                                size="small"
+                                color="error"
+                                aria-label={t("删除 Key {{name}}", {
+                                  name: k.name,
+                                })}
+                                disabled={busy}
+                                onClick={() =>
+                                  setRemoval({
+                                    label: k.name,
+                                    run: () =>
+                                      api.deleteProviderKey(settings, k.id),
+                                  })
+                                }
+                              >
+                                <DeleteOutlined fontSize="small" />
+                              </IconButton>
+                            </Tooltip>
+                          </Box>
+                        </Box>
+                        {isEditing ? (
+                          <Box sx={{ px: 1.5, pb: 1.5 }}>
+                            <ChildEditor
+                              key={edit}
+                              kind="key"
+                              config={config}
+                              itemId={k.id}
+                              settings={settings}
+                              busy={busy}
+                              run={run}
+                              onDirty={childChanged}
+                              onClose={() => choose(null)}
+                              onSaved={() => {
+                                childChanged(false);
+                                setEdit(null);
+                              }}
+                              onDelete={(label, operation) =>
+                                setRemoval({ label, run: operation })
+                              }
+                            />
+                          </Box>
+                        ) : null}
+                      </Box>
+                    );
+                  })}
+                </Stack>
+              </Paper>
+            )}
+          </Box>
         </>
       )}
       <Box component="section">
@@ -1306,6 +2195,7 @@ function ConnectionEditor({
           </>
         }
       </Box>
+      <UpstreamModelProbePanel config={config} settings={settings} />
       <Dialog
         open={pending !== undefined}
         onClose={busy ? undefined : () => setPending(undefined)}
@@ -1372,6 +2262,131 @@ function ConnectionEditor({
         </DialogActions>
       </Dialog>
     </Stack>
+  );
+}
+
+function BatchKeyImportPanel(props: {
+  providerId: number;
+  settings: ConnectionSettings;
+  busy: boolean;
+  run: Run;
+  onClose: () => void;
+  onImported: (message: string) => void;
+}) {
+  const { t } = useI18n();
+  const [text, setText] = useState("");
+  const [prefix, setPrefix] = useState("Key");
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
+  const parsed = parseBatchKeyInput(text);
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!parsed.items.length || props.busy) return;
+    let summaryMessage = "";
+    void props
+      .run(async () => {
+        const result = await api.batchCreateProviderKeys(
+          props.settings,
+          props.providerId,
+          {
+            items: parsed.items.map((item) => ({
+              ...(item.name ? { name: item.name } : {}),
+              secret: item.secret,
+              enabled: true,
+            })),
+            name_prefix: prefix.trim() || "Key",
+            skip_duplicates: skipDuplicates,
+          },
+        );
+        const totalSkipped = result.skipped_duplicates + parsed.duplicateCount;
+        summaryMessage =
+          totalSkipped > 0
+            ? t("已导入 {{created}} 个 Key，跳过 {{skipped}} 个重复 Key。", {
+                created: result.created_count,
+                skipped: totalSkipped,
+              })
+            : t("已导入 {{created}} 个 Key。", {
+                created: result.created_count,
+              });
+      })
+      .then(() => {
+        props.onImported(summaryMessage);
+      })
+      .catch(() => {});
+  };
+
+  return (
+    <Paper variant="outlined" sx={{ p: 2, mb: 1.5, borderRadius: 1.5 }}>
+      <Stack component="form" spacing={1.5} onSubmit={submit}>
+        <Typography variant="subtitle2">{t("批量导入 API Key")}</Typography>
+        <TextField
+          multiline
+          minRows={4}
+          maxRows={10}
+          size="small"
+          label={t("批量粘贴 API Key")}
+          placeholder={t(
+            "每行一个 Key，支持逗号分隔或「名称: sk-...」/「名称=sk-...」格式；# 开头的注释行会自动忽略",
+          )}
+          value={text}
+          disabled={props.busy}
+          autoComplete="off"
+          slotProps={{ htmlInput: { spellCheck: false } }}
+          onChange={(e) => setText(e.target.value)}
+        />
+        <Box sx={grid}>
+          <TextField
+            size="small"
+            label={t("默认名称前缀")}
+            value={prefix}
+            disabled={props.busy}
+            helperText={t("未指定名称的行将自动编号，如 Key 1、Key 2")}
+            onChange={(e) => setPrefix(e.target.value)}
+          />
+          <FormControlLabel
+            control={
+              <Checkbox
+                checked={skipDuplicates}
+                disabled={props.busy}
+                onChange={(_, checked) => setSkipDuplicates(checked)}
+              />
+            }
+            label={t("自动跳过已存在的重复 Key")}
+          />
+        </Box>
+        <Box sx={{ ...row, justifyContent: "space-between" }}>
+          <Typography variant="caption" color="text.secondary">
+            {parsed.items.length > 0
+              ? parsed.duplicateCount > 0
+                ? t("已识别 {{count}} 个 Key（输入内自动去重 {{dup}} 个）", {
+                    count: parsed.items.length,
+                    dup: parsed.duplicateCount,
+                  })
+                : t("已识别 {{count}} 个 Key", { count: parsed.items.length })
+              : t("请粘贴至少一个 API Key")}
+          </Typography>
+          <Box sx={row}>
+            <Button
+              variant="text"
+              size="small"
+              disabled={props.busy}
+              onClick={props.onClose}
+            >
+              {t("取消")}
+            </Button>
+            <Button
+              variant="contained"
+              size="small"
+              type="submit"
+              loading={props.busy}
+              disabled={props.busy || parsed.items.length === 0}
+            >
+              {t("导入 {{count}} 个 Key", { count: parsed.items.length })}
+            </Button>
+          </Box>
+        </Box>
+      </Stack>
+    </Paper>
   );
 }
 
@@ -1445,7 +2460,12 @@ function ChildEditor(props: {
         <TextField
           size="small"
           label={t("名称")}
-          required
+          required={props.kind === "endpoint" || Boolean(item)}
+          placeholder={
+            props.kind === "key" && !item
+              ? t("留空自动命名为 Key N")
+              : undefined
+          }
           value={name}
           onChange={(e) => setName(e.target.value)}
         />
@@ -1461,6 +2481,11 @@ function ChildEditor(props: {
           required={props.kind === "endpoint" || !item}
           type={props.kind === "endpoint" ? "url" : "password"}
           autoComplete="off"
+          helperText={
+            props.kind === "key" && key?.secret_masked
+              ? t("当前密钥：{{masked}}", { masked: key.secret_masked })
+              : undefined
+          }
           value={value}
           onChange={(e) => setValue(e.target.value)}
         />
@@ -1541,6 +2566,10 @@ function AdvancedEditor({
     p.max_concurrency?.toString() ?? "",
   );
   const [failover, setFailover] = useState(p.endpoint_failover ?? true);
+  const [proxyUrl, setProxyUrl] = useState(p.proxy_url ?? "");
+  const [costMultiplier, setCostMultiplier] = useState(
+    p.cost_multiplier ?? "",
+  );
   const [ws, setWs] = useState(p.websocket_enabled);
   const [bridge, setBridge] = useState(
     p.beta_features.includes("responses-http-to-ws"),
@@ -1577,6 +2606,10 @@ function AdvancedEditor({
                 request_timeout_ms: timeout ? Number(timeout) : null,
                 max_concurrency: concurrency ? Number(concurrency) : null,
                 endpoint_failover: failover,
+                proxy_url: proxyUrl.trim() ? proxyUrl.trim() : null,
+                cost_multiplier: costMultiplier.trim()
+                  ? costMultiplier.trim()
+                  : null,
               })
             }
             sx={{ ...grid }}
@@ -1619,6 +2652,22 @@ function AdvancedEditor({
                 />
               }
             />
+            <TextField
+              size="small"
+              label={t("出站代理（可选）")}
+              value={proxyUrl}
+              placeholder="http://127.0.0.1:7890 / socks5h://... / direct"
+              helperText={t("留空继承全局代理；填 direct 强制直连；密码保存后自动脱敏")}
+              onChange={(e) => setProxyUrl(e.target.value)}
+            />
+            <TextField
+              size="small"
+              label={t("计费倍率")}
+              value={costMultiplier}
+              placeholder="1"
+              helperText={t("中转折扣或加价倍率（如 0.5 或 1.5），留空为 1x")}
+              onChange={(e) => setCostMultiplier(e.target.value)}
+            />
             <Typography
               variant="body2"
               color="text.secondary"
@@ -1638,6 +2687,8 @@ function AdvancedEditor({
                 setTimeout(p.request_timeout_ms?.toString() ?? "");
                 setConcurrency(p.max_concurrency?.toString() ?? "");
                 setFailover(p.endpoint_failover ?? true);
+                setProxyUrl(p.proxy_url ?? "");
+                setCostMultiplier(p.cost_multiplier ?? "");
                 mark("request", false);
               }}
             >
@@ -1989,5 +3040,233 @@ function UnsavedNavigationGuard({
         </Button>
       </DialogActions>
     </Dialog>
+  );
+}
+
+function UpstreamModelProbePanel({
+  config,
+  settings,
+}: {
+  config: ProviderWorkspace;
+  settings: ConnectionSettings;
+}) {
+  const { t } = useI18n();
+  const p = config.provider;
+  const [expanded, setExpanded] = useState(false);
+  const [models, setModels] = useState<ProviderModel[]>([]);
+  const [endpointId, setEndpointId] = useState<string>("");
+  const [keyId, setKeyId] = useState<string>("");
+  const [model, setModel] = useState("");
+  const [prompt, setPrompt] = useState("Reply with OK.");
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<UpstreamModelTestResult | null>(null);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (!expanded) return;
+    let cancelled = false;
+    void api
+      .loadProviderModels(settings, p.id)
+      .then((list) => {
+        if (cancelled) return;
+        setModels(list.filter((m) => m.enabled && m.available));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [expanded, p.id, settings]);
+
+  const runProbe = async (event: FormEvent) => {
+    event.preventDefault();
+    if (testing) return;
+    setTesting(true);
+    setErr("");
+    try {
+      const res = await api.testUpstreamModel(settings, p.id, {
+        ...(endpointId ? { endpoint_id: Number(endpointId) } : {}),
+        ...(keyId ? { key_id: Number(keyId) } : {}),
+        ...(model.trim() ? { model: model.trim() } : {}),
+        ...(prompt.trim() ? { prompt: prompt.trim() } : {}),
+      });
+      setResult(res);
+    } catch (error) {
+      setResult(null);
+      setErr(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <Accordion
+      expanded={expanded}
+      onChange={(_, next) => setExpanded(next)}
+      variant="outlined"
+      disableGutters
+      sx={{ borderRadius: 1.5, "&:before": { display: "none" } }}
+    >
+      <AccordionSummary expandIcon={<ChevronDown fontSize="small" />}>
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+          <PlayArrowOutlined fontSize="small" color="primary" />
+          <Typography variant="subtitle2">{t("真实模型对话测试")}</Typography>
+        </Stack>
+      </AccordionSummary>
+      <AccordionDetails>
+        <Stack component="form" spacing={1.5} onSubmit={(e) => void runProbe(e)}>
+          <Typography variant="body2" color="text.secondary">
+            {t(
+              "按当前上游协议、请求覆写与代理设置发起一次最小真实对话请求，验证端到端连通性并测量首包与总延迟。",
+            )}
+          </Typography>
+          <Box sx={grid}>
+            <TextField
+              select
+              size="small"
+              label={t("测试地址")}
+              value={endpointId}
+              disabled={testing}
+              onChange={(e) => setEndpointId(e.target.value)}
+            >
+              <MenuItem value="">{t("自动选择首个可用地址")}</MenuItem>
+              {config.endpoints.map((ep) => (
+                <MenuItem key={ep.id} value={String(ep.id)}>
+                  {ep.name} ({ep.base_url})
+                </MenuItem>
+              ))}
+            </TextField>
+            <TextField
+              select
+              size="small"
+              label={t("测试凭据")}
+              value={keyId}
+              disabled={testing}
+              onChange={(e) => setKeyId(e.target.value)}
+            >
+              <MenuItem value="">{t("自动选择首个可用凭据")}</MenuItem>
+              {config.keys.map((k) => (
+                <MenuItem key={k.id} value={String(k.id)}>
+                  {k.name}
+                </MenuItem>
+              ))}
+            </TextField>
+            <TextField
+              size="small"
+              label={t("测试模型")}
+              placeholder={
+                models[0]?.upstream_model ?? t("留空自动选择首个已同步模型")
+              }
+              value={model}
+              disabled={testing}
+              onChange={(e) => setModel(e.target.value)}
+            />
+            <TextField
+              size="small"
+              label={t("测试提示词")}
+              value={prompt}
+              disabled={testing}
+              onChange={(e) => setPrompt(e.target.value)}
+            />
+          </Box>
+          {models.length > 0 ? (
+            <Stack
+              direction="row"
+              useFlexGap
+              spacing={0.5}
+              sx={{ flexWrap: "wrap" }}
+            >
+              {models.slice(0, 8).map((item) => (
+                <Chip
+                  key={item.id}
+                  size="small"
+                  variant={model === item.upstream_model ? "filled" : "outlined"}
+                  color={model === item.upstream_model ? "primary" : "default"}
+                  label={item.upstream_model}
+                  onClick={() => setModel(item.upstream_model)}
+                />
+              ))}
+            </Stack>
+          ) : null}
+          <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+            <Button
+              type="submit"
+              variant="contained"
+              size="small"
+              startIcon={<PlayArrowOutlined fontSize="small" />}
+              loading={testing}
+              disabled={
+                testing ||
+                config.endpoints.length === 0 ||
+                config.keys.length === 0
+              }
+            >
+              {t("发送测试请求")}
+            </Button>
+          </Box>
+          {err ? <Alert severity="error">{err}</Alert> : null}
+          {result ? (
+            <Alert severity={result.ok ? "success" : "error"}>
+              <Stack spacing={0.5}>
+                <Stack
+                  direction="row"
+                  useFlexGap
+                  spacing={1}
+                  sx={{ alignItems: "center", flexWrap: "wrap" }}
+                >
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                    {result.ok
+                      ? t("测试通过 (HTTP {{status}})", {
+                          status: result.status ?? 200,
+                        })
+                      : t("测试失败{{status}}", {
+                          status: result.status ? ` (HTTP ${result.status})` : "",
+                        })}
+                  </Typography>
+                  <Chip size="small" label={result.model} />
+                  {result.ttft_ms !== null ? (
+                    <Typography
+                      variant="caption"
+                      sx={{ fontVariantNumeric: "tabular-nums" }}
+                    >
+                      TTFT {formatMs(result.ttft_ms)}
+                    </Typography>
+                  ) : null}
+                  <Typography
+                    variant="caption"
+                    sx={{ fontVariantNumeric: "tabular-nums" }}
+                  >
+                    {t("总耗时")} {formatMs(result.total_ms)}
+                  </Typography>
+                </Stack>
+                <Typography variant="caption" color="text.secondary">
+                  {result.endpoint_name} · {result.key_name}
+                </Typography>
+                {result.preview ? (
+                  <Typography
+                    variant="body2"
+                    sx={{
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Consolas, monospace",
+                      whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {result.preview}
+                  </Typography>
+                ) : null}
+                {result.error ? (
+                  <Typography
+                    variant="body2"
+                    sx={{ overflowWrap: "anywhere" }}
+                  >
+                    {result.error}
+                  </Typography>
+                ) : null}
+              </Stack>
+            </Alert>
+          ) : null}
+        </Stack>
+      </AccordionDetails>
+    </Accordion>
   );
 }

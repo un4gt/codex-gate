@@ -76,6 +76,7 @@ export const SCOPE_OPTIONS: Array<{
   { value: "chat_completions", label: "Chat Completions" },
   { value: "responses", label: "Responses" },
   { value: "messages", label: "Messages" },
+  { value: "gemini", label: "Gemini" },
 ];
 export const OPERATION_OPTIONS: Array<{
   value: RequestOverrideOperation;

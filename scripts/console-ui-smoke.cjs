@@ -44,7 +44,7 @@ const config = {
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, permissions: ['clipboard-read', 'clipboard-write'] });
     context.setDefaultTimeout(10000);
-    await context.addInitScript(({ base }) => { localStorage.setItem('little_gate_locale', 'zh'); localStorage.setItem('little_gate_api_base', base); }, { base });
+    await context.addInitScript(({ base }) => { localStorage.setItem('faro_locale', 'zh'); localStorage.setItem('faro_api_base', base); }, { base });
     let page = await context.newPage();
     const watchErrors = page => {
       page.on('pageerror', error => errors.push(error.message));
@@ -160,7 +160,7 @@ const config = {
     await page.keyboard.press('Space');
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('Space');
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('little_gate_nav_order') || '[]')[2] === 'models');
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('faro_nav_order') || '[]')[2] === 'models');
     assert.equal(await navigationItem.getAttribute('href'), '/models');
     checks.push('keyboard navigation reordering and persisted order');
 
@@ -182,9 +182,9 @@ const config = {
     const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     mobileContext.setDefaultTimeout(10000);
     await mobileContext.addInitScript(({ base }) => {
-      localStorage.setItem('little_gate_locale', 'zh');
-      localStorage.setItem('little_gate_api_base', base);
-      sessionStorage.setItem('little_gate_admin_token', 'browser-fixture');
+      localStorage.setItem('faro_locale', 'zh');
+      localStorage.setItem('faro_api_base', base);
+      sessionStorage.setItem('faro_admin_token', 'browser-fixture');
     }, { base });
     page = await mobileContext.newPage();
     watchErrors(page);

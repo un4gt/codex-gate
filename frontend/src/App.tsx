@@ -12,6 +12,8 @@ type DragEndEvent,
 import { isSortable,useSortable } from "@dnd-kit/react/sortable";
 import type { SvgIconComponent } from "@mui/icons-material";
 import ArrowRight from "@mui/icons-material/ArrowForwardOutlined";
+import ChevronLeftOutlined from "@mui/icons-material/ChevronLeftOutlined";
+import ChevronRightOutlined from "@mui/icons-material/ChevronRightOutlined";
 import X from "@mui/icons-material/CloseOutlined";
 import DarkModeOutlined from "@mui/icons-material/DarkModeOutlined";
 import Server from "@mui/icons-material/DnsOutlined";
@@ -29,11 +31,8 @@ import Settings from "@mui/icons-material/SettingsOutlined";
 import Boxes from "@mui/icons-material/ViewInArOutlined";
 import EyeOff from "@mui/icons-material/VisibilityOffOutlined";
 import Eye from "@mui/icons-material/VisibilityOutlined";
-import AppBar from "@mui/material/AppBar";
-import Chip from "@mui/material/Chip";
 import ListItemButton from "@mui/material/ListItemButton";
-import { keyframes, useColorScheme } from "@mui/material/styles";
-import Toolbar from "@mui/material/Toolbar";
+import { useColorScheme } from "@mui/material/styles";
 import {
 createContext,
 lazy,
@@ -57,9 +56,10 @@ useLocation,
 } from "react-router";
 
 import { ApiKeysPage } from "@/components/ApiKeysPage";
+import { CliAuthPage } from "@/components/CliAuthPage";
 import { LocaleSwitch } from "@/components/LocaleSwitch";
 import { OverviewSkeleton } from "@/components/console/OverviewSkeleton";
-import { LittleGateLogo, useLittleGateFavicon } from "@/components/console/LittleGateLogo";
+import { FaroLogo } from "@/components/console/FaroLogo";
 import { LogsPage } from "@/components/LogsPage";
 import { ModelsPage } from "@/components/ModelsPage";
 import { NotificationsPage } from "@/components/NotificationsPage";
@@ -76,7 +76,7 @@ previewRuntimeEnv,
 subscribeAuthenticationFailures,
 updateProvider,
 } from "@/lib/api";
-import { formatCommitShort,formatVersionLabel } from "@/lib/format";
+import { formatVersionLabel } from "@/lib/format";
 import { t,useI18n } from "@/lib/i18n";
 import type {
 ApiKeyWorkspace,
@@ -103,32 +103,14 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import useMediaQuery from "@mui/material/useMediaQuery";
 const OverviewPage = lazy(() => import("@/components/OverviewPage"));
-const brandTextShimmer = keyframes({
-  "0%": { backgroundPosition: "100% 0" },
-  "52%": { backgroundPosition: "0% 0" },
-  "100%": { backgroundPosition: "0% 0" },
-});
-const brandShimmerSx = {
-  backgroundImage:
-    "linear-gradient(110deg, var(--mui-palette-text-primary) 0%, var(--mui-palette-text-primary) 38%, var(--mui-palette-primary-light) 50%, var(--mui-palette-text-primary) 62%, var(--mui-palette-text-primary) 100%)",
-  backgroundSize: "300% 100%",
-  backgroundPosition: "100% 0",
-  backgroundClip: "text",
-  WebkitBackgroundClip: "text",
-  color: "transparent",
-  WebkitTextFillColor: "transparent",
-  animation: `${brandTextShimmer} 4.2s ease-in-out infinite`,
-  '[data-color-scheme="dark"] &': {
-    backgroundImage:
-      "linear-gradient(110deg, color-mix(in srgb, var(--mui-palette-text-primary) 72%, var(--mui-palette-text-secondary)) 0%, color-mix(in srgb, var(--mui-palette-text-primary) 72%, var(--mui-palette-text-secondary)) 38%, var(--mui-palette-primary-light) 50%, color-mix(in srgb, var(--mui-palette-text-primary) 72%, var(--mui-palette-text-secondary)) 62%, color-mix(in srgb, var(--mui-palette-text-primary) 72%, var(--mui-palette-text-secondary)) 100%)",
-  },
-  "@media (prefers-reduced-motion: reduce)": {
-    animation: "none",
-    backgroundImage: "none",
-    color: "var(--mui-palette-text-primary)",
-    WebkitTextFillColor: "currentColor",
-  },
-};
+const brandWordmarkSx = {
+  color: "var(--mui-palette-primary-main)",
+} as const;
+const SIDEBAR_COLLAPSED_KEY = "faro_sidebar_collapsed";
+function readSidebarCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+}
 const PageHeaderSlotContext = createContext<HTMLDivElement | null>(null);
 export function usePageHeaderSlot(): HTMLDivElement | null {
   return useContext(PageHeaderSlotContext);
@@ -164,9 +146,12 @@ export interface AppDataContext {
   onLogout: () => void;
   onMessage: (message: string) => void;
 }
-const API_BASE_KEY = "little_gate_api_base";
-const ADMIN_TOKEN_KEY = "little_gate_admin_token";
-const NAV_ORDER_KEY = "little_gate_nav_order";
+const API_BASE_KEY = "faro_api_base";
+const LEGACY_API_BASE_KEY = "little_gate_api_base";
+const ADMIN_TOKEN_KEY = "faro_admin_token";
+const LEGACY_ADMIN_TOKEN_KEY = "little_gate_admin_token";
+const NAV_ORDER_KEY = "faro_nav_order";
+const LEGACY_NAV_ORDER_KEY = "little_gate_nav_order";
 const NAV_ITEMS_BY_KEY = {
   overview: {
     to: "/overview",
@@ -284,14 +269,23 @@ function readSettings(): ConnectionSettings {
     };
   }
   return {
-    apiBase: window.localStorage.getItem(API_BASE_KEY) ?? defaultApiBase(),
-    adminToken: window.sessionStorage.getItem(ADMIN_TOKEN_KEY) ?? "",
+    apiBase:
+      window.localStorage.getItem(API_BASE_KEY) ??
+      window.localStorage.getItem(LEGACY_API_BASE_KEY) ??
+      defaultApiBase(),
+    adminToken:
+      window.sessionStorage.getItem(ADMIN_TOKEN_KEY) ??
+      window.sessionStorage.getItem(LEGACY_ADMIN_TOKEN_KEY) ??
+      "",
   };
 }
 function persistSettings(settings: ConnectionSettings) {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(API_BASE_KEY, settings.apiBase);
   window.sessionStorage.setItem(ADMIN_TOKEN_KEY, settings.adminToken);
+  if (!settings.adminToken) {
+    window.sessionStorage.removeItem(LEGACY_ADMIN_TOKEN_KEY);
+  }
 }
 function describeConnectionFailure(error: unknown): ConnectionFailure {
   if (error instanceof ApiRequestError) {
@@ -366,7 +360,9 @@ function normalizeNavOrder(values: string[]): NavKey[] {
 }
 function readNavOrder(): NavKey[] {
   if (typeof window === "undefined") return DEFAULT_NAV_ORDER;
-  const raw = window.localStorage.getItem(NAV_ORDER_KEY);
+  const raw =
+    window.localStorage.getItem(NAV_ORDER_KEY) ??
+    window.localStorage.getItem(LEGACY_NAV_ORDER_KEY);
   if (!raw) return DEFAULT_NAV_ORDER;
   try {
     const parsed = JSON.parse(raw);
@@ -396,6 +392,7 @@ function moveNavKey(order: NavKey[], from: NavKey, toIndex: number): NavKey[] {
 function NavigationItemContent(props: {
   item: NavigationItemView;
   active: boolean;
+  collapsed?: boolean;
   overlay?: boolean;
 }) {
   const { t } = useI18n();
@@ -410,12 +407,13 @@ function NavigationItemContent(props: {
           flexShrink: 0,
           alignItems: "center",
           justifyContent: "center",
-          color:
-            props.active || props.overlay
-              ? "var(--mui-palette-primary-main)"
+          color: props.overlay
+            ? "var(--mui-palette-primary-main)"
+            : props.active
+              ? "var(--mui-palette-primary-contrastText)"
               : "var(--mui-palette-text-secondary)",
           transition: "color 120ms ease",
-          "& .MuiSvgIcon-root": { fontSize: 16 },
+          "& .MuiSvgIcon-root": { fontSize: 17 },
         }}
         aria-hidden="true"
         component="span"
@@ -423,35 +421,53 @@ function NavigationItemContent(props: {
         <Icon fontSize="small" />
       </Box>
       <Box
-        sx={{
-          minWidth: 0,
-          flex: 1,
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
-          lineHeight: 1.25,
-        }}
+        sx={
+          props.collapsed
+            ? {
+                position: "absolute",
+                width: "1px",
+                height: "1px",
+                padding: 0,
+                margin: "-1px",
+                overflow: "hidden",
+                clipPath: "inset(50%)",
+                whiteSpace: "nowrap",
+                borderWidth: 0,
+              }
+            : {
+                minWidth: 0,
+                flex: 1,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                lineHeight: 1.3,
+              }
+        }
         component="span"
       >
         {t(props.item.label)}
       </Box>
-      <Box
-        data-nav-grip="true"
-        sx={{
-          display: "flex",
-          alignItems: "center",
-          color: props.overlay
-            ? "var(--mui-palette-primary-main)"
-            : "var(--mui-palette-text-secondary)",
-          opacity: props.overlay ? 1 : 0,
-          transition: "opacity 120ms ease",
-          "& .MuiSvgIcon-root": { fontSize: 14 },
-        }}
-        aria-hidden="true"
-        component="span"
-      >
-        <GripVertical fontSize="small" />
-      </Box>
+      {!props.collapsed ? (
+        <Box
+          data-nav-grip="true"
+          sx={{
+            display: "flex",
+            alignItems: "center",
+            color: props.overlay
+              ? "var(--mui-palette-primary-main)"
+              : props.active
+                ? "var(--mui-palette-primary-contrastText)"
+                : "var(--mui-palette-text-secondary)",
+            opacity: props.overlay ? 1 : 0,
+            transition: "opacity 120ms ease",
+            "& .MuiSvgIcon-root": { fontSize: 14 },
+          }}
+          aria-hidden="true"
+          component="span"
+        >
+          <GripVertical fontSize="small" />
+        </Box>
+      ) : null}
     </>
   );
 }
@@ -459,9 +475,11 @@ function SortableNavigationItem(props: {
   item: NavigationItemView;
   index: number;
   active: boolean;
+  collapsed?: boolean;
   reducedMotion: boolean;
   onNavigate?: () => void;
 }) {
+  const { t } = useI18n();
   const { ref, isDragSource, isDropTarget, isDropping } = useSortable({
     id: props.item.key,
     index: props.index,
@@ -470,7 +488,7 @@ function SortableNavigationItem(props: {
     accept: NAVIGATION_SORTABLE_TYPE,
     transition: props.reducedMotion ? null : NAVIGATION_SORT_TRANSITION,
   });
-  return (
+  const button = (
     <ListItemButton
       selected={props.active}
       disableRipple
@@ -495,28 +513,30 @@ function SortableNavigationItem(props: {
         {
           position: "relative",
           display: "flex",
-          minHeight: 32,
+          minHeight: 36,
           width: "100%",
           cursor: "pointer",
           WebkitUserSelect: "none",
           userSelect: "none",
           alignItems: "center",
-          gap: 1,
+          justifyContent: props.collapsed ? "center" : "flex-start",
+          gap: 1.25,
           borderRadius: "6px",
           borderStyle: "solid",
           borderWidth: "1px",
-          px: 1,
+          px: props.collapsed ? 0 : 1.375,
           py: 0.5,
-          fontSize: "0.8125rem",
-          fontWeight: 500,
+          mb: 0.25,
+          fontSize: "0.825rem",
+          fontWeight: 400,
           outlineStyle: "none",
           transitionProperty: "background-color,border-color,color",
           transitionTimingFunction: "cubic-bezier(0, 0, 0.2, 1)",
           transitionDuration: "100ms",
-          "@media (pointer: coarse)": { minHeight: 38 },
+          "@media (pointer: coarse)": { minHeight: 40 },
           "&:active": { cursor: "grabbing" },
           "&:hover [data-nav-grip='true'], &:focus-visible [data-nav-grip='true'], &[data-nav-dragging='true'] [data-nav-grip='true']":
-            { opacity: 0.55 },
+            { opacity: 0.6 },
           "@media (prefers-reduced-motion: reduce)": {
             transitionProperty: "none",
           },
@@ -540,37 +560,22 @@ function SortableNavigationItem(props: {
               : props.active
                 ? {
                     borderColor: "transparent",
-                    backgroundColor:
-                      "color-mix(in oklab, var(--mui-palette-primary-main) 9%, transparent)",
+                    backgroundColor: "var(--mui-palette-primary-main)",
                     "&.Mui-selected": {
-                      backgroundColor:
-                        "color-mix(in oklab, var(--mui-palette-primary-main) 9%, transparent)",
-                    },
-                    "&.Mui-selected:hover": {
-                      backgroundColor:
-                        "color-mix(in oklab, var(--mui-palette-primary-main) 13%, transparent)",
-                    },
-                    fontWeight: 600,
-                    color: "var(--mui-palette-primary-main)",
-                    "&::before": {
-                      content: '""',
-                      position: "absolute",
-                      left: -1,
-                      top: "50%",
-                      transform: "translateY(-50%)",
-                      width: 2.5,
-                      height: 14,
-                      borderRadius: 99,
                       backgroundColor: "var(--mui-palette-primary-main)",
                     },
+                    "&.Mui-selected:hover": {
+                      backgroundColor: "var(--mui-palette-primary-dark)",
+                    },
+                    fontWeight: 600,
+                    color: "var(--mui-palette-primary-contrastText)",
                   }
                 : {
                     borderColor: "transparent",
-                    color: "var(--mui-palette-text-secondary)",
+                    color: "var(--mui-palette-text-primary)",
                     "&:hover": {
                       "@media (hover: hover)": {
-                        backgroundColor:
-                          "color-mix(in oklab, var(--mui-palette-action-hover) 70%, transparent)",
+                        backgroundColor: "var(--mui-palette-action-hover)",
                         color: "var(--mui-palette-text-primary)",
                         "& .MuiSvgIcon-root": {
                           color: "var(--mui-palette-text-primary)",
@@ -589,8 +594,19 @@ function SortableNavigationItem(props: {
         },
       ]}
     >
-      <NavigationItemContent item={props.item} active={props.active} />
+      <NavigationItemContent
+        item={props.item}
+        active={props.active}
+        collapsed={props.collapsed}
+      />
     </ListItemButton>
+  );
+  return props.collapsed ? (
+    <Tooltip title={t(props.item.label)} placement="right">
+      {button}
+    </Tooltip>
+  ) : (
+    button
   );
 }
 function NavigationDragPreview(props: {
@@ -635,9 +651,8 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
   const { t } = useI18n();
   const location = useLocation();
   const [navigationOpen, setNavigationOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null);
-  const viewportFit =
-    location.pathname === "/" || location.pathname === "/overview";
   const { mode, systemMode, setMode } = useColorScheme();
   const resolvedMode = (mode === "system" ? systemMode : mode) ?? "light";
   const statusLabel =
@@ -654,6 +669,15 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
         : "error.main";
   const compact = useMediaQuery("(max-width: 1199.95px)", { noSsr: true });
   const closeNavigation = () => setNavigationOpen(false);
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? "1" : "0");
+      }
+      return next;
+    });
+  };
   const [navOrder, setNavOrder] = useState<NavKey[]>(readNavOrder);
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)", {
     noSsr: true,
@@ -674,13 +698,12 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
     [navOrder],
   );
   const currentItem =
-    navItems.find((item) => location.pathname.startsWith(item.to)) ??
-    NAV_ITEMS_BY_KEY.overview;
+    location.pathname === "/cli-auth"
+      ? { to: "/cli-auth", label: "CLI 设备授权", icon: KeyRound }
+      : (navItems.find((item) => location.pathname.startsWith(item.to)) ??
+        NAV_ITEMS_BY_KEY.overview);
   const serviceVersion = formatVersionLabel(
     props.data.systemConfig?.build?.version,
-  );
-  const serviceCommit = formatCommitShort(
-    props.data.systemConfig?.build?.commit,
   );
   const serviceCommitTitle = (() => {
     const commit = props.data.systemConfig?.build?.commit?.trim();
@@ -714,64 +737,69 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
       return next;
     });
   }, []);
+
+  const collapsedDesktop = !compact && sidebarCollapsed;
   const sidebar = (
     <Box
       sx={{
         display: "flex",
-        height: "100dvh",
-        width: 200,
+        height: "100%",
+        width: compact ? "100%" : collapsedDesktop ? 58 : 196,
         flexShrink: 0,
         flexDirection: "column",
-        pt: 2,
-        pb: 1.5,
-        px: 1.25,
-        backgroundColor: "var(--mui-palette-background-paper)",
+        pt: compact ? 2 : 2.25,
+        pb: 1.25,
+        px: collapsedDesktop ? 1 : 1.5,
+        backgroundColor:
+          "color-mix(in srgb, var(--mui-palette-text-primary) 2.2%, var(--mui-palette-background-default))",
+        borderRight: compact ? 0 : "1px solid var(--mui-palette-divider)",
+        transition: reducedMotion ? "none" : "width 160ms ease",
       }}
       component="aside"
     >
-      <Box
-        sx={{
-          mb: 2,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 1,
-          px: 1,
-          minHeight: 32,
-        }}
-      >
+      {compact ? (
         <Box
-          component={Link}
-          to="/overview"
-          onClick={closeNavigation}
           sx={{
+            mb: 2,
             display: "flex",
-            minWidth: 0,
             alignItems: "center",
+            justifyContent: "space-between",
             gap: 1,
+            px: 0.75,
+            minHeight: 32,
           }}
         >
-          <LittleGateLogo size={24} />
           <Box
+            component={Link}
+            to="/overview"
+            onClick={closeNavigation}
             sx={{
-              display: "inline-block",
-              fontSize: "0.875rem",
-              lineHeight: 1.2,
-              fontWeight: 700,
-              letterSpacing: "0.06em",
-              ...brandShimmerSx,
+              display: "flex",
+              minWidth: 0,
+              alignItems: "center",
+              gap: 1,
             }}
-            component="span"
           >
-            LITTLE GATE
+            <FaroLogo size={20} />
+            <Box
+              sx={{
+                display: "inline-block",
+                fontSize: "0.875rem",
+                lineHeight: 1.2,
+                fontWeight: 700,
+                letterSpacing: "0.04em",
+                ...brandWordmarkSx,
+              }}
+              component="span"
+            >
+              FARO
+            </Box>
           </Box>
-        </Box>
-        {compact ? (
           <IconButton aria-label={t("关闭导航")} onClick={closeNavigation}>
             <X fontSize="small" />
           </IconButton>
-        ) : null}
-      </Box>
+        </Box>
+      ) : null}
       <DragDropProvider
         sensors={NAVIGATION_DRAG_SENSORS}
         modifiers={NAVIGATION_DRAG_MODIFIERS}
@@ -783,7 +811,6 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
             minHeight: 0,
             flex: 1,
             flexDirection: "column",
-            gap: 0.25,
             overflowY: "auto",
           }}
           aria-label="Primary"
@@ -807,51 +834,53 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
               "拖动任意导航项可调整顺序。键盘操作：按空格开始，使用上下方向键移动，再按空格完成。",
             )}
           </Box>
-          <Box
-            sx={{
-              px: 1,
-              pb: 0.5,
-              fontSize: "0.6875rem",
-              lineHeight: 1.4,
-              fontWeight: 600,
-              letterSpacing: "0.04em",
-              color:
-                "color-mix(in srgb, var(--mui-palette-text-secondary) 74%, transparent)",
-            }}
-          >
-            {t("工作空间")}
-          </Box>
+          {!collapsedDesktop ? (
+            <Box
+              sx={{
+                px: 1.25,
+                pb: 0.75,
+                fontSize: "0.72rem",
+                lineHeight: 1.4,
+                fontWeight: 500,
+                color: "var(--mui-palette-text-secondary)",
+              }}
+            >
+              {t("工作空间")}
+            </Box>
+          ) : null}
           {navItems.slice(0, 6).map((item, index) => (
             <SortableNavigationItem
               key={item.key}
               item={item}
               index={index}
               active={location.pathname.startsWith(item.to)}
+              collapsed={collapsedDesktop}
               reducedMotion={reducedMotion}
               onNavigate={closeNavigation}
             />
           ))}
-          <Box
-            sx={{
-              px: 1,
-              pb: 0.5,
-              mt: 2,
-              fontSize: "0.6875rem",
-              lineHeight: 1.4,
-              fontWeight: 600,
-              letterSpacing: "0.04em",
-              color:
-                "color-mix(in srgb, var(--mui-palette-text-secondary) 74%, transparent)",
-            }}
-          >
-            {t("管理")}
-          </Box>
+          <Box sx={{ height: collapsedDesktop ? 12 : 20, flexShrink: 0 }} />
+          {!collapsedDesktop ? (
+            <Box
+              sx={{
+                px: 1.25,
+                pb: 0.75,
+                fontSize: "0.72rem",
+                lineHeight: 1.4,
+                fontWeight: 500,
+                color: "var(--mui-palette-text-secondary)",
+              }}
+            >
+              {t("管理")}
+            </Box>
+          ) : null}
           {navItems.slice(6).map((item, index) => (
             <SortableNavigationItem
               key={item.key}
               item={item}
               index={index + 6}
               active={location.pathname.startsWith(item.to)}
+              collapsed={collapsedDesktop}
               reducedMotion={reducedMotion}
               onNavigate={closeNavigation}
             />
@@ -877,17 +906,15 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
       </DragDropProvider>
       <Box
         sx={{
-          mt: 1.5,
+          mt: 1.25,
           display: "flex",
           flexDirection: "column",
           gap: 0.75,
-          borderTopStyle: "solid",
-          borderTopWidth: "1px",
-          borderColor: "var(--mui-palette-divider)",
+          borderTop: "1px solid var(--mui-palette-divider)",
           pt: 1.25,
         }}
       >
-        {!props.data.linkOk ? (
+        {!props.data.linkOk && !collapsedDesktop ? (
           <Typography
             role="status"
             variant="caption"
@@ -905,16 +932,131 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
             {props.data.message}
           </Typography>
         ) : null}
-        <Box
-          sx={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 0.5,
-            pl: 0.75,
-            pr: 0.25,
-          }}
-        >
+        {!compact ? (
+          <Button
+            type="button"
+            size="small"
+            variant="text"
+            fullWidth
+            aria-label={t(collapsedDesktop ? "展开菜单" : "收起菜单")}
+            onClick={toggleSidebarCollapsed}
+            sx={{
+              justifyContent: collapsedDesktop ? "center" : "flex-start",
+              minWidth: 0,
+              minHeight: 32,
+              px: collapsedDesktop ? 0 : 1.25,
+              borderRadius: "6px",
+              gap: 1,
+              fontSize: "0.78rem",
+              fontWeight: 400,
+              color: "var(--mui-palette-text-secondary)",
+              "&:hover": {
+                backgroundColor: "var(--mui-palette-action-hover)",
+                color: "var(--mui-palette-text-primary)",
+              },
+            }}
+          >
+            {collapsedDesktop ? (
+              <ChevronRightOutlined fontSize="small" />
+            ) : (
+              <>
+                <ChevronLeftOutlined fontSize="small" />
+                <Box component="span">{t("收起菜单")}</Box>
+              </>
+            )}
+          </Button>
+        ) : null}
+      </Box>
+    </Box>
+  );
+
+  return (
+    <Box
+      sx={{
+        display: "flex",
+        flexDirection: "column",
+        minHeight: "100dvh",
+        height: { lg: "100dvh" },
+        overflow: { lg: "hidden" },
+        backgroundColor: "var(--mui-palette-background-default)",
+      }}
+    >
+      <Box
+        component="a"
+        href="#main-content"
+        sx={{
+          position: "fixed",
+          left: "1rem",
+          top: "1rem",
+          zIndex: "1500",
+          transform: "translateY(-150%)",
+          borderRadius: "6px",
+          backgroundColor: "var(--mui-palette-primary-main)",
+          paddingInline: "1rem",
+          paddingBlock: "0.625rem",
+          color: "var(--mui-palette-primary-contrastText)",
+          "&:focus": { transform: "translateY(0)" },
+        }}
+      >
+        {t("跳转到内容")}
+      </Box>
+
+      {/* Quiet 46px Pharos Top Utility Bar */}
+      <Box
+        component="header"
+        sx={{
+          position: { xs: "sticky", lg: "static" },
+          top: 0,
+          zIndex: 1100,
+          height: 46,
+          flexShrink: 0,
+          px: { xs: 1.75, lg: 2.5 },
+          backgroundColor: "var(--mui-palette-background-paper)",
+          borderBottom: "1px solid var(--mui-palette-divider)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 2,
+        }}
+      >
+        <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+          {compact ? (
+            <IconButton
+              aria-label={t("打开导航")}
+              aria-expanded={navigationOpen}
+              aria-controls={navigationOpen ? "mobile-navigation" : undefined}
+              onClick={() => setNavigationOpen(true)}
+            >
+              <Menu fontSize="small" />
+            </IconButton>
+          ) : null}
+          <Box
+            component={Link}
+            to="/overview"
+            onClick={closeNavigation}
+            sx={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 1.1,
+            }}
+          >
+            <FaroLogo size={20} />
+            <Box
+              component="span"
+              sx={{
+                fontSize: "0.875rem",
+                lineHeight: 1.2,
+                fontWeight: 700,
+                letterSpacing: "0.04em",
+                ...brandWordmarkSx,
+              }}
+            >
+              FARO
+            </Box>
+          </Box>
+        </Box>
+
+        <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
           <Tooltip
             title={
               `${props.data.settings.apiBase} · ${statusLabel}` +
@@ -923,11 +1065,10 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
           >
             <Box
               sx={{
-                display: "flex",
+                display: "inline-flex",
                 alignItems: "center",
                 gap: 0.75,
-                minWidth: 0,
-                flex: 1,
+                mr: 0.5,
                 cursor: "default",
               }}
             >
@@ -944,203 +1085,130 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
                 }}
               />
               <Box
-                sx={{
-                  minWidth: 0,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  fontSize: "0.7rem",
-                  color: "var(--mui-palette-text-secondary)",
-                }}
                 component="span"
+                sx={{
+                  fontSize: "0.75rem",
+                  color: "var(--mui-palette-text-secondary)",
+                  fontFamily:
+                    'ui-monospace, "Cascadia Code", SFMono-Regular, Consolas, monospace',
+                  fontVariantNumeric: "tabular-nums",
+                }}
               >
                 {serviceVersion}
               </Box>
             </Box>
           </Tooltip>
-          <Box sx={{ display: "flex", alignItems: "center", gap: 0.125, flexShrink: 0 }}>
-            <Tooltip
-              title={t(
+
+          <Tooltip
+            title={t(
+              resolvedMode === "dark" ? "切换浅色模式" : "切换深色模式",
+            )}
+          >
+            <IconButton
+              type="button"
+              size="small"
+              aria-label={t(
                 resolvedMode === "dark" ? "切换浅色模式" : "切换深色模式",
               )}
-            >
-              <IconButton
-                type="button"
-                size="small"
-                aria-label={t(
-                  resolvedMode === "dark" ? "切换浅色模式" : "切换深色模式",
-                )}
-                onClick={() =>
-                  setMode(resolvedMode === "dark" ? "light" : "dark")
-                }
-                sx={{
-                  p: 0.5,
-                  color: "var(--mui-palette-text-secondary)",
-                  "& .MuiSvgIcon-root": { fontSize: 15 },
-                  "&:hover": { color: "var(--mui-palette-text-primary)" },
-                }}
-              >
-                {resolvedMode === "dark" ? (
-                  <LightModeOutlined fontSize="small" />
-                ) : (
-                  <DarkModeOutlined fontSize="small" />
-                )}
-              </IconButton>
-            </Tooltip>
-            <Tooltip title={t("刷新控制台数据")}>
-              <IconButton
-                type="button"
-                size="small"
-                aria-label={t("刷新控制台数据")}
-                disabled={props.data.status === "loading"}
-                onClick={() => void props.data.onRefresh()}
-                sx={{
-                  p: 0.5,
-                  color: "var(--mui-palette-text-secondary)",
-                  "& .MuiSvgIcon-root": { fontSize: 15 },
-                  "&:hover": { color: "var(--mui-palette-text-primary)" },
-                }}
-              >
-                <RefreshCw fontSize="small" />
-              </IconButton>
-            </Tooltip>
-            <Tooltip title={t("退出")}>
-              <IconButton
-                type="button"
-                size="small"
-                aria-label={t("退出")}
-                onClick={props.data.onLogout}
-                sx={{
-                  p: 0.5,
-                  color: "var(--mui-palette-text-secondary)",
-                  "& .MuiSvgIcon-root": { fontSize: 15 },
-                  "&:hover": { color: "var(--mui-palette-text-primary)" },
-                }}
-              >
-                <LogOut fontSize="small" />
-              </IconButton>
-            </Tooltip>
-          </Box>
-        </Box>
-      </Box>
-    </Box>
-  );
-  return (
-    <Box
-      sx={{
-        minHeight: "100dvh",
-        backgroundColor: "var(--mui-palette-background-default)",
-      }}
-    >
-      <Box
-        component="a"
-        href="#main-content"
-        sx={{
-          position: "fixed",
-          left: "1rem",
-          top: "1rem",
-          zIndex: "1500",
-          transform: "translateY(-150%)",
-          borderRadius: "8px",
-          backgroundColor: "var(--mui-palette-primary-main)",
-          paddingInline: "1rem",
-          paddingBlock: "0.75rem",
-          color: "var(--mui-palette-primary-contrastText)",
-          "&:focus": { transform: "translateY(0)" },
-        }}
-      >
-        {t("跳转到内容")}
-      </Box>
-      <Box
-        sx={{
-          display: "flex",
-          minHeight: "100dvh",
-          height: { lg: viewportFit ? "100dvh" : undefined },
-          width: "100%",
-          flexDirection: { xs: "column", lg: "row" },
-          alignItems: { xs: "flex-start", lg: "stretch" },
-        }}
-      >
-        {compact ? (
-          <>
-            <AppBar
-              position="sticky"
-              color="inherit"
-              elevation={0}
+              onClick={() =>
+                setMode(resolvedMode === "dark" ? "light" : "dark")
+              }
               sx={{
-                bgcolor: "background.paper",
-                borderBottom: 1,
-                borderColor: "divider",
-              }}
-            >
-              <Toolbar
-                sx={{ width: "100%", justifyContent: "space-between", gap: 2 }}
-              >
-                <Box
-                  sx={{ display: "flex", alignItems: "center", gap: "0.5rem" }}
-                >
-                  <IconButton
-                    aria-label={t("打开导航")}
-                    aria-expanded={navigationOpen}
-                    aria-controls={
-                      navigationOpen ? "mobile-navigation" : undefined
-                    }
-                    onClick={() => setNavigationOpen(true)}
-                  >
-                    <Menu fontSize="small" />
-                  </IconButton>
-                  <Box
-                    sx={{
-                      display: "inline-block",
-                      fontSize: "0.875rem",
-                      lineHeight: "calc(1.25 / 0.875)",
-                      fontWeight: "700",
-                      letterSpacing: "0.025em",
-                      ...brandShimmerSx,
-                    }}
-                    component="span"
-                  >
-                    LITTLE GATE
-                  </Box>
-                </Box>
-                <ConnectionIndicator
-                  status={props.data.status}
-                  linkOk={props.data.linkOk}
-                />
-              </Toolbar>
-            </AppBar>
-            <Drawer
-              open={navigationOpen}
-              onClose={closeNavigation}
-              slotProps={{
-                paper: {
-                  id: "mobile-navigation",
-                  role: "dialog",
-                  "aria-modal": true,
-                  "aria-label": t("主导航"),
-                  sx: {
-                    width: 240,
-                    maxWidth: "calc(100vw - 32px)",
-                    "& > aside": { width: "100%", borderRight: 0 },
-                  },
+                width: 30,
+                height: 30,
+                color: "var(--mui-palette-text-secondary)",
+                "& .MuiSvgIcon-root": { fontSize: 16 },
+                "&:hover": {
+                  backgroundColor: "var(--mui-palette-action-hover)",
+                  color: "var(--mui-palette-text-primary)",
                 },
               }}
             >
-              {sidebar}
-            </Drawer>
-          </>
-        ) : (
+              {resolvedMode === "dark" ? (
+                <LightModeOutlined fontSize="small" />
+              ) : (
+                <DarkModeOutlined fontSize="small" />
+              )}
+            </IconButton>
+          </Tooltip>
+
+          <Tooltip title={t("刷新控制台数据")}>
+            <IconButton
+              type="button"
+              size="small"
+              aria-label={t("刷新控制台数据")}
+              disabled={props.data.status === "loading"}
+              onClick={() => void props.data.onRefresh()}
+              sx={{
+                width: 30,
+                height: 30,
+                color: "var(--mui-palette-text-secondary)",
+                "& .MuiSvgIcon-root": { fontSize: 16 },
+                "&:hover": {
+                  backgroundColor: "var(--mui-palette-action-hover)",
+                  color: "var(--mui-palette-text-primary)",
+                },
+              }}
+            >
+              <RefreshCw fontSize="small" />
+            </IconButton>
+          </Tooltip>
+
+          <Tooltip title={t("退出")}>
+            <IconButton
+              type="button"
+              size="small"
+              aria-label={t("退出")}
+              onClick={props.data.onLogout}
+              sx={{
+                width: 30,
+                height: 30,
+                color: "var(--mui-palette-text-secondary)",
+                "& .MuiSvgIcon-root": { fontSize: 16 },
+                "&:hover": {
+                  backgroundColor: "var(--mui-palette-action-hover)",
+                  color: "var(--mui-palette-text-primary)",
+                },
+              }}
+            >
+              <LogOut fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        </Box>
+      </Box>
+
+      {/* Body: Left Sidebar + Breathable Main Canvas */}
+      <Box
+        sx={{
+          display: "flex",
+          flex: 1,
+          minHeight: 0,
+          width: "100%",
+        }}
+      >
+        {compact ? (
           <Drawer
-            variant="permanent"
-            sx={{
-              width: 200,
-              flexShrink: 0,
-              "& .MuiDrawer-paper": { width: 200, boxSizing: "border-box" },
+            open={navigationOpen}
+            onClose={closeNavigation}
+            slotProps={{
+              paper: {
+                id: "mobile-navigation",
+                role: "dialog",
+                "aria-modal": true,
+                "aria-label": t("主导航"),
+                sx: {
+                  width: 240,
+                  maxWidth: "calc(100vw - 32px)",
+                },
+              },
             }}
           >
             {sidebar}
           </Drawer>
+        ) : (
+          sidebar
         )}
+
         <Box
           sx={{
             minWidth: 0,
@@ -1149,8 +1217,9 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
             display: "flex",
             flexDirection: "column",
             minHeight: 0,
-            overflowY: { lg: viewportFit ? "auto" : undefined },
-            p: { xs: 2, md: 2.5 },
+            overflowY: { lg: "auto" },
+            px: { xs: 2.25, md: 3.5, xl: 4.5 },
+            py: { xs: 2, md: 2.75 },
           }}
           component="main"
           id="main-content"
@@ -1161,11 +1230,11 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
               marginInline: "auto",
               display: "flex",
               width: "100%",
-              maxWidth: "1600px",
+              maxWidth: "1440px",
               flex: 1,
               minHeight: 0,
               flexDirection: "column",
-              gap: 2,
+              gap: 2.25,
             }}
           >
             <Box
@@ -1205,62 +1274,6 @@ function TopShell(props: { data: AppDataContext; children: ReactNode }) {
         </Box>
       </Box>
     </Box>
-  );
-}
-/** 连接指示器必须反映真实状态：绿=后台可达，琥珀=请求进行中，红=最近一次请求失败。 */
-function ConnectionIndicator(props: { status: LoadState; linkOk: boolean }) {
-  if (props.status === "loading")
-    return (
-      <Chip
-        color={
-          (
-            {
-              normal: "success",
-              warning: "warning",
-              error: "error",
-              disabled: "default",
-              draft: "default",
-              archived: "default",
-            } as const
-          )["warning"]
-        }
-        label={t("同步中")}
-      />
-    );
-  if (!props.linkOk)
-    return (
-      <Chip
-        color={
-          (
-            {
-              normal: "success",
-              warning: "warning",
-              error: "error",
-              disabled: "default",
-              draft: "default",
-              archived: "default",
-            } as const
-          )["error"]
-        }
-        label={t("连接异常")}
-      />
-    );
-  return (
-    <Chip
-      color={
-        (
-          {
-            normal: "success",
-            warning: "warning",
-            error: "error",
-            disabled: "default",
-            draft: "default",
-            archived: "default",
-          } as const
-        )["normal"]
-      }
-      label={t("已连接")}
-    />
   );
 }
 function ConnectionGate(props: {
@@ -1362,28 +1375,28 @@ function ConnectionGate(props: {
             sx={{
               width: "100%",
               bgcolor: "background.paper",
-              boxShadow: "0 1px 2px rgb(0 0 0 / 0.04)",
+              boxShadow: "none",
             }}
           >
             <CardContent
               sx={{
-                p: { xs: 2.5, sm: 3 },
-                "&:last-child": { pb: { xs: 2.5, sm: 3 } },
+                p: { xs: 2.75, sm: 3.5 },
+                "&:last-child": { pb: { xs: 2.75, sm: 3.5 } },
               }}
             >
               <Box sx={{ display: "flex", alignItems: "center", gap: 1.25 }}>
-                <LittleGateLogo size={26} />
+                <FaroLogo size={24} />
                 <Typography
                   component="h1"
                   sx={{
                     fontSize: "0.9375rem",
                     lineHeight: 1.2,
                     fontWeight: 700,
-                    letterSpacing: "0.06em",
-                    ...brandShimmerSx,
+                    letterSpacing: "0.04em",
+                    ...brandWordmarkSx,
                   }}
                 >
-                  LITTLE GATE
+                  FARO
                 </Typography>
               </Box>
               <Typography
@@ -1660,6 +1673,21 @@ function KeysRoutePage(props: { data: AppDataContext }) {
     <ApiKeysPage
       settings={props.data.settings}
       items={props.data.apiKeys}
+      providers={props.data.providers}
+      onRefresh={props.data.loadApiKeys}
+      onMessage={props.data.onMessage}
+    />
+  );
+}
+function CliAuthRoutePage(props: { data: AppDataContext }) {
+  useEffect(() => {
+    if (props.data.providers.length === 0) {
+      void props.data.loadProviders();
+    }
+  }, [props.data.loadProviders, props.data.providers.length]);
+  return (
+    <CliAuthPage
+      settings={props.data.settings}
       providers={props.data.providers}
       onRefresh={props.data.loadApiKeys}
       onMessage={props.data.onMessage}
@@ -2158,6 +2186,7 @@ function ConsoleRoot() {
           }
         />
         <Route path="/keys" element={<KeysRoutePage data={data} />} />
+        <Route path="/cli-auth" element={<CliAuthRoutePage data={data} />} />
         <Route path="/logs" element={<LogsRoutePage data={data} />} />
         <Route path="/upstreams" element={<UpstreamsPage data={data} />} />
         <Route path="/oauth" element={<OAuthRoutePage data={data} />} />
@@ -2209,7 +2238,6 @@ function LegacyPricesRedirect() {
   return <Navigate to={`/models/prices${search}`} replace />;
 }
 export default function Root() {
-  useLittleGateFavicon();
   const [router, setRouter] = useState<ReturnType<
     typeof createBrowserRouter
   > | null>(null);

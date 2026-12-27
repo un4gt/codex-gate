@@ -50,7 +50,7 @@ const config = {
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, permissions: ['clipboard-read', 'clipboard-write'] });
     context.setDefaultTimeout(10000);
-    await context.addInitScript(({ base }) => { localStorage.setItem('little_gate_locale', 'zh'); localStorage.setItem('little_gate_api_base', base); }, { base });
+    await context.addInitScript(({ base }) => { localStorage.setItem('faro_locale', 'zh'); localStorage.setItem('faro_api_base', base); }, { base });
     let page = await context.newPage();
     const watchErrors = page => {
       page.on('pageerror', error => errors.push(error.message));
@@ -108,10 +108,10 @@ const config = {
     };
 
     rejectLogin=false;
-    await context.addInitScript(() => sessionStorage.setItem('little_gate_admin_token','browser-fixture'));
+    await context.addInitScript(() => sessionStorage.setItem('faro_admin_token','browser-fixture'));
     const prefix = baseline ? 'before' : 'after';
     for (const theme of ['light']) {
-      await context.addInitScript(theme=>localStorage.setItem('little_gate_theme',theme),theme);
+      await context.addInitScript(theme=>localStorage.setItem('faro_theme',theme),theme);
       for (const [width,height,name] of [[1920,1080,'desktop'],[390,844,'mobile']]) {
         await page.setViewportSize({width,height});
         await page.goto(base+'/upstreams?provider_id=7');

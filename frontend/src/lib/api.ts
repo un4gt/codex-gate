@@ -12,6 +12,8 @@ import type {
   CreateEndpointInput,
   CreatePriceInput,
   CreateProviderInput,
+  BatchCreateProviderKeysInput,
+  BatchCreateProviderKeysResult,
   CreateProviderKeyInput,
   CreatedApiKey,
   GatewayModelPolicy,
@@ -42,6 +44,7 @@ import type {
   RuntimeSettingsResponse,
   StatsPeriod,
   StatsDailyRow,
+  StatsLiveResponse,
   StatsOverviewResponse,
   StatsReceipt,
   SystemConfigResponse,
@@ -52,6 +55,9 @@ import type {
   UpstreamEndpointSummary,
   UpstreamKeyMeta,
   UpstreamKeyModel,
+  UpstreamKeyTestResult,
+  UpstreamModelTestInput,
+  UpstreamModelTestResult,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -104,7 +110,11 @@ async function requestJson<T>(apiBase: string, path: string, adminToken: string,
 
   if (!response.ok) {
     const body = await response.text();
-    if ((response.status === 401 || response.status === 403) && response.headers.get('x-little-gate-upstream-error') !== '1') {
+    if (
+      (response.status === 401 || response.status === 403)
+      && response.headers.get('x-faro-upstream-error') !== '1'
+      && response.headers.get('x-little-gate-upstream-error') !== '1'
+    ) {
       for (const listener of authenticationListeners) listener({ apiBase: normalizeBase(apiBase), adminToken, path });
     }
     throw new ApiRequestError(path, response.status, body || response.statusText);
@@ -467,9 +477,22 @@ export async function loadLogEndpoints(settings: ConnectionSettings): Promise<Lo
 export async function loadStatsOverview(
   settings: ConnectionSettings,
   period: StatsPeriod = 'today',
+  customRange?: { startDate?: string; endDate?: string },
 ): Promise<StatsOverviewResponse> {
   const { apiBase, adminToken } = requireConnection(settings);
-  return fetchJson<StatsOverviewResponse>(apiBase, `/api/v1/stats/overview?period=${encodeURIComponent(period)}`, adminToken);
+  const search = new URLSearchParams({ period });
+  if (period === 'custom' && customRange?.startDate && customRange?.endDate) {
+    search.set('start_date', customRange.startDate);
+    search.set('end_date', customRange.endDate);
+  }
+  return fetchJson<StatsOverviewResponse>(apiBase, `/api/v1/stats/overview?${search.toString()}`, adminToken);
+}
+
+export async function loadStatsLive(
+  settings: ConnectionSettings,
+): Promise<StatsLiveResponse> {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return fetchJson<StatsLiveResponse>(apiBase, '/api/v1/stats/live', adminToken);
 }
 
 export async function loadProviderWorkspace(settings: ConnectionSettings): Promise<ProviderWorkspace[]> {
@@ -614,7 +637,49 @@ export async function deleteEndpoint(settings: ConnectionSettings, endpointId: n
 
 export async function createProviderKey(settings: ConnectionSettings, providerId: number, payload: CreateProviderKeyInput) {
   const { apiBase, adminToken } = requireConnection(settings);
-  return postJson<{ id: number }>(apiBase, `/api/v1/upstreams/${providerId}/keys`, adminToken, payload);
+  return postJson<{ id: number; name?: string }>(apiBase, `/api/v1/upstreams/${providerId}/keys`, adminToken, payload);
+}
+
+export async function batchCreateProviderKeys(
+  settings: ConnectionSettings,
+  providerId: number,
+  payload: BatchCreateProviderKeysInput,
+) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<BatchCreateProviderKeysResult>(
+    apiBase,
+    `/api/v1/upstreams/${providerId}/keys/batch`,
+    adminToken,
+    payload,
+  );
+}
+
+export async function testProviderKey(
+  settings: ConnectionSettings,
+  keyId: number,
+  endpointId?: number,
+) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<UpstreamKeyTestResult>(
+    apiBase,
+    `/api/v1/keys/${keyId}/test`,
+    adminToken,
+    endpointId ? { endpoint_id: endpointId } : {},
+  );
+}
+
+export async function testUpstreamModel(
+  settings: ConnectionSettings,
+  providerId: number,
+  payload: UpstreamModelTestInput = {},
+) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<UpstreamModelTestResult>(
+    apiBase,
+    `/api/v1/upstreams/${providerId}/test`,
+    adminToken,
+    payload,
+  );
 }
 
 export async function updateProviderKey(settings: ConnectionSettings, keyId: number, payload: UpdateProviderKeyInput) {
@@ -889,4 +954,44 @@ export async function saveModelRoutePolicy(
 export async function resetModelRoutePolicy(settings: ConnectionSettings, model_name: string) {
   const {apiBase,adminToken}=requireConnection(settings);
   return requestJson(apiBase, '/api/v1/model-route-policies', adminToken, {method:'DELETE',body:JSON.stringify({model_name})});
+}
+
+export async function approveCliAuth(
+  settings: ConnectionSettings,
+  payload: import('./types').ApproveCliAuthInput,
+) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<import('./types').ApproveCliAuthResponse>(
+    apiBase,
+    '/api/v1/cli-auth/approve',
+    adminToken,
+    payload,
+  );
+}
+
+export async function exportConfigBackup(
+  settings: ConnectionSettings,
+  includeSecrets: boolean,
+): Promise<import('./types').ConfigBackupDocument> {
+  const { apiBase, adminToken } = requireConnection(settings);
+  const query = includeSecrets ? '?include_secrets=true' : '?include_secrets=false';
+  return fetchJson<import('./types').ConfigBackupDocument>(
+    apiBase,
+    `/api/v1/config/backup${query}`,
+    adminToken,
+  );
+}
+
+export async function restoreConfigBackup(
+  settings: ConnectionSettings,
+  backup: import('./types').ConfigBackupDocument,
+  dryRun: boolean,
+): Promise<import('./types').ConfigRestoreSummary> {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<import('./types').ConfigRestoreSummary>(
+    apiBase,
+    '/api/v1/config/restore',
+    adminToken,
+    { dry_run: dryRun, backup },
+  );
 }

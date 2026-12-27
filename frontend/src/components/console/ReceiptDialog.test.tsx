@@ -30,7 +30,7 @@ describe('ReceiptDialog', () => {
 
   beforeEach(() => {
     window.localStorage.clear();
-    window.localStorage.setItem('little_gate_locale', 'en');
+    window.localStorage.setItem('faro_locale', 'en');
     initializeI18n();
     fetchRequest.mockReset();
     consoleError.mockReset();
@@ -115,7 +115,7 @@ describe('ReceiptDialog', () => {
     const img = await screen.findByRole('img', { name: 'Receipt page 1' });
     expect(img.getAttribute('src')).toBe('data:image/png;base64,iVBORw0KGgo=');
     const download = screen.getByRole('link', { name: 'Download PNG' });
-    expect(download.getAttribute('download')).toMatch(/^little-gate-\d{4}-\d{2}-\d{2}-\d{4}-\d{2}-\d{2}-1\.png$/);
+    expect(download.getAttribute('download')).toMatch(/^faro-\d{4}-\d{2}-\d{2}-\d{4}-\d{2}-\d{2}-1\.png$/);
 
     fireEvent.click(screen.getByRole('button', { name: 'View receipt as text' }));
     expect(await screen.findByText('Alpha')).toBeDefined();
@@ -198,7 +198,7 @@ describe('ReceiptDialog', () => {
 
     resolveSecond!(jsonResponse(makeReceipt('2026-12-01', '2026-12-05', ['bmV3MQ==', 'bmV3Mg=='])));
     const refreshedLink = await screen.findByRole('link', { name: 'Download PNG (1)' });
-    expect(refreshedLink.getAttribute('download')).toBe('little-gate-2026-12-01-2026-12-05-1.png');
+    expect(refreshedLink.getAttribute('download')).toBe('faro-2026-12-01-2026-12-05-1.png');
     expect(refreshedLink.getAttribute('href')).toBe('data:image/png;base64,bmV3MQ==');
     expect(consoleError).not.toHaveBeenCalled();
   });

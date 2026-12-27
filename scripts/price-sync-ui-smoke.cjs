@@ -13,7 +13,7 @@ const job=()=>({id:'preview-test',status:stage,source_version:'test-v1',error:nu
 (async()=>{await fs.mkdir(artifacts,{recursive:true});const browser=await chromium.launch({headless:true,ignoreDefaultArgs:['--hide-scrollbars'],args:['--no-sandbox']});const errors=[];
 try {
  const context=await browser.newContext({viewport:{width:1280,height:800},permissions:['clipboard-read','clipboard-write']});
- await context.addInitScript(({base})=>{localStorage.setItem('little_gate_api_base',base);localStorage.setItem('little_gate_locale','zh');sessionStorage.setItem('little_gate_admin_token','browser-fixture');},{base});
+ await context.addInitScript(({base})=>{localStorage.setItem('faro_api_base',base);localStorage.setItem('faro_locale','zh');sessionStorage.setItem('faro_admin_token','browser-fixture');},{base});
  const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text())});
  await page.route('**/api/**',async route=>{const path=new URL(route.request().url()).pathname;let body=[];
  if(path==='/api/v1/system/config')body={build:{version:'test'}};

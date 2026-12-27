@@ -98,6 +98,7 @@ export interface RoutingTrace {
     provider_id: number;
     endpoint_id: number;
     upstream_key_id: number;
+    upstream_model?: string | null;
     upstream_api_format?: string;
     conversion_mode?: string | null;
     status: number | null;
@@ -150,7 +151,7 @@ export interface RequestLogSearchParams {
   upstream_key_id?: number;
   api_key_id?: number;
   api_key_log_enabled?: boolean;
-  api_format?: "chat_completions" | "responses" | "messages";
+  api_format?: "chat_completions" | "responses" | "messages" | "gemini";
   error_type?: string;
   status_class?: number;
   time_from_ms?: number;
@@ -385,6 +386,22 @@ export interface ApiKeyLifetimeUsage {
   cost_usd: string | null;
 }
 
+export interface ApiKeyPolicyLimits {
+  cost_5h_usd?: string | null;
+  cost_daily_usd?: string | null;
+  cost_weekly_usd?: string | null;
+  cost_monthly_usd?: string | null;
+  rpm_limit?: number | null;
+  max_concurrency?: number | null;
+}
+
+export interface ApiKeyWindowSpend {
+  spend_5h_usd: string;
+  spend_daily_usd: string;
+  spend_weekly_usd: string;
+  spend_monthly_usd: string;
+}
+
 export interface ApiKeySummary {
   id: number;
   name: string;
@@ -397,6 +414,8 @@ export interface ApiKeySummary {
   usage_limit?: ApiKeyUsageLimit | null;
   lifetime_usage?: ApiKeyLifetimeUsage;
   usage_limit_reached?: boolean;
+  policy_limits?: ApiKeyPolicyLimits | null;
+  window_usage?: ApiKeyWindowSpend;
 }
 
 export interface CreateApiKeyInput {
@@ -407,6 +426,7 @@ export interface CreateApiKeyInput {
   allowed_provider_ids: number[];
   provider_group_ids?: number[];
   usage_limit?: ApiKeyUsageLimit | null;
+  policy_limits?: ApiKeyPolicyLimits | null;
 }
 
 export interface UpdateApiKeyInput {
@@ -417,6 +437,7 @@ export interface UpdateApiKeyInput {
   provider_group_ids?: number[];
   allowed_provider_ids?: number[];
   usage_limit?: ApiKeyUsageLimit | null;
+  policy_limits?: ApiKeyPolicyLimits | null;
 }
 
 export interface CreatedApiKey {
@@ -478,7 +499,8 @@ export type RequestOverrideScope =
   | "all"
   | "chat_completions"
   | "responses"
-  | "messages";
+  | "messages"
+  | "gemini";
 export type RequestOverrideOperation = "set" | "remove";
 
 export interface RequestHeaderOverride {
@@ -500,6 +522,88 @@ export interface RequestOverrides {
   body: RequestBodyOverride[];
 }
 
+export type KeySelectionStrategy =
+  | "round_robin"
+  | "sticky_round_robin"
+  | "ordered"
+  | "weighted"
+  | "quota_priority";
+
+export type ModelRouteMode = "ordered" | "weighted" | "round_robin";
+
+export interface UpstreamKeyUsage {
+  request_success: number;
+  request_failed: number;
+  request_count: number;
+  total_tokens: number;
+  last_used_ms: number | null;
+}
+
+export interface BatchCreateProviderKeysInput {
+  items: Array<{ name?: string; secret: string; enabled?: boolean }>;
+  name_prefix?: string;
+  skip_duplicates?: boolean;
+}
+
+export interface BatchCreateProviderKeysResult {
+  created_count: number;
+  skipped_duplicates: number;
+  skipped_empty: number;
+  created_ids: number[];
+}
+
+export interface UpstreamKeyTestResult {
+  ok: boolean;
+  status: number | null;
+  latency_ms: number;
+  category:
+    | "ok"
+    | "auth"
+    | "quota"
+    | "endpoint_unsupported"
+    | "upstream_error"
+    | "request_error"
+    | "network"
+    | "timeout"
+    | string;
+  endpoint_id: number;
+  endpoint_name: string;
+  model_count: number | null;
+  message: string | null;
+}
+
+export interface ProviderHealthBrief {
+  state: CircuitState;
+  available: boolean;
+  latency_ewma_ms: number | null;
+  open_until_ms: number | null;
+  consecutive_failures: number;
+  failure_count: number;
+  success_count: number;
+  last_status: number | null;
+}
+
+export interface UpstreamModelTestInput {
+  endpoint_id?: number;
+  key_id?: number;
+  model?: string;
+  prompt?: string;
+}
+
+export interface UpstreamModelTestResult {
+  ok: boolean;
+  status: number | null;
+  model: string;
+  endpoint_id: number;
+  endpoint_name: string;
+  key_id: number;
+  key_name: string;
+  ttft_ms: number | null;
+  total_ms: number;
+  preview: string | null;
+  error: string | null;
+}
+
 export interface ProviderSummary {
   endpoint_count?: number;
   key_count?: number;
@@ -507,6 +611,9 @@ export interface ProviderSummary {
   max_retries?: number;
   request_timeout_ms?: number | null;
   endpoint_failover?: boolean;
+  proxy_url?: string | null;
+  cost_multiplier?: string | null;
+  health_summary?: ProviderHealthBrief;
   model_sync?: {
     last_attempt_ms: number | null;
     last_success_ms: number | null;
@@ -531,7 +638,7 @@ export interface ProviderSummary {
   websocket_enabled: boolean;
   beta_features: string[];
   request_overrides: RequestOverrides;
-  key_selection_strategy: "round_robin" | "ordered" | "weighted";
+  key_selection_strategy: KeySelectionStrategy;
   groups?: ProviderGroupMembership[];
   max_attempts?: number;
   max_concurrency: number | null;
@@ -581,6 +688,7 @@ export interface UpstreamKeyMeta {
   id: number;
   provider_id: number;
   name: string;
+  secret_masked?: string | null;
   enabled: boolean;
   priority: number;
   weight: number;
@@ -595,6 +703,7 @@ export interface UpstreamKeyMeta {
     consecutive_rate_limits: number;
     updated_at_ms: number | null;
   };
+  usage?: UpstreamKeyUsage | null;
 }
 
 export interface CodexQuotaWindow {
@@ -681,7 +790,9 @@ export interface ProviderModelInventory extends ProviderModel {
   display?: ModelDisplay | null;
   provider_name: string;
   provider_type: string;
-  native_api_formats: Array<"chat_completions" | "responses" | "messages">;
+  native_api_formats: Array<
+    "chat_completions" | "responses" | "messages" | "gemini"
+  >;
 }
 
 export interface ConsolePreferences {
@@ -735,6 +846,8 @@ export interface CreateProviderInput {
   max_retries?: number;
   request_timeout_ms?: number | null;
   endpoint_failover?: boolean;
+  proxy_url?: string | null;
+  cost_multiplier?: string | number | null;
   endpoints?: CreateEndpointInput[];
   keys?: CreateProviderKeyInput[];
   name: string;
@@ -746,7 +859,7 @@ export interface CreateProviderInput {
   websocket_enabled: boolean;
   beta_features: string[];
   request_overrides: RequestOverrides;
-  key_selection_strategy: "round_robin" | "ordered" | "weighted";
+  key_selection_strategy: KeySelectionStrategy;
   groups?: Array<{ group_id: number; priority_override: number | null }>;
   max_attempts: number;
   max_concurrency: number | null;
@@ -760,6 +873,8 @@ export interface UpdateProviderInput {
   max_retries?: number;
   request_timeout_ms?: number | null;
   endpoint_failover?: boolean;
+  proxy_url?: string | null;
+  cost_multiplier?: string | number | null;
   name?: string;
   provider_type?: string;
   enabled?: boolean;
@@ -769,7 +884,7 @@ export interface UpdateProviderInput {
   websocket_enabled?: boolean;
   beta_features?: string[];
   request_overrides?: RequestOverrides;
-  key_selection_strategy?: "round_robin" | "ordered" | "weighted";
+  key_selection_strategy?: KeySelectionStrategy;
   groups?: Array<{ group_id: number; priority_override: number | null }>;
   max_attempts?: number;
   max_concurrency?: number | null;
@@ -796,7 +911,7 @@ export interface UpdateEndpointInput {
 }
 
 export interface CreateProviderKeyInput {
-  name: string;
+  name?: string;
   secret: string;
   enabled: boolean;
   priority: number;
@@ -972,7 +1087,15 @@ export interface SystemConfigResponse {
 }
 
 export type StatsPeriod =
-  "today" | "7h" | "24h" | "week" | "month" | "7d" | "30d";
+  | "today"
+  | "7h"
+  | "24h"
+  | "week"
+  | "month"
+  | "7d"
+  | "30d"
+  | "this_month"
+  | "custom";
 
 export interface StatsSeriesPoint {
   bucket_start_ms: number;
@@ -983,6 +1106,46 @@ export interface StatsSeriesPoint {
   cache_read_input_tokens: number;
   cache_creation_input_tokens: number;
   usage_observed_requests: number;
+  cost_usd?: string;
+  priced_requests?: number;
+  unpriced_requests?: number;
+}
+
+export interface StatsDimensionMetricsRow {
+  model?: string | null;
+  provider_id?: number | null;
+  provider_name?: string | null;
+  api_key_id?: number;
+  api_key_name?: string | null;
+  requests: number;
+  failed: number;
+  success_rate: number;
+  avg_latency_ms: number;
+  cache_hit_rate: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+  total_tokens: number;
+  usage_observed_requests: number;
+  cost_usd: string;
+  priced_requests: number;
+  unpriced_requests: number;
+}
+
+export interface StatsLiveResponse {
+  metrics: {
+    started_at_ms: number;
+    inflight_requests: number;
+    live_rpm?: number;
+    live_tpm?: number;
+    upstream_attempts_total: number;
+  };
+  active_sessions?: number;
+  process?: {
+    rss_bytes: number | null;
+    now_ms: number;
+  };
 }
 export interface StatsUsageBreakdownGroup {
   model?: string | null;
@@ -1057,10 +1220,16 @@ export interface StatsOverviewResponse {
       cache_read_input_tokens: number;
       cache_creation_input_tokens: number;
     }>;
+    estimated_cost_usd?: string;
+    priced_requests?: number;
+    unpriced_requests?: number;
   };
   breakdown?: {
     by_model: StatsUsageBreakdownGroup[];
     by_provider: StatsUsageBreakdownGroup[];
+    by_api_key?: StatsDimensionMetricsRow[];
+    model_metrics?: StatsDimensionMetricsRow[];
+    provider_metrics?: StatsDimensionMetricsRow[];
   };
 }
 
@@ -1097,15 +1266,32 @@ export interface ModelRouteTarget {
 export interface ModelRoutePolicy {
   model_name: string;
   enabled?: boolean;
-  mode: "ordered" | "weighted";
+  mode: ModelRouteMode;
   sticky: boolean;
   failover: boolean;
+  model_fallback?: boolean;
   targets: ModelRouteTarget[];
 }
 
 export interface SaveModelRoutePolicyInput extends ModelRoutePolicy {
   previous_model_name?: string;
   create_only?: boolean;
+}
+
+export interface ApproveCliAuthInput {
+  code_challenge: string;
+  code_challenge_method: "S256";
+  name: string;
+  enabled?: boolean;
+  log_enabled?: boolean;
+  expires_at_ms?: number | null;
+  usage_limit?: ApiKeyUsageLimit | null;
+  allowed_provider_ids?: number[];
+}
+
+export interface ApproveCliAuthResponse {
+  code: string;
+  expires_at_ms: number;
 }
 
 export type StatusTone =
@@ -1142,4 +1328,26 @@ export interface StatsReceipt {
     totals: ReceiptTotals;
     models: Array<{ model: string | null; totals: ReceiptTotals }>;
   }>;
+}
+
+export interface ConfigBackupDocument {
+  schema_version: number;
+  exported_at_ms: number;
+  include_secrets: boolean;
+  runtime_settings: Record<string, unknown>;
+  upstreams: Array<Record<string, unknown>>;
+  route_policies: Array<Record<string, unknown>>;
+  prices: Array<Record<string, unknown>>;
+}
+
+export interface ConfigRestoreSummary {
+  dry_run: boolean;
+  runtime_settings_updated: number;
+  upstreams_created: number;
+  upstreams_updated: number;
+  endpoints_added: number;
+  keys_added: number;
+  routes_saved: number;
+  prices_upserted: number;
+  warnings: string[];
 }

@@ -22,9 +22,10 @@ loadCodexOAuthSession,
 refreshCodexOAuthQuota,
 startCodexOAuthSession,
 submitCodexOAuthCallback,
+updateProvider,
 updateProviderKey,
 } from "@/lib/api";
-import { formatDateTime,quotaTextColor } from "@/lib/format";
+import { formatCompactInteger, formatDateTime, quotaTextColor } from "@/lib/format";
 import { getIntlLocale,t,useI18n } from "@/lib/i18n";
 import type {
 CodexOAuthFlow,
@@ -32,6 +33,7 @@ CodexOAuthSession,
 CodexQuotaCredits,
 CodexQuotaWindow,
 ConnectionSettings,
+KeySelectionStrategy,
 ProviderWorkspace,
 UpstreamKeyMeta,
 } from "@/lib/types";
@@ -702,6 +704,22 @@ export function CodexOAuthPanel(props: CodexOAuthPanelProps) {
     }
   };
 
+  const updateStrategy = async (strategy: KeySelectionStrategy) => {
+    setBusy("strategy");
+    try {
+      await updateProvider(props.settings, props.item.provider.id, {
+        key_selection_strategy: strategy,
+      });
+      await props.onRefresh(t("账号调度方式已更新。"));
+    } catch (cause) {
+      props.onMessage(
+        cause instanceof Error ? cause.message : t("更新调度方式失败。"),
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <Box
       sx={{ display: "grid", gap: "0.75rem" }}
@@ -756,6 +774,44 @@ export function CodexOAuthPanel(props: CodexOAuthPanelProps) {
           {t("登录新账号")}
         </Button>
       </Box>
+
+      {accounts.length > 0 ? (
+        <TextField
+          select
+          size="small"
+          label={t("账号调度方式")}
+          value={props.item.provider.key_selection_strategy}
+          disabled={busy !== null}
+          helperText={t(
+            props.item.provider.key_selection_strategy === "round_robin"
+              ? "每次请求轮换下一个可用账号，适合多账号分摊限额。"
+              : props.item.provider.key_selection_strategy ===
+                  "sticky_round_robin"
+                ? "新会话轮流分配账号，同会话内优先复用同一账号，适合保持上下文缓存。"
+                : props.item.provider.key_selection_strategy ===
+                    "quota_priority"
+                  ? "优先调度剩余额度比例最高的健康账号（按主/副窗口木桶最小值排序），额度相近时自动轮换。"
+                  : "优先使用排在最前的可用账号，额度耗尽或异常时自动切换备用账号。",
+          )}
+          onChange={(event) =>
+            void updateStrategy(event.target.value as KeySelectionStrategy)
+          }
+        >
+          <MenuItem value="round_robin">{t("按请求轮询（默认）")}</MenuItem>
+          <MenuItem value="sticky_round_robin">
+            {t("按会话轮询（同会话复用）")}
+          </MenuItem>
+          <MenuItem value="quota_priority">
+            {t("按剩余额度优先")}
+          </MenuItem>
+          <MenuItem value="ordered">{t("主备顺序")}</MenuItem>
+          {props.item.provider.key_selection_strategy === "weighted" ? (
+            <MenuItem value="weighted" disabled>
+              {t("加权分配（兼容旧配置）")}
+            </MenuItem>
+          ) : null}
+        </TextField>
+      ) : null}
 
       {!props.item.provider.routing_availability?.available ? (
         <Alert severity="warning">
@@ -1263,6 +1319,37 @@ function CodexAccountRow(props: {
                 {formatOptionalDate(account?.quota_checked_at_ms)}
               </Typography>
             </Box>
+            {props.item.usage && props.item.usage.request_count > 0 ? (
+              <Box sx={{ minWidth: "0" }}>
+                <Typography
+                  sx={{
+                    fontSize: "0.75rem",
+                    lineHeight: "1rem",
+                    color: "var(--mui-palette-text-secondary)",
+                  }}
+                  component="div"
+                >
+                  {t("累计调用")}
+                </Typography>
+                <Typography
+                  sx={{
+                    marginTop: "0.125rem",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    fontSize: "0.875rem",
+                    color: "var(--mui-palette-text-primary)",
+                  }}
+                  component="div"
+                >
+                  {t("成功 {{ok}} · 失败 {{failed}} · {{tokens}} tok", {
+                    ok: props.item.usage.request_success,
+                    failed: props.item.usage.request_failed,
+                    tokens: formatCompactInteger(props.item.usage.total_tokens),
+                  })}
+                </Typography>
+              </Box>
+            ) : null}
             {quota ? <CreditsMeta credits={quota.credits} /> : null}
           </Box>
         </Box>

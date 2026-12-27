@@ -10,7 +10,7 @@ describe('provider API error handling', () => {
     const unsubscribe = subscribeAuthenticationFailures(listener);
     try {
       rs.stubGlobal('fetch', rs.fn().mockResolvedValue(new Response('invalid upstream key', {
-        status: 401, headers: { 'x-little-gate-upstream-error': '1' },
+        status: 401, headers: { 'x-faro-upstream-error': '1' },
       })));
       await expect(syncProviderModels(settings, 7)).rejects.toThrow('invalid upstream key');
       expect(listener).not.toHaveBeenCalled();

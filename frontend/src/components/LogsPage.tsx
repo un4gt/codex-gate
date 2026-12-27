@@ -11,6 +11,7 @@ import {
 import ChevronRight from "@mui/icons-material/ChevronRightOutlined";
 import CloseOutlined from "@mui/icons-material/CloseOutlined";
 import Copy from "@mui/icons-material/ContentCopyOutlined";
+import DownloadOutlined from "@mui/icons-material/DownloadOutlined";
 import HelpOutlineOutlined from "@mui/icons-material/HelpOutlineOutlined";
 import {
 default as ChevronDown,
@@ -73,6 +74,7 @@ calculateRequestPricing,
 describeUnpricedReason,
 formatUsd,
 } from "../lib/pricing";
+import Decimal from "decimal.js-light";
 import type {
 ApiKeyWorkspace,
 ConnectionSettings,
@@ -92,7 +94,7 @@ interface LogFilters {
   statusClass: string;
   apiKeyId: string;
   model: string;
-  apiFormat: "" | "chat_completions" | "responses" | "messages";
+  apiFormat: "" | "chat_completions" | "responses" | "messages" | "gemini";
   providerId: string;
   endpointId: string;
   durationMin: string;
@@ -102,6 +104,8 @@ interface LogFilters {
   usageObserved: "" | "true" | "false";
   reasoningMin: string;
   reasoningMax: string;
+  timeFrom: string;
+  timeTo: string;
 }
 const EMPTY_FILTERS: LogFilters = {
   query: "",
@@ -118,7 +122,22 @@ const EMPTY_FILTERS: LogFilters = {
   usageObserved: "",
   reasoningMin: "",
   reasoningMax: "",
+  timeFrom: "",
+  timeTo: "",
 };
+
+function msToDatetimeLocal(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function datetimeLocalToMs(value: string): number | undefined {
+  if (!value.trim()) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
 
 export function logFiltersFromSearch(search: string): LogFilters {
   const params = new URLSearchParams(search);
@@ -127,12 +146,20 @@ export function logFiltersFromSearch(search: string): LogFilters {
     return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0
       ? String(Number(value)) : "";
   };
+  const parseTs = (key: string) => {
+    const raw = params.get(key) ?? "";
+    if (!/^\d+$/.test(raw)) return "";
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n > 0 ? msToDatetimeLocal(n) : "";
+  };
   return {
     ...EMPTY_FILTERS,
     providerId: id("provider_id"),
     endpointId: id("endpoint_id"),
     apiKeyId: id("api_key_id"),
     model: params.get("model") ?? "",
+    timeFrom: parseTs("time_from_ms"),
+    timeTo: parseTs("time_to_ms"),
   };
 }
 export const LOG_COLUMN_DEFINITIONS = [
@@ -476,6 +503,8 @@ export function LogsPage(props: LogsPageProps) {
         reasoning_output_tokens_max: current.reasoningMax
           ? Number(current.reasoningMax)
           : undefined,
+        time_from_ms: datetimeLocalToMs(current.timeFrom),
+        time_to_ms: datetimeLocalToMs(current.timeTo),
       });
       if (sequence === requestSequence.current) {
         setRows(result);
@@ -574,6 +603,112 @@ export function LogsPage(props: LogsPageProps) {
       ).length,
     [filteredRows],
   );
+  const pageSummary = useMemo(() => {
+    let totalTokens = 0;
+    let totalCostUsd = new Decimal(0);
+    let pricedCount = 0;
+    for (const row of filteredRows) {
+      if (row.usage_observed) {
+        totalTokens +=
+          row.input_tokens +
+          row.output_tokens +
+          row.cache_read_input_tokens +
+          row.cache_creation_input_tokens;
+      }
+      const p = calculateRequestPricing(row, row.usage_observed, row.pricing);
+      if (p.status === "priced" && p.totalUsd) {
+        totalCostUsd = totalCostUsd.add(p.totalUsd);
+        pricedCount += 1;
+      }
+    }
+    return { totalTokens, totalCostUsd, pricedCount };
+  }, [filteredRows]);
+
+  const exportRows = (format: "csv" | "json") => {
+    if (!filteredRows.length) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    let blob: Blob;
+    let filename: string;
+    if (format === "json") {
+      blob = new Blob([JSON.stringify(filteredRows, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
+      filename = `faro-logs-${stamp}.json`;
+    } else {
+      const esc = (v: unknown) => {
+        const s = v == null ? "" : String(v);
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const headers = [
+        "id",
+        "time",
+        "model",
+        "api_format",
+        "api_key",
+        "provider",
+        "status",
+        "error_type",
+        "duration_ms",
+        "ttft_ms",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cost_usd",
+      ];
+      const lines = [headers.join(",")];
+      for (const row of filteredRows) {
+        const pricing = calculateRequestPricing(
+          row,
+          row.usage_observed,
+          row.pricing,
+        );
+        lines.push(
+          [
+            row.id,
+            formatDateTime(row.time_ms),
+            row.model ?? "",
+            row.api_format,
+            apiKeyNameMap.get(row.api_key_id) ?? row.api_key_id,
+            row.provider_id != null
+              ? (providerNameMap.get(row.provider_id) ?? row.provider_id)
+              : "",
+            row.http_status ?? "",
+            row.error_type ?? "",
+            row.duration_ms ?? "",
+            row.t_first_token_ms ?? "",
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_input_tokens,
+            row.cache_creation_input_tokens,
+            pricing.status === "priced" && pricing.totalUsd
+              ? pricing.totalUsd.toFixed(6)
+              : "",
+          ]
+            .map(esc)
+            .join(","),
+        );
+      }
+      blob = new Blob([`\uFEFF${lines.join("\n")}`], {
+        type: "text/csv;charset=utf-8",
+      });
+      filename = `faro-logs-${stamp}.csv`;
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    props.onMessage(
+      t("已导出 {{count}} 条日志 ({{format}})。", {
+        count: filteredRows.length,
+        format: format.toUpperCase(),
+      }),
+    );
+  };
   const visibleColumnDefinitions = useMemo(
     () => visibleColumns.map((id) => LOG_COLUMN_DEFINITION_MAP.get(id)!),
     [visibleColumns],
@@ -906,6 +1041,30 @@ export function LogsPage(props: LogsPageProps) {
                   }
                   label={t("思考上限")}
                 />
+                <TextField
+                  type="datetime-local"
+                  value={filters.timeFrom}
+                  onChange={(event) =>
+                    setFilters((current) => ({
+                      ...current,
+                      timeFrom: event.target.value,
+                    }))
+                  }
+                  label={t("开始时间")}
+                  slotProps={{ inputLabel: { shrink: true } }}
+                />
+                <TextField
+                  type="datetime-local"
+                  value={filters.timeTo}
+                  onChange={(event) =>
+                    setFilters((current) => ({
+                      ...current,
+                      timeTo: event.target.value,
+                    }))
+                  }
+                  label={t("结束时间")}
+                  slotProps={{ inputLabel: { shrink: true } }}
+                />
               </>
             }
           </AccordionDetails>
@@ -982,6 +1141,26 @@ export function LogsPage(props: LogsPageProps) {
                   type="button"
                   size="small"
                   variant="outlined"
+                  disabled={filteredRows.length === 0}
+                  startIcon={<DownloadOutlined fontSize="small" />}
+                  onClick={() => exportRows("csv")}
+                >
+                  {t("导出 CSV")}
+                </Button>
+                <Button
+                  type="button"
+                  size="small"
+                  variant="outlined"
+                  disabled={filteredRows.length === 0}
+                  startIcon={<DownloadOutlined fontSize="small" />}
+                  onClick={() => exportRows("json")}
+                >
+                  {t("导出 JSON")}
+                </Button>
+                <Button
+                  type="button"
+                  size="small"
+                  variant="outlined"
                   aria-haspopup="menu"
                   aria-expanded={columnMenuAnchor ? "true" : undefined}
                   onClick={(event) => setColumnMenuAnchor(event.currentTarget)}
@@ -996,6 +1175,20 @@ export function LogsPage(props: LogsPageProps) {
                   />
                   {t("列")}
                 </Button>
+                {filteredRows.length > 0 ? (
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ fontVariantNumeric: "tabular-nums" }}
+                  >
+                    {t("本页 Token {{tokens}}", {
+                      tokens: formatCompactInteger(pageSummary.totalTokens),
+                    })}
+                    {pageSummary.pricedCount > 0
+                      ? ` · ${formatUsd(pageSummary.totalCostUsd)}`
+                      : ""}
+                  </Typography>
+                ) : null}
                 <Chip
                   color={
                     (
@@ -1943,8 +2136,14 @@ export function LogsPage(props: LogsPageProps) {
                                     row.routing_trace.model_route.mode ===
                                       "weighted"
                                       ? "按权重"
-                                      : "按顺序",
+                                      : row.routing_trace.model_route.mode ===
+                                          "round_robin"
+                                        ? "按轮询"
+                                        : "按顺序",
                                   )}
+                                  {row.routing_trace.model_route.model_fallback
+                                    ? ` · ${t("跨模型自动回退")}`
+                                    : ""}
                                 </Box>
                               ) : null}
                               <Box>
@@ -2360,9 +2559,15 @@ export function LogsPage(props: LogsPageProps) {
                                               lineHeight: "calc(1 / 0.75)",
                                             }}
                                           >
-                                            {providerNameMap.get(
-                                              attempt.provider_id,
-                                            ) ?? `#${attempt.provider_id}`}
+                                            {(() => {
+                                              const providerName =
+                                                providerNameMap.get(
+                                                  attempt.provider_id,
+                                                ) ?? `#${attempt.provider_id}`;
+                                              return attempt.upstream_model
+                                                ? `${providerName} → ${attempt.upstream_model}`
+                                                : providerName;
+                                            })()}
                                           </TableCell>
                                           <TableCell
                                             sx={{

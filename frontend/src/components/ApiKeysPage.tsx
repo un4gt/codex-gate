@@ -4,6 +4,7 @@ import CloseOutlined from "@mui/icons-material/CloseOutlined";
 import Copy from "@mui/icons-material/ContentCopyOutlined";
 import Trash2 from "@mui/icons-material/DeleteOutlined";
 import Power from "@mui/icons-material/PowerSettingsNewOutlined";
+import TerminalOutlined from "@mui/icons-material/TerminalOutlined";
 import Chip from "@mui/material/Chip";
 import Dialog from "@mui/material/Dialog";
 import DialogActions from "@mui/material/DialogActions";
@@ -40,6 +41,7 @@ import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import { createPortal } from "react-dom";
 import { createApiKey,deleteApiKey,updateApiKey } from "../lib/api";
+import { ClientQuickConnectPanel } from "./console/ClientQuickConnectPanel";
 import {
 formatCompactInteger,
 formatDateTime,
@@ -48,7 +50,9 @@ parseDateTimeLocalInput,
 } from "../lib/format";
 import type {
 ApiKeyLifetimeUsage,
+ApiKeyPolicyLimits,
 ApiKeyUsageLimit,
+ApiKeyWindowSpend,
 ApiKeyWorkspace,
 ConnectionSettings,
 CreateApiKeyInput,
@@ -107,6 +111,198 @@ function readUsageLimit(formData: FormData): ApiKeyUsageLimit | null | undefined
   const decimals = fractional.replace(/0+$/, "");
   const tokens = Number(`${whole || "0"}${decimals.padEnd(6, "0")}`);
   return decimals.length <= 6 && Number.isSafeInteger(tokens) ? { kind, value: tokens } : undefined;
+}
+
+function readOptionalPositiveUsd(formData: FormData, key: string): string | null | undefined {
+  const raw = readString(formData, key);
+  if (!raw) return null;
+  if (!/^(?:\d+\.?\d*|\.\d+)$/.test(raw) || !/[1-9]/.test(raw)) return undefined;
+  try {
+    const dec = new Decimal(raw);
+    if (dec.lte(0) || dec.gt(1_000_000)) return undefined;
+    return raw;
+  } catch {
+    return undefined;
+  }
+}
+
+function readOptionalPositiveInt(
+  formData: FormData,
+  key: string,
+  max: number,
+): number | null | undefined {
+  const raw = readString(formData, key);
+  if (!raw) return null;
+  if (!/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) return undefined;
+  return parsed;
+}
+
+function readPolicyLimits(formData: FormData): ApiKeyPolicyLimits | null | undefined {
+  const cost_5h_usd = readOptionalPositiveUsd(formData, "policy_cost_5h_usd");
+  const cost_daily_usd = readOptionalPositiveUsd(formData, "policy_cost_daily_usd");
+  const cost_weekly_usd = readOptionalPositiveUsd(formData, "policy_cost_weekly_usd");
+  const cost_monthly_usd = readOptionalPositiveUsd(formData, "policy_cost_monthly_usd");
+  const rpm_limit = readOptionalPositiveInt(formData, "policy_rpm_limit", 100_000);
+  const max_concurrency = readOptionalPositiveInt(formData, "policy_max_concurrency", 10_000);
+  if (
+    cost_5h_usd === undefined ||
+    cost_daily_usd === undefined ||
+    cost_weekly_usd === undefined ||
+    cost_monthly_usd === undefined ||
+    rpm_limit === undefined ||
+    max_concurrency === undefined
+  ) {
+    return undefined;
+  }
+  if (
+    cost_5h_usd === null &&
+    cost_daily_usd === null &&
+    cost_weekly_usd === null &&
+    cost_monthly_usd === null &&
+    rpm_limit === null &&
+    max_concurrency === null
+  ) {
+    return null;
+  }
+  return {
+    cost_5h_usd,
+    cost_daily_usd,
+    cost_weekly_usd,
+    cost_monthly_usd,
+    rpm_limit,
+    max_concurrency,
+  };
+}
+
+function formatPolicyTags(
+  limits?: ApiKeyPolicyLimits | null,
+  windowUsage?: ApiKeyWindowSpend,
+  t?: (key: string, vars?: Record<string, string | number>) => string,
+): string[] {
+  const tr = t ?? ((s: string) => s);
+  const tags: string[] = [];
+  if (!limits) return tags;
+  if (limits.cost_5h_usd) {
+    tags.push(
+      `5h ${formatApiKeyCost(windowUsage?.spend_5h_usd ?? "0")}/${formatApiKeyCost(limits.cost_5h_usd)}`,
+    );
+  }
+  if (limits.cost_daily_usd) {
+    tags.push(
+      `${tr("日")} ${formatApiKeyCost(windowUsage?.spend_daily_usd ?? "0")}/${formatApiKeyCost(limits.cost_daily_usd)}`,
+    );
+  }
+  if (limits.cost_weekly_usd) {
+    tags.push(
+      `${tr("周")} ${formatApiKeyCost(windowUsage?.spend_weekly_usd ?? "0")}/${formatApiKeyCost(limits.cost_weekly_usd)}`,
+    );
+  }
+  if (limits.cost_monthly_usd) {
+    tags.push(
+      `${tr("月")} ${formatApiKeyCost(windowUsage?.spend_monthly_usd ?? "0")}/${formatApiKeyCost(limits.cost_monthly_usd)}`,
+    );
+  }
+  if (limits.rpm_limit) {
+    tags.push(`RPM ${limits.rpm_limit}`);
+  }
+  if (limits.max_concurrency) {
+    tags.push(`${tr("并发")} ${limits.max_concurrency}`);
+  }
+  return tags;
+}
+
+function ApiKeyPolicyFields({ limits }: { limits?: ApiKeyPolicyLimits | null }) {
+  const { t } = useI18n();
+  return (
+    <Box
+      sx={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 1.25,
+        p: 1.5,
+        borderRadius: 2,
+        border: 1,
+        borderColor: "divider",
+      }}
+    >
+      <Box>
+        <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
+          {t("周期额度与并发限流")}
+        </Typography>
+        <Typography variant="caption" color="text.secondary">
+          {t(
+            "可选；留空表示不限制。日/周/月费用按北京时间统计，超限返回 HTTP 429 与 Retry-After。",
+          )}
+        </Typography>
+      </Box>
+      <Grid container spacing={1.5}>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <TextField
+            size="small"
+            fullWidth
+            name="policy_cost_5h_usd"
+            label={t("5 小时费用上限 (USD)")}
+            defaultValue={limits?.cost_5h_usd ?? ""}
+            slotProps={{ htmlInput: { inputMode: "decimal" } }}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <TextField
+            size="small"
+            fullWidth
+            name="policy_cost_daily_usd"
+            label={t("日费用上限 (USD)")}
+            defaultValue={limits?.cost_daily_usd ?? ""}
+            slotProps={{ htmlInput: { inputMode: "decimal" } }}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <TextField
+            size="small"
+            fullWidth
+            name="policy_cost_weekly_usd"
+            label={t("周费用上限 (USD)")}
+            defaultValue={limits?.cost_weekly_usd ?? ""}
+            slotProps={{ htmlInput: { inputMode: "decimal" } }}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <TextField
+            size="small"
+            fullWidth
+            name="policy_cost_monthly_usd"
+            label={t("月费用上限 (USD)")}
+            defaultValue={limits?.cost_monthly_usd ?? ""}
+            slotProps={{ htmlInput: { inputMode: "decimal" } }}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <TextField
+            size="small"
+            fullWidth
+            type="number"
+            name="policy_rpm_limit"
+            label={t("RPM 限流 (次/分钟)")}
+            defaultValue={limits?.rpm_limit != null ? String(limits.rpm_limit) : ""}
+            slotProps={{ htmlInput: { min: 1, max: 100000, step: 1 } }}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6 }}>
+          <TextField
+            size="small"
+            fullWidth
+            type="number"
+            name="policy_max_concurrency"
+            label={t("最大并发数")}
+            defaultValue={limits?.max_concurrency != null ? String(limits.max_concurrency) : ""}
+            slotProps={{ htmlInput: { min: 1, max: 10000, step: 1 } }}
+          />
+        </Grid>
+      </Grid>
+    </Box>
+  );
 }
 
 function ApiKeyLimitFields({ limit }: { limit?: ApiKeyUsageLimit | null }) {
@@ -176,6 +372,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [quickConnectOpen, setQuickConnectOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [createGroupIds, setCreateGroupIds] = useState<number[]>([]);
   const [editGroupIds, setEditGroupIds] = useState<number[]>([]);
@@ -212,6 +409,13 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
       setFormError(t("请输入大于零的额度。用量最多精确到 6 位小数。"));
       return;
     }
+    const policyLimits = readPolicyLimits(formData);
+    if (policyLimits === undefined) {
+      setFormError(
+        t("周期费用上限需大于 0 且不超过 1000000 USD；RPM 需为 1–100000，并发需为 1–10000。"),
+      );
+      return;
+    }
     const payload: CreateApiKeyInput = {
       name: readString(formData, "name"),
       enabled: readBool(formData, "enabled"),
@@ -221,6 +425,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
       ),
       allowed_provider_ids: createGroupIds,
       usage_limit: limit,
+      policy_limits: policyLimits,
     };
     if (!payload.name) {
       props.onMessage("密钥名称不能为空。");
@@ -253,6 +458,13 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
       setFormError(t("请输入大于零的额度。用量最多精确到 6 位小数。"));
       return;
     }
+    const policyLimits = readPolicyLimits(formData);
+    if (policyLimits === undefined) {
+      setFormError(
+        t("周期费用上限需大于 0 且不超过 1000000 USD；RPM 需为 1–100000，并发需为 1–10000。"),
+      );
+      return;
+    }
     const payload: UpdateApiKeyInput = {
       name: readString(formData, "name"),
       enabled: readBool(formData, "enabled"),
@@ -262,6 +474,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
       ),
       allowed_provider_ids: editGroupIds,
       usage_limit: limit,
+      policy_limits: policyLimits,
     };
     if (!payload.name) {
       props.onMessage("密钥名称不能为空。");
@@ -354,6 +567,14 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
   ];
   const headerActions = (
     <Stack direction="row" sx={{ alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+      <Button
+        type="button"
+        variant="outlined"
+        onClick={() => setQuickConnectOpen(true)}
+      >
+        <TerminalOutlined fontSize="small" />
+        {t("一键接入")}
+      </Button>
       <Button type="button" variant="outlined" onClick={() => void props.onRefresh()}>
         {t("刷新")}
       </Button>
@@ -430,7 +651,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
         <CardContent>
           {props.items.length > 0 ? (
             <TableContainer>
-              <Table size="small" sx={{ "& .MuiTableCell-root": { py: 0.75, px: 1.25 } }}>
+              <Table size="small" sx={{ "& .MuiTableCell-root": { py: 1.35, px: 2 } }}>
                 <TableHead>
                   <TableRow>
                     <TableCell>{t("密钥")}</TableCell>
@@ -531,6 +752,19 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                           {limit?.kind === "cost_usd" && (
                             <Typography component="div" variant="caption" color="text.secondary">
                               {t("上限 {{value}}", { value: formatApiKeyCost(limit.value) })}
+                            </Typography>
+                          )}
+                          {formatPolicyTags(
+                            item.apiKey.policy_limits,
+                            item.apiKey.window_usage,
+                            t,
+                          ).length > 0 && (
+                            <Typography component="div" variant="caption" color="text.secondary">
+                              {formatPolicyTags(
+                                item.apiKey.policy_limits,
+                                item.apiKey.window_usage,
+                                t,
+                              ).join(" · ")}
                             </Typography>
                           )}
                         </TableCell>
@@ -652,7 +886,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
               {t("创建访问密钥")}
             </Typography>
             <Typography color="text.secondary" sx={{ mt: 1 }}>
-              {"填写必要信息后立即生成。"}
+              {t("填写必要信息后立即生成。")}
             </Typography>
           </Box>
           <IconButton aria-label={t("关闭")} onClick={closeCreateDrawer}>
@@ -686,6 +920,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                 <FormHelperText>{t("留空表示不过期。")}</FormHelperText>
               </FormControl>
               <ApiKeyLimitFields />
+              <ApiKeyPolicyFields />
               <Box>
                 <FormControl fullWidth>
                   <InputLabel id={`${formId}-create-providers`}>
@@ -852,7 +1087,64 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                   </Card>
                 ))(created)
               : null}
+            {created ? (
+              <ClientQuickConnectPanel
+                gatewayBase={props.settings.apiBase}
+                apiKey={created.api_key}
+                onMessage={props.onMessage}
+              />
+            ) : null}
           </Box>
+        </Box>
+      </Drawer>
+
+      <Drawer
+        anchor="right"
+        open={quickConnectOpen}
+        onClose={() => setQuickConnectOpen(false)}
+        slotProps={{
+          paper: {
+            role: "dialog",
+            "aria-modal": true,
+            "aria-label": t("免改配置一键接入"),
+            sx: { width: { xs: "100%", sm: 620 }, maxWidth: "100%" },
+          },
+        }}
+      >
+        <Box
+          sx={{
+            display: "flex",
+            alignItems: "flex-start",
+            gap: 2,
+            p: 3,
+            borderBottom: 1,
+            borderColor: "divider",
+          }}
+        >
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography component="h2" variant="h2">
+              {t("免改配置一键接入")}
+            </Typography>
+            <Typography color="text.secondary" sx={{ mt: 0.75 }}>
+              {t(
+                "无需修改客户端本地配置文件，复制命令即可启动，或安装 Faro CLI 统一登录使用。",
+              )}
+            </Typography>
+          </Box>
+          <IconButton
+            aria-label={t("关闭")}
+            onClick={() => setQuickConnectOpen(false)}
+          >
+            <CloseOutlined />
+          </IconButton>
+        </Box>
+        <Box
+          sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: { xs: 2, sm: 3 } }}
+        >
+          <ClientQuickConnectPanel
+            gatewayBase={props.settings.apiBase}
+            onMessage={props.onMessage}
+          />
         </Box>
       </Drawer>
 
@@ -947,6 +1239,65 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                         )}
                       </Box>
                     </Stack>
+                    {data.apiKey.window_usage || data.apiKey.policy_limits ? (
+                      <Stack
+                        direction="row"
+                        useFlexGap
+                        spacing={1}
+                        sx={{ flexWrap: "wrap" }}
+                      >
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          label={`5h ${formatApiKeyCost(data.apiKey.window_usage?.spend_5h_usd ?? "0")}${
+                            data.apiKey.policy_limits?.cost_5h_usd
+                              ? ` / ${formatApiKeyCost(data.apiKey.policy_limits.cost_5h_usd)}`
+                              : ""
+                          }`}
+                        />
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          label={`${t("今日")} ${formatApiKeyCost(data.apiKey.window_usage?.spend_daily_usd ?? "0")}${
+                            data.apiKey.policy_limits?.cost_daily_usd
+                              ? ` / ${formatApiKeyCost(data.apiKey.policy_limits.cost_daily_usd)}`
+                              : ""
+                          }`}
+                        />
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          label={`${t("本周")} ${formatApiKeyCost(data.apiKey.window_usage?.spend_weekly_usd ?? "0")}${
+                            data.apiKey.policy_limits?.cost_weekly_usd
+                              ? ` / ${formatApiKeyCost(data.apiKey.policy_limits.cost_weekly_usd)}`
+                              : ""
+                          }`}
+                        />
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          label={`${t("本月")} ${formatApiKeyCost(data.apiKey.window_usage?.spend_monthly_usd ?? "0")}${
+                            data.apiKey.policy_limits?.cost_monthly_usd
+                              ? ` / ${formatApiKeyCost(data.apiKey.policy_limits.cost_monthly_usd)}`
+                              : ""
+                          }`}
+                        />
+                        {data.apiKey.policy_limits?.rpm_limit ? (
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            label={`RPM ${data.apiKey.policy_limits.rpm_limit}`}
+                          />
+                        ) : null}
+                        {data.apiKey.policy_limits?.max_concurrency ? (
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            label={`${t("并发")} ${data.apiKey.policy_limits.max_concurrency}`}
+                          />
+                        ) : null}
+                      </Stack>
+                    ) : null}
                     <Box
                       sx={{
                         display: "grid",
@@ -1109,6 +1460,10 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                           />
                         </FormControl>
                         <ApiKeyLimitFields key={data.apiKey.id} limit={data.apiKey.usage_limit} />
+                        <ApiKeyPolicyFields
+                          key={`policy-${data.apiKey.id}-${JSON.stringify(data.apiKey.policy_limits ?? null)}`}
+                          limits={data.apiKey.policy_limits}
+                        />
                         <Box>
                           <FormControl fullWidth>
                             <InputLabel id={`${formId}-edit-providers`}>

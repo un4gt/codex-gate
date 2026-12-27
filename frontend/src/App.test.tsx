@@ -277,10 +277,10 @@ describe("admin console smoke test", () => {
     window.localStorage.clear();
     window.sessionStorage.clear();
     window.localStorage.setItem(
-      "little_gate_api_base",
+      "faro_api_base",
       "http://127.0.0.1:8080",
     );
-    window.localStorage.setItem("little_gate_locale", "en");
+    window.localStorage.setItem("faro_locale", "en");
     window.history.replaceState({}, "", "/");
     initializeI18n();
     consoleError.mockClear();
@@ -299,7 +299,7 @@ describe("admin console smoke test", () => {
     renderWithTheme(<Root />);
 
     expect(
-      await screen.findByRole("heading", { name: "LITTLE GATE" }),
+      await screen.findByRole("heading", { name: "FARO" }),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: /enter console/i })).toBeTruthy();
     expect(screen.getByText("Backend not connected.")).toBeTruthy();
@@ -307,7 +307,7 @@ describe("admin console smoke test", () => {
   });
 
   it("loads log endpoint filters independently of upstream summaries and submits the selected ID", async () => {
-    window.localStorage.setItem("little_gate_locale", "zh");
+    window.localStorage.setItem("faro_locale", "zh");
     window.history.replaceState({}, "", "/logs?provider_id=7");
     initializeI18n();
     fetchRequest.mockImplementation(async (input) => {
@@ -370,7 +370,7 @@ describe("admin console smoke test", () => {
   });
 
   it("keeps statistics aligned with the selected period when responses arrive out of order", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/overview");
     const pending: Array<(response: Response) => void> = [];
     fetchRequest.mockImplementation(async (input) => {
@@ -423,7 +423,7 @@ describe("admin console smoke test", () => {
   });
 
   it("renders twin trend charts and switches usage breakdown without refetching or losing missing-usage feedback", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/overview");
     const overview = overviewFixture("today", 3);
     overview.series = {
@@ -471,7 +471,7 @@ describe("admin console smoke test", () => {
   });
 
   it("validates a stored admin token before restoring the console", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "wrong-token");
+    window.sessionStorage.setItem("faro_admin_token", "wrong-token");
     fetchRequest.mockResolvedValue(
       jsonResponse({ error: "invalid token" }, 401),
     );
@@ -805,7 +805,7 @@ describe("admin console smoke test", () => {
       if ((init?.method ?? "GET") === "GET") return jsonResponse(data);
       return jsonResponse({ ok: true });
     });
-    window.localStorage.setItem("little_gate_locale", "zh");
+    window.localStorage.setItem("faro_locale", "zh");
     initializeI18n();
     return data;
   }
@@ -866,7 +866,7 @@ describe("admin console smoke test", () => {
       }
       return catalogResponse(input);
     });
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/upstreams");
     renderWithTheme(<Root />);
     const firstSwitch = await screen.findByRole<HTMLInputElement>("switch", { name: "启用上游 Provider A" });
@@ -916,7 +916,7 @@ describe("admin console smoke test", () => {
     fetchRequest.mockImplementation(async (input, init) => init?.method === "PATCH"
       ? new Response("toggle failed", { status: 500 })
       : catalogResponse(input));
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/upstreams");
     renderWithTheme(<Root />);
     const control = await screen.findByRole<HTMLInputElement>("switch", { name: "启用上游 Provider A" });
@@ -1757,7 +1757,7 @@ describe("admin console smoke test", () => {
         }
         return catalogResponse(input);
       });
-      window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+      window.sessionStorage.setItem("faro_admin_token", "test-token");
       window.history.replaceState({}, "", "/upstreams");
       renderWithTheme(<Root />);
 
@@ -1827,7 +1827,7 @@ describe("admin console smoke test", () => {
   });
 
   it("makes every navigation row sortable while preserving link navigation", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/overview");
     fetchRequest.mockImplementation(async (input) => {
       if (String(input).endsWith("/api/v1/system/config"))
@@ -1875,9 +1875,9 @@ describe("admin console smoke test", () => {
   });
 
   it("inserts OAuth and Models into an existing custom navigation order without resetting it", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.localStorage.setItem(
-      "little_gate_nav_order",
+      "faro_nav_order",
       JSON.stringify(["logs", "overview", "upstreams", "keys", "settings"]),
     );
     window.history.replaceState({}, "", "/overview");
@@ -2111,7 +2111,7 @@ describe("admin console smoke test", () => {
   });
 
   it("restores a saved session directly into a deep link without showing the connection gate", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/models?provider_id=7&model=model-a");
     const pending: Array<(response: Response) => void> = [];
     fetchRequest.mockImplementation((input) =>
@@ -2132,7 +2132,7 @@ describe("admin console smoke test", () => {
   });
 
   it("navigates from an upstream detail to its models without validating the session again and restores the detail on back", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/upstreams?provider_id=7");
     fetchRequest.mockImplementation(async (input) => catalogResponse(input));
     renderWithTheme(<Root />);
@@ -2167,7 +2167,7 @@ describe("admin console smoke test", () => {
   });
 
   it("keeps the old prices address and filters compatible", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/prices?q=model-a&scope=global");
     fetchRequest.mockImplementation(async (input) => catalogResponse(input));
     renderWithTheme(<Root />);
@@ -2188,7 +2188,7 @@ describe("admin console smoke test", () => {
   });
 
   it("retries a connection failure at the original deep link", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/models?provider_id=7");
     fetchRequest.mockResolvedValue(jsonResponse({ error: "offline" }, 503));
     renderWithTheme(<Root />);
@@ -2205,7 +2205,7 @@ describe("admin console smoke test", () => {
   });
 
   it("ignores a pending session refresh after logout", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/models");
     fetchRequest.mockImplementation(async (input) => catalogResponse(input));
     renderWithTheme(<Root />);
@@ -2228,11 +2228,11 @@ describe("admin console smoke test", () => {
     });
     expect(screen.getByRole("button", { name: /enter console/i })).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Primary" })).toBeNull();
-    expect(window.sessionStorage.getItem("little_gate_admin_token")).toBe("");
+    expect(window.sessionStorage.getItem("faro_admin_token")).toBe("");
   });
 
   it("prefills a provider price without editing the inherited global price and refreshes the detail after saving", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/models?provider_id=7&model=model-a");
     let created: Record<string, any> | null = null;
     let priceItems = [modelPrice()];
@@ -2287,7 +2287,7 @@ describe("admin console smoke test", () => {
   });
 
   it("expires an invalid admin session without losing the requested model filters", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({}, "", "/models?provider_id=7");
     let expired = false;
     fetchRequest.mockImplementation(async (input) =>
@@ -2366,7 +2366,7 @@ describe("admin console smoke test", () => {
   });
 
   it("tracks provider query changes during browser back and forward", async () => {
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     window.history.replaceState({ idx: 0, key: "provider-7" }, "", "/models?provider_id=7");
     window.history.pushState({ idx: 1, key: "provider-8" }, "", "/models?provider_id=8");
     fetchRequest.mockImplementation(async (input) => {
@@ -2795,6 +2795,186 @@ describe("admin console smoke test", () => {
     expect(consoleError).not.toHaveBeenCalled();
   });
 
+  it("supports same-provider multi-model chains with default-off cross-model fallback toggle, one-click switching, and wildcard route preview", async () => {
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    let refreshes = 0;
+    fetchRequest.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (
+        init?.method === "PUT" &&
+        url.endsWith("/api/v1/model-route-policies")
+      ) {
+        const parsed = JSON.parse(String(init.body));
+        savedPayloads.push(parsed);
+        return jsonResponse(parsed);
+      }
+      return jsonResponse([]);
+    });
+
+    const providerA = providerWorkspace();
+    const policies = [
+      {
+        model_name: "*",
+        enabled: true,
+        mode: "ordered" as const,
+        sticky: true,
+        failover: true,
+        targets: [{ provider_id: 7, priority: 10, weight: 1 }],
+      },
+      {
+        model_name: "gpt-main",
+        enabled: true,
+        mode: "ordered" as const,
+        sticky: true,
+        failover: true,
+        model_fallback: false,
+        targets: [
+          {
+            provider_id: 7,
+            upstream_model: "gpt-5.4",
+            enabled: true,
+            priority: 10,
+            weight: 1,
+          },
+          {
+            provider_id: 7,
+            upstream_model: "gpt-5.3",
+            enabled: true,
+            priority: 20,
+            weight: 1,
+          },
+        ],
+      },
+      {
+        model_name: "gpt-5*",
+        enabled: true,
+        mode: "ordered" as const,
+        sticky: true,
+        failover: true,
+        targets: [{ provider_id: 7, enabled: true, priority: 10, weight: 1 }],
+      },
+    ];
+
+    renderWithTheme(
+      <ModelAliasesPage
+        settings={{
+          apiBase: "http://127.0.0.1:8080",
+          adminToken: "test-token",
+        }}
+        providers={[providerA]}
+        policies={policies}
+        onRefresh={async () => {
+          refreshes += 1;
+        }}
+      />,
+    );
+
+    // 1. Live route preview matches wildcard rule and shows standby notice on gpt-main.
+    const previewInput = screen.getByLabelText("Route preview");
+    fireEvent.change(previewInput, { target: { value: "gpt-5-preview" } });
+    expect(
+      await screen.findByText("Matched wildcard rule: gpt-5*"),
+    ).toBeTruthy();
+
+    fireEvent.change(previewInput, { target: { value: "gpt-main" } });
+    expect(
+      await screen.findByText("Matched exact rule: gpt-main"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Cross-model auto-fallback is off (standby for manual switching only):",
+      ),
+    ).toBeTruthy();
+
+    // 2. One-click promote standby target gpt-5.3 to #1 directly from the table.
+    const promoteChip = screen.getByRole("button", {
+      name: "Switch to primary: Provider A → gpt-5.3",
+    });
+    fireEvent.click(promoteChip);
+    await waitFor(() => expect(savedPayloads).toHaveLength(1));
+    expect(savedPayloads[0]).toEqual({
+      model_name: "gpt-main",
+      enabled: true,
+      mode: "ordered",
+      sticky: true,
+      failover: true,
+      model_fallback: false,
+      targets: [
+        {
+          provider_id: 7,
+          upstream_model: "gpt-5.3",
+          enabled: true,
+          priority: 10,
+          weight: 1,
+        },
+        {
+          provider_id: 7,
+          upstream_model: "gpt-5.4",
+          enabled: true,
+          priority: 20,
+          weight: 1,
+        },
+      ],
+    });
+    await waitFor(() => expect(refreshes).toBe(1));
+
+    // 3. Creating a same-provider 5.4 -> 5.3 rule with only 1 provider works;
+    //    cross-model auto-fallback defaults to OFF and saves model_fallback: true only when toggled on.
+    fireEvent.click(screen.getAllByRole("button", { name: "Add Rule" })[0]);
+    const drawer = await screen.findByRole("dialog", { name: "Add Rule" });
+    fireEvent.change(
+      within(drawer).getByPlaceholderText("e.g. gpt-5 or a custom alias"),
+      { target: { value: "gpt-chain" } },
+    );
+    const addBackupButton = within(drawer).getByRole("button", {
+      name: "Add Backup Target",
+    });
+    expect((addBackupButton as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(addBackupButton);
+
+    const modelInputs = within(drawer).getAllByLabelText("Upstream Model");
+    expect(modelInputs).toHaveLength(2);
+    fireEvent.change(modelInputs[0], { target: { value: "gpt-5.4" } });
+    fireEvent.change(modelInputs[1], { target: { value: "gpt-5.3" } });
+
+    const fallbackSwitch = within(drawer).getByRole("switch", {
+      name: "Cross-model auto-fallback",
+    }) as HTMLInputElement;
+    expect(fallbackSwitch.checked).toBe(false);
+
+    fireEvent.click(fallbackSwitch);
+    expect(fallbackSwitch.checked).toBe(true);
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(savedPayloads).toHaveLength(2));
+    expect(savedPayloads[1]).toEqual({
+      create_only: true,
+      model_name: "gpt-chain",
+      enabled: true,
+      mode: "ordered",
+      sticky: true,
+      failover: true,
+      model_fallback: true,
+      targets: [
+        {
+          provider_id: 7,
+          upstream_model: "gpt-5.4",
+          enabled: true,
+          priority: 10,
+          weight: 1,
+        },
+        {
+          provider_id: 7,
+          upstream_model: "gpt-5.3",
+          enabled: true,
+          priority: 20,
+          weight: 1,
+        },
+      ],
+    });
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
   it("reveals weighted shares when adding a second target and keeps delete dialog open on error", async () => {
     const providerA = providerWorkspace();
     const providerB: ProviderWorkspace = {
@@ -3196,7 +3376,7 @@ describe("admin console smoke test", () => {
 
   it("keeps the auto-expanded service URL field open while editing after a connection error or empty URL", async () => {
     // Case 1: failed connection (404 -> issue === "apiBase") -> Edit Connection -> type first character
-    window.sessionStorage.setItem("little_gate_admin_token", "test-token");
+    window.sessionStorage.setItem("faro_admin_token", "test-token");
     fetchRequest.mockResolvedValue(jsonResponse({ error: "not found" }, 404));
 
     renderWithTheme(<Root />);
@@ -3215,7 +3395,7 @@ describe("admin console smoke test", () => {
 
     // Case 2: saved empty apiBase -> typing first character keeps the field mounted
     window.sessionStorage.clear();
-    window.localStorage.setItem("little_gate_api_base", "");
+    window.localStorage.setItem("faro_api_base", "");
     renderWithTheme(<Root />);
     const emptyUrlInput = await screen.findByLabelText("Service URL");
     fireEvent.change(emptyUrlInput, { target: { value: "h" } });
@@ -3531,5 +3711,271 @@ describe("admin console smoke test", () => {
     expect(syncUrl).toBe("http://127.0.0.1:8080/api/v1/codex-version/sync");
     expect(syncInit.method).toBe("POST");
     expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("manages multi-API-key batch import, masked previews, usage stats, inline toggle, and key testing", async () => {
+    const messages: string[] = [];
+    const workspace: ProviderWorkspace = {
+      ...providerWorkspace(),
+      provider: {
+        ...providerWorkspace().provider,
+        id: 7,
+        name: "Multi Key Pool",
+        endpoint_count: 1,
+        key_count: 2,
+      },
+      endpoints: [
+        {
+          id: 71,
+          provider_id: 7,
+          name: "Primary",
+          base_url: "https://api.example.test/v1",
+          enabled: true,
+          priority: 10,
+          weight: 1,
+        },
+      ],
+      keys: [
+        {
+          id: 81,
+          provider_id: 7,
+          name: "Key 1",
+          secret_masked: "sk-p••••1111",
+          enabled: true,
+          priority: 10,
+          weight: 1,
+          routing_availability: { available: true, reason: null },
+          usage: {
+            request_success: 12,
+            request_failed: 1,
+            request_count: 13,
+            total_tokens: 4200,
+            last_used_ms: 1_700_000_000_000,
+          },
+        },
+        {
+          id: 82,
+          provider_id: 7,
+          name: "Key 2",
+          secret_masked: "sk-p••••2222",
+          enabled: true,
+          priority: 20,
+          weight: 1,
+          routing_availability: { available: true, reason: null },
+          usage: null,
+        },
+      ],
+    };
+
+    const requests: Array<{ method: string; path: string; body: unknown }> = [];
+    fetchRequest.mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (method !== "GET") {
+        requests.push({ method, path: url.pathname, body });
+      }
+      if (url.pathname === "/api/v1/upstreams/7") {
+        return jsonResponse(workspace);
+      }
+      if (url.pathname === "/api/v1/config") {
+        return jsonResponse({});
+      }
+      if (method === "POST" && url.pathname === "/api/v1/upstreams/7/keys/batch") {
+        return jsonResponse({
+          created_count: 2,
+          skipped_duplicates: 1,
+          skipped_empty: 0,
+          created_ids: [83, 84],
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/v1/keys/81/test") {
+        return jsonResponse({
+          ok: true,
+          status: 200,
+          latency_ms: 145,
+          category: "ok",
+          endpoint_id: 71,
+          endpoint_name: "Primary",
+          model_count: 18,
+          message: null,
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/v1/keys/82/test") {
+        return jsonResponse({
+          ok: false,
+          status: 401,
+          latency_ms: 90,
+          category: "auth",
+          endpoint_id: 71,
+          endpoint_name: "Primary",
+          model_count: null,
+          message: "invalid api key",
+        });
+      }
+      if (method === "PATCH" && url.pathname.startsWith("/api/v1/keys/")) {
+        const keyId = Number(url.pathname.split("/").pop());
+        const target = workspace.keys.find((item) => item.id === keyId);
+        if (target && typeof body?.enabled === "boolean") {
+          target.enabled = body.enabled;
+        }
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+
+    renderWithTheme(
+      <MemoryRouter initialEntries={["/upstreams?provider_id=7"]}>
+        <ProvidersPage
+          settings={{
+            apiBase: "http://127.0.0.1:8080",
+            adminToken: "test-token",
+          }}
+          items={[workspace]}
+          onRefresh={async () => undefined}
+          onMessage={(message) => messages.push(message)}
+          onToggleEnabled={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("sk-p••••1111")).toBeTruthy();
+    expect(screen.getByText("12 ok · 1 failed · 4.2k tok")).toBeTruthy();
+
+    // Test all enabled keys and then one-click disable failed keys.
+    fireEvent.click(screen.getByText("Test All", { selector: "button" }));
+    expect(await screen.findByText(/200 · 145ms · 18 models/)).toBeTruthy();
+    expect(await screen.findByText(/401 · Auth failed/)).toBeTruthy();
+
+    const disableFailed = await screen.findByText("Disable Failed Keys (1)", {
+      selector: "button",
+    });
+    fireEvent.click(disableFailed);
+    await waitFor(() =>
+      expect(
+        requests.some(
+          (req) =>
+            req.method === "PATCH" &&
+            req.path === "/api/v1/keys/82" &&
+            (req.body as { enabled?: boolean })?.enabled === false,
+        ),
+      ).toBe(true),
+    );
+
+    // Inline toggle Key 1 directly on the row.
+    const toggleKey1 = screen.getByRole("switch", { name: "Enable key Key 1" });
+    fireEvent.click(toggleKey1);
+    await waitFor(() =>
+      expect(
+        requests.some(
+          (req) =>
+            req.method === "PATCH" &&
+            req.path === "/api/v1/keys/81" &&
+            (req.body as { enabled?: boolean })?.enabled === false,
+        ),
+      ).toBe(true),
+    );
+
+    // Batch import multiple keys (named + raw).
+    fireEvent.click(screen.getByText("Batch Import", { selector: "button" }));
+    const textarea = screen.getByLabelText("Paste API Keys");
+    fireEvent.change(textarea, {
+      target: {
+        value: "Main: sk-proj-aaaaaaaaaa\nsk-proj-bbbbbbbbbb\nsk-proj-bbbbbbbbbb",
+      },
+    });
+    expect(
+      screen.getByText("Parsed 2 keys (1 duplicates removed)"),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByText("Import 2 Keys", { selector: "button" }));
+
+    await waitFor(() =>
+      expect(
+        requests.some(
+          (req) =>
+            req.method === "POST" &&
+            req.path === "/api/v1/upstreams/7/keys/batch",
+        ),
+      ).toBe(true),
+    );
+    const batchReq = requests.find(
+      (req) => req.path === "/api/v1/upstreams/7/keys/batch",
+    );
+    expect(batchReq?.body).toEqual({
+      items: [
+        { name: "Main", secret: "sk-proj-aaaaaaaaaa", enabled: true },
+        { secret: "sk-proj-bbbbbbbbbb", enabled: true },
+      ],
+      name_prefix: "Key",
+      skip_duplicates: true,
+    });
+    await waitFor(() =>
+      expect(messages).toContain("Imported 2 keys (2 duplicates skipped)."),
+    );
+  });
+
+  it("supports round-robin mode in default route drawer", async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    const providerA = providerWorkspace();
+    const providerB: ProviderWorkspace = {
+      ...providerWorkspace(),
+      provider: { ...providerWorkspace().provider, id: 8, name: "Provider B" },
+    };
+    fetchRequest.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (
+        init?.method === "PUT" &&
+        url.endsWith("/api/v1/model-route-policies")
+      ) {
+        savedPayload = JSON.parse(String(init.body));
+        return jsonResponse(savedPayload);
+      }
+      return jsonResponse([]);
+    });
+
+    renderWithTheme(
+      <ModelAliasesPage
+        settings={{
+          apiBase: "http://127.0.0.1:8080",
+          adminToken: "test-token",
+        }}
+        providers={[providerA, providerB]}
+        policies={[
+          {
+            model_name: "*",
+            enabled: true,
+            mode: "ordered",
+            sticky: true,
+            failover: true,
+            targets: [
+              { provider_id: 7, priority: 10, weight: 1 },
+              { provider_id: 8, priority: 20, weight: 1 },
+            ],
+          },
+        ]}
+        onRefresh={async () => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit Default Route" }));
+    const drawer = await screen.findByRole("dialog", { name: "Default route" });
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: "Round-robin (balanced)" }),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(savedPayload).toEqual({
+        model_name: "*",
+        enabled: true,
+        mode: "round_robin",
+        sticky: true,
+        failover: true,
+        targets: [
+          { provider_id: 7, enabled: true, priority: 100, weight: 1 },
+          { provider_id: 8, enabled: true, priority: 100, weight: 1 },
+        ],
+      }),
+    );
   });
 });

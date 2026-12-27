@@ -16,7 +16,7 @@ createRoot(document.getElementById("root")!).render(
     <ThemeProvider
       theme={theme}
       defaultMode="system"
-      modeStorageKey="little-gate-color-mode"
+      modeStorageKey="faro-color-mode"
     >
       <CssBaseline />
       <App />

@@ -112,7 +112,7 @@ describe("OverviewPage helpers and edge states", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
-    window.localStorage.setItem("little_gate_locale", "en");
+    window.localStorage.setItem("faro_locale", "en");
     initializeI18n();
     fetchRequest.mockReset();
     consoleError.mockReset();
