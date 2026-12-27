@@ -189,9 +189,8 @@ impl CodexOAuthRoutingAccount {
             return true;
         }
         // Allow a probe once the snapshot outlives the block cap.
-        !self
-            .quota_checked_at_ms
-            .is_some_and(|checked_at| now_ms.saturating_sub(checked_at) < block_cap_ms.max(1_000))
+        self.quota_checked_at_ms
+            .is_none_or(|checked_at| now_ms.saturating_sub(checked_at) >= block_cap_ms.max(1_000))
     }
 
     pub fn remaining_quota_score(&self) -> u32 {
