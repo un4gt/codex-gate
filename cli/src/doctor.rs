@@ -1,7 +1,10 @@
 use std::process::Command;
 
+use comfy_table::{ColumnConstraint, ContentArrangement, Table, presets::ASCII_MARKDOWN};
+use terminal_size::{Width, terminal_size_of};
+
 use crate::adapters::all_adapters;
-use crate::client::FaroClient;
+use crate::client::{BootstrapModel, FaroClient};
 use crate::config::{mask_secret, resolve_auth};
 use crate::error::CliResult;
 use crate::runner::find_executable_optional;
@@ -42,17 +45,49 @@ pub fn run_models(
         return Ok(());
     }
 
-    println!("{:<36}  {:<36}  TYPE", "MODEL", "PROTOCOLS");
+    let width = terminal_size_of(std::io::stdout()).map(|(Width(width), _)| width);
+    println!("{}", model_table(&models, width));
+    Ok(())
+}
+
+fn model_table(models: &[BootstrapModel], terminal_width: Option<u16>) -> Table {
+    let mut table = Table::new();
+    table
+        .load_preset(ASCII_MARKDOWN)
+        .set_header(["MODEL", "PROTOCOLS", "TYPE"]);
+
+    let mut protocol_width = "PROTOCOLS".len();
     for model in models {
-        let protos = model.protocols.join(", ");
+        let protocols = model.protocols.join(" | ");
+        // Wrapping at a pipe leaves its surrounding spaces in the segments.
+        for segment in protocols.split('|') {
+            protocol_width = protocol_width.max(segment.len());
+        }
         let kind = if model.is_route_rule {
             "rule"
         } else {
             "upstream"
         };
-        println!("{:<36}  {:<36}  {}", model.id, protos, kind);
+        table.add_row([model.id.as_str(), protocols.as_str(), kind]);
     }
-    Ok(())
+
+    if let Some(width) = terminal_width {
+        if let Some(column) = table.column_mut(1) {
+            column.set_delimiter('|');
+        }
+        table
+            .set_width(width)
+            .set_content_arrangement(ContentArrangement::Dynamic);
+        // Keep IDs copyable when a single protocol fits beside them.
+        const PIPES_AND_PADDING: usize = 4 + 3 * 2;
+        let widths = table.column_max_content_widths();
+        let required =
+            usize::from(widths[0]) + protocol_width + usize::from(widths[2]) + PIPES_AND_PADDING;
+        if required <= usize::from(width) {
+            table.set_constraints([ColumnConstraint::ContentWidth]);
+        }
+    }
+    table
 }
 
 pub fn run_doctor(profile: Option<&str>, gateway: Option<&str>) -> CliResult<()> {
@@ -159,4 +194,50 @@ pub fn probe_version(program: &std::path::Path) -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())?;
     Some(line.chars().take(64).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_table_aligns_long_ids_and_wraps_protocols_first() {
+        let models = [
+            BootstrapModel {
+                id: "codex-auto-review".into(),
+                protocols: vec!["responses".into()],
+                is_route_rule: false,
+            },
+            BootstrapModel {
+                id: "deepseek-ai/DeepSeek-V4.1-Flash-1017[1m]".into(),
+                protocols: vec![
+                    "chat_completions".into(),
+                    "responses".into(),
+                    "messages".into(),
+                ],
+                is_route_rule: true,
+            },
+        ];
+        let full = model_table(&models, None).to_string();
+        assert!(full.contains("| chat_completions | responses | messages | rule"));
+        assert_eq!(full.lines().count(), 4);
+
+        let narrow = model_table(&models, Some(80)).to_string();
+        assert!(narrow.contains(&models[1].id));
+        assert!(narrow.contains("responses | messages"));
+        assert!(!narrow.contains("chat_completions |"));
+        assert!(narrow.lines().all(|line| line.len() <= 80));
+
+        for output in [full, narrow] {
+            let header = output.lines().next().unwrap();
+            assert_eq!(header.matches('|').count(), 4);
+            for (column, _) in header.match_indices('|') {
+                assert!(
+                    output
+                        .lines()
+                        .all(|line| line.as_bytes().get(column) == Some(&b'|'))
+                );
+            }
+        }
+    }
 }

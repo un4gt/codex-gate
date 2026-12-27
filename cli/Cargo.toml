@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+comfy-table = { version = "7.2", default-features = false }
 ctrlc = "3"
 dirs = "6"
 getrandom = "0.3"
@@ -25,6 +26,7 @@ open = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+terminal_size = "0.4"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 ureq = { version = "3", features = ["json"] }
 url = "2"
