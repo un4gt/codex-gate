@@ -36,6 +36,16 @@ priority = 30
 stages = ["pre-push"]
 
 [[repos.hooks]]
+id = "cli-test"
+name = "cli test"
+entry = "cargo test --manifest-path cli/Cargo.toml --locked"
+language = "system"
+pass_filenames = false
+always_run = true
+priority = 35
+stages = ["pre-push"]
+
+[[repos.hooks]]
 id = "docker-compose-up-check"
 name = "docker compose up check"
 entry = "bash scripts/prek-compose-up-check.sh"

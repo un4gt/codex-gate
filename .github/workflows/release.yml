@@ -98,8 +98,8 @@ jobs:
 
       - name: Build Backend
         env:
-          LITTLE_GATE_VERSION: ${{ github.ref_name }}
-          LITTLE_GATE_COMMIT: ${{ github.sha }}
+          FARO_VERSION: ${{ github.ref_name }}
+          FARO_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --manifest-path backend/Cargo.toml
 
       - name: Prepare Package Name
@@ -107,7 +107,7 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_REF_NAME:-manual}"
-          package_name="little-gate-${version}-${{ matrix.target }}"
+          package_name="faro-server-${version}-${{ matrix.target }}"
           echo "name=${package_name}" >> "${GITHUB_OUTPUT}"
 
       - name: Assemble Package
@@ -116,7 +116,7 @@ jobs:
           set -euo pipefail
           package="dist/${{ steps.package.outputs.name }}"
           mkdir -p "${package}/static"
-          cp "backend/target/release/backend${{ matrix.exe_suffix }}" "${package}/little-gate${{ matrix.exe_suffix }}"
+          cp "backend/target/release/backend${{ matrix.exe_suffix }}" "${package}/faro-server${{ matrix.exe_suffix }}"
           cp -R frontend/dist/* "${package}/static/"
           cp deploy/binary.env.example "${package}/.env.example"
           cp docs/binary-deployment.md "${package}/README.binary.md"
@@ -125,11 +125,11 @@ jobs:
           cp backend/assets/codex/{LICENSE,NOTICE,README.md} "${package}/licenses/openai-codex/"
 
           if [[ "${{ matrix.target }}" == linux-* ]]; then
-            cp deploy/linux/run-little-gate.sh "${package}/run-little-gate.sh"
-            cp deploy/systemd/little-gate.service "${package}/little-gate.service"
-            chmod +x "${package}/little-gate" "${package}/run-little-gate.sh"
+            cp deploy/linux/run-faro.sh "${package}/run-faro.sh"
+            cp deploy/systemd/faro.service "${package}/faro.service"
+            chmod +x "${package}/faro-server" "${package}/run-faro.sh"
           else
-            cp deploy/windows/run-little-gate.ps1 "${package}/run-little-gate.ps1"
+            cp deploy/windows/run-faro.ps1 "${package}/run-faro.ps1"
           fi
 
       - name: Archive Linux Package
@@ -191,7 +191,7 @@ jobs:
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
           labels: |
             org.opencontainers.image.title=${{ github.event.repository.name }}
-            org.opencontainers.image.description=Codex Gate container image
+            org.opencontainers.image.description=Faro AI Gateway container image
             org.opencontainers.image.url=https://github.com/${{ github.repository }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ github.ref_name }}
@@ -225,8 +225,16 @@ jobs:
       - name: Download Binary Packages
         uses: actions/download-artifact@v8
         with:
-          pattern: little-gate-*
-          path: dist
+          pattern: faro-server-*
+          merge-multiple: true
+          path: dist/release-assets
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/release-assets
+          sha256sum faro-server-*.tar.gz faro-server-*.zip > SHA256SUMS
 
       - name: Publish Release Assets
         shell: bash
@@ -235,7 +243,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(dist/*/*)
+          assets=(dist/release-assets/*)
           if [[ ${#assets[@]} -eq 0 ]]; then
             echo "no release assets found" >&2
             exit 1
@@ -252,5 +260,5 @@ jobs:
               "${flags[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "${GITHUB_REF_NAME}" \
-              --notes "Linux and Windows binary packages for ${GITHUB_REF_NAME}."
+              --notes "Faro server binary packages (with SHA256SUMS) for ${GITHUB_REF_NAME}."
           fi

@@ -42,7 +42,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             backend/target
-          key: ${{ runner.os }}-cargo-quality-${{ hashFiles('backend/Cargo.lock') }}
+            cli/target
+          key: ${{ runner.os }}-cargo-quality-${{ hashFiles('backend/Cargo.lock', 'cli/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-quality-
             ${{ runner.os }}-cargo-
@@ -66,3 +67,51 @@ jobs:
           path: frontend/dist
           if-no-files-found: error
           retention-days: 1
+
+  cli-contracts:
+    name: CLI Spy Contracts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Check Out
+        uses: actions/checkout@v7
+
+      - name: Set Up Rust
+        run: rustup default stable
+
+      - name: Set Up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            backend/target
+            cli/target
+          key: ${{ runner.os }}-cargo-cli-contracts-${{ hashFiles('backend/Cargo.lock', 'cli/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-cli-contracts-
+            ${{ runner.os }}-cargo-
+
+      - name: Build Backend & CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path backend/Cargo.toml --locked
+          cargo build --manifest-path cli/Cargo.toml --locked
+
+      - name: Run CLI Auth, E2E & Spy Contract Suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/run_cli_auth_regression.py
+          python scripts/run_faro_cli_regression.py
+          python scripts/test_faro_cli_contracts.py
