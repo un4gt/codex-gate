@@ -1841,6 +1841,7 @@ impl CodexOAuthManager {
                     ));
                 } else {
                     state.caches.upstream.invalidate();
+                    crate::price_sync::reconcile_inventory_prices(&state).await;
                 }
             }
             Err(error) => warnings.push(format!("models: {}", error.message)),

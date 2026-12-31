@@ -3512,6 +3512,7 @@ describe("admin console smoke test", () => {
         updated_at_ms: 1,
       },
     ];
+    const priceItems: ReturnType<typeof modelPrice>[] = [];
     fetchRequest.mockImplementation(async (input, init) => {
       const url = String(input);
       if (
@@ -3534,10 +3535,19 @@ describe("admin console smoke test", () => {
           created_at_ms: 2,
           updated_at_ms: 2,
         });
+        priceItems.push({
+          ...modelPrice(),
+          id: 99,
+          provider_id: null,
+          model_name: "gpt-6.3-astra",
+          source: "cloud",
+        });
         return jsonResponse(inventoryItems);
       }
       if (url.endsWith("/api/v1/provider-models"))
         return jsonResponse([...inventoryItems]);
+      if (url.endsWith("/api/v1/prices"))
+        return jsonResponse([...priceItems]);
       return jsonResponse([]);
     });
 
@@ -3567,6 +3577,10 @@ describe("admin console smoke test", () => {
       expect(addedPayload).toEqual({ models: ["gpt-6.3-astra"] }),
     );
     expect(await screen.findByText("gpt-6.3-astra")).toBeTruthy();
+    const addedRow = screen.getByText("gpt-6.3-astra").closest("tr");
+    expect(addedRow).toBeTruthy();
+    expect(within(addedRow!).getByText("$5")).toBeTruthy();
+    expect(within(addedRow!).getByText("$30")).toBeTruthy();
     expect(messages).toContain("Added 1 model(s) to Provider A.");
     expect(consoleError).not.toHaveBeenCalled();
   });

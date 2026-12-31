@@ -1007,6 +1007,7 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
         state.caches.upstream.invalidate();
+        crate::price_sync::reconcile_inventory_prices(&state).await;
         return match state.db.list_provider_models_by_provider(provider_id).await {
             Ok(items) => http::json(StatusCode::OK, &items),
             Err(error) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
@@ -1047,6 +1048,7 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
     }
 
     state.caches.upstream.invalidate();
+    crate::price_sync::reconcile_inventory_prices(&state).await;
 
     match state.db.list_provider_models_by_provider(provider_id).await {
         Ok(items) => http::json(StatusCode::OK, &items),
@@ -1096,6 +1098,7 @@ async fn add_provider_models(req: Request<Incoming>, state: SharedState) -> Http
     }
 
     state.caches.upstream.invalidate();
+    crate::price_sync::reconcile_inventory_prices(&state).await;
     match state.db.list_provider_models_by_provider(provider_id).await {
         Ok(items) => http::json(StatusCode::OK, &items),
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1173,6 +1176,9 @@ async fn patch_provider_model(req: Request<Incoming>, state: SharedState) -> Htt
     }
 
     state.caches.upstream.invalidate();
+    if updated_alias {
+        crate::price_sync::reconcile_inventory_prices(&state).await;
+    }
     http::json(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
 
@@ -1267,6 +1273,7 @@ async fn sync_key_models(req: Request<Incoming>, state: SharedState) -> HttpResp
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
         state.caches.upstream.invalidate();
+        crate::price_sync::reconcile_inventory_prices(&state).await;
         return match state
             .db
             .list_upstream_key_models_by_key(upstream_key_id)
@@ -1315,6 +1322,7 @@ async fn sync_key_models(req: Request<Incoming>, state: SharedState) -> HttpResp
         return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     state.caches.upstream.invalidate();
+    crate::price_sync::reconcile_inventory_prices(&state).await;
 
     match state
         .db
@@ -1380,6 +1388,7 @@ async fn add_key_models(req: Request<Incoming>, state: SharedState) -> HttpRespo
     }
 
     state.caches.upstream.invalidate();
+    crate::price_sync::reconcile_inventory_prices(&state).await;
     match state
         .db
         .list_upstream_key_models_by_key(upstream_key_id)
@@ -1501,6 +1510,7 @@ async fn create_model_alias(req: Request<Incoming>, state: SharedState) -> HttpR
             }
             state.caches.upstream.invalidate();
             state.affinity.clear();
+            crate::price_sync::reconcile_inventory_prices(&state).await;
             http::json(StatusCode::OK, &serde_json::json!({ "id": id }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1559,6 +1569,7 @@ async fn patch_model_alias(req: Request<Incoming>, state: SharedState) -> HttpRe
             }
             state.caches.upstream.invalidate();
             state.affinity.clear();
+            crate::price_sync::reconcile_inventory_prices(&state).await;
             http::json(StatusCode::OK, &serde_json::json!({ "ok": true }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1657,6 +1668,7 @@ async fn create_model_alias_target(req: Request<Incoming>, state: SharedState) -
             }
             state.caches.upstream.invalidate();
             state.affinity.clear();
+            crate::price_sync::reconcile_inventory_prices(&state).await;
             http::json(StatusCode::OK, &serde_json::json!({ "id": id }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1725,6 +1737,7 @@ async fn patch_model_alias_target(req: Request<Incoming>, state: SharedState) ->
             }
             state.caches.upstream.invalidate();
             state.affinity.clear();
+            crate::price_sync::reconcile_inventory_prices(&state).await;
             http::json(StatusCode::OK, &serde_json::json!({ "ok": true }))
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

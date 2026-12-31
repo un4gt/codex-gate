@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     str::FromStr,
     time::Duration,
 };
@@ -444,6 +444,654 @@ fn finalize(
     }
     Ok((version, out, failed))
 }
+
+const KNOWN_VENDOR_HYPHEN_PREFIXES: &[&str] = &[
+    "",
+    "amazon-",
+    "anthropic-",
+    "openai-",
+    "google-",
+    "meta-",
+    "mistral-",
+    "cloudflare-",
+    "deepseek-",
+    "qwen-",
+    "moonshot-",
+    "minimax-",
+    "zai-",
+];
+
+pub fn is_synthesized_catalog_model(model: &CatalogModel) -> bool {
+    model.metadata.get("matched_from").is_some()
+}
+
+fn push_unique_index(bucket: &mut Vec<usize>, index: usize) {
+    if !bucket.contains(&index) {
+        bucket.push(index);
+    }
+}
+
+fn strip_context_bracket_suffix(lower: &str) -> &str {
+    let Some(without_close) = lower.strip_suffix(']') else {
+        return lower;
+    };
+    let Some((prefix, bracket_inner)) = without_close.rsplit_once('[') else {
+        return lower;
+    };
+    if prefix.is_empty() {
+        return lower;
+    }
+    let Some(digits) = bracket_inner
+        .strip_suffix('k')
+        .or_else(|| bracket_inner.strip_suffix('m'))
+    else {
+        return lower;
+    };
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        prefix
+    } else {
+        lower
+    }
+}
+
+fn is_free_tier_model_name(lower: &str) -> bool {
+    lower.ends_with(":free")
+        || lower.ends_with("-free")
+        || lower.contains(":free-")
+        || lower.ends_with("/free")
+}
+
+fn strip_bedrock_revision(lower: &str) -> &str {
+    let Some((before_colon, rev_digits)) = lower.rsplit_once(':') else {
+        return lower;
+    };
+    if rev_digits.is_empty() || !rev_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return lower;
+    }
+    let Some((stem, ver_digits)) = before_colon.rsplit_once("-v") else {
+        return lower;
+    };
+    if !stem.is_empty() && !ver_digits.is_empty() && ver_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        stem
+    } else {
+        lower
+    }
+}
+
+fn strip_vendor_dot_prefixes(leaf: &str) -> Vec<&str> {
+    let mut out = vec![leaf];
+    let mut cur = leaf;
+    while let Some((head, tail)) = cur.split_once('.') {
+        let valid_head = !head.is_empty()
+            && head.as_bytes()[0].is_ascii_alphabetic()
+            && (head
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_')
+                || head == "ai21");
+        let valid_tail = !tail.is_empty() && tail.as_bytes()[0].is_ascii_alphabetic();
+        if valid_head && valid_tail {
+            out.push(tail);
+            cur = tail;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn strip_runtime_mode_tag(leaf: &str) -> &str {
+    let Some((stem, tag)) = leaf.rsplit_once(':') else {
+        return leaf;
+    };
+    if !stem.is_empty()
+        && matches!(
+            tag,
+            "latest" | "cloud" | "online" | "exacto" | "nitro" | "extended" | "thinking"
+        )
+    {
+        stem
+    } else {
+        leaf
+    }
+}
+
+fn normalize_compact_key(input: &str) -> String {
+    let s = strip_bedrock_revision(input);
+    let bytes = s.as_bytes();
+    let mut step = String::with_capacity(bytes.len());
+    for i in 0..bytes.len() {
+        let ch = bytes[i];
+        if ch == b':'
+            || ch == b'@'
+            || (ch == b'.'
+                && i > 0
+                && i + 1 < bytes.len()
+                && bytes[i - 1].is_ascii_digit()
+                && bytes[i + 1].is_ascii_digit())
+        {
+            step.push('-');
+        } else {
+            step.push(char::from(ch));
+        }
+    }
+    let step_bytes = step.as_bytes();
+    let alpha_len = step_bytes
+        .iter()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if alpha_len > 0
+        && step_bytes.get(alpha_len) == Some(&b'-')
+        && step_bytes
+            .get(alpha_len + 1)
+            .is_some_and(u8::is_ascii_digit)
+    {
+        let mut collapsed = String::with_capacity(step.len() - 1);
+        collapsed.push_str(&step[..alpha_len]);
+        collapsed.push_str(&step[alpha_len + 1..]);
+        collapsed
+    } else {
+        step
+    }
+}
+
+fn is_valid_date_token(token: &str) -> bool {
+    match token.len() {
+        4 if token.bytes().all(|b| b.is_ascii_digit()) => {
+            let mm = token[..2].parse::<u32>().unwrap_or(0);
+            let dd = token[2..].parse::<u32>().unwrap_or(0);
+            (1..=12).contains(&mm) && (1..=31).contains(&dd)
+        }
+        6 if token.bytes().all(|b| b.is_ascii_digit()) => {
+            let yyyy = token[..4].parse::<u32>().unwrap_or(0);
+            let mm = token[4..].parse::<u32>().unwrap_or(0);
+            (2020..=2039).contains(&yyyy) && (1..=12).contains(&mm)
+        }
+        8 if token.bytes().all(|b| b.is_ascii_digit()) => {
+            let yyyy = token[..4].parse::<u32>().unwrap_or(0);
+            let mm = token[4..6].parse::<u32>().unwrap_or(0);
+            let dd = token[6..].parse::<u32>().unwrap_or(0);
+            (2020..=2039).contains(&yyyy) && (1..=12).contains(&mm) && (1..=31).contains(&dd)
+        }
+        10 => {
+            let bytes = token.as_bytes();
+            if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+                return false;
+            }
+            let yyyy = token[..4].parse::<u32>().unwrap_or(0);
+            let mm = token[5..7].parse::<u32>().unwrap_or(0);
+            let dd = token[8..10].parse::<u32>().unwrap_or(0);
+            (2020..=2039).contains(&yyyy) && (1..=12).contains(&mm) && (1..=31).contains(&dd)
+        }
+        _ => false,
+    }
+}
+
+fn strip_validated_date_suffix(input: &str) -> Option<&str> {
+    for len in [10_usize, 8, 6, 4] {
+        if input.len() > len + 1 {
+            let split_at = input.len() - len;
+            let sep = input.as_bytes()[split_at - 1];
+            if matches!(sep, b'-' | b':' | b'@') && is_valid_date_token(&input[split_at..]) {
+                return Some(&input[..split_at - 1]);
+            }
+        }
+    }
+    None
+}
+
+fn is_number_b_token(token: &str) -> bool {
+    let Some(num) = token.strip_suffix('b') else {
+        return false;
+    };
+    if num.is_empty() {
+        return false;
+    }
+    let mut dots = 0_usize;
+    let mut digits = 0_usize;
+    for b in num.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+        } else {
+            return false;
+        }
+    }
+    digits > 0 && dots <= 1 && !num.starts_with('.') && !num.ends_with('.')
+}
+
+fn is_param_size_tag(tag: &str) -> bool {
+    if let Some((total, active)) = tag.split_once("-a") {
+        is_number_b_token(total) && is_number_b_token(active)
+    } else {
+        is_number_b_token(tag)
+    }
+}
+
+fn starts_with_param_size(remainder: &str) -> bool {
+    let token = remainder.split(['-', ':']).next().unwrap_or_default();
+    is_number_b_token(token)
+}
+
+fn is_pure_numeric_version(token: &str) -> bool {
+    let clean = token.strip_prefix('v').unwrap_or(token);
+    !clean.is_empty()
+        && clean
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn first_party_makers(leaf: &str) -> &'static [&'static str] {
+    if leaf.starts_with("gpt-")
+        || leaf.starts_with("chatgpt-")
+        || leaf == "o1"
+        || leaf.starts_with("o1-")
+        || leaf == "o3"
+        || leaf.starts_with("o3-")
+        || leaf == "o4"
+        || leaf.starts_with("o4-")
+    {
+        &["openai"]
+    } else if leaf.starts_with("claude") {
+        &["anthropic", "anthropic_google_cloud"]
+    } else if leaf.starts_with("gemini") || leaf.starts_with("gemma") {
+        &["gemini", "vertex_ai-language-models"]
+    } else if leaf.starts_with("deepseek") {
+        &["deepseek"]
+    } else if leaf.starts_with("qwen") || leaf.starts_with("qwq") || leaf.starts_with("qvq") {
+        &["dashscope", "qwencloud", "qwen_ai_platform"]
+    } else if leaf.starts_with("glm") || leaf.starts_with("chatglm") {
+        &["zai"]
+    } else if leaf.starts_with("kimi") || leaf.starts_with("moonshot") {
+        &["moonshot"]
+    } else if leaf.starts_with("minimax") {
+        &["minimax"]
+    } else if leaf.starts_with("grok") {
+        &["xai"]
+    } else if leaf.starts_with("mistral")
+        || leaf.starts_with("mixtral")
+        || leaf.starts_with("codestral")
+        || leaf.starts_with("pixtral")
+        || leaf.starts_with("ministral")
+    {
+        &["mistral"]
+    } else if leaf.starts_with("doubao") {
+        &["volcengine"]
+    } else if leaf.starts_with("clef") {
+        &["cloudflare"]
+    } else if leaf.starts_with("ergo") || leaf.starts_with("nova") {
+        &["bedrock", "bedrock_converse"]
+    } else {
+        &[]
+    }
+}
+
+struct IndexedCatalogEntry<'a> {
+    model: &'a CatalogModel,
+    card: PriceCard,
+    leaf_lower: String,
+}
+
+pub struct CatalogMatcher<'a> {
+    entries: Vec<IndexedCatalogEntry<'a>>,
+    exact_lower: HashMap<String, Vec<usize>>,
+    tail_lower: HashMap<String, Vec<usize>>,
+    compact_map: HashMap<String, Vec<usize>>,
+}
+
+type EntryRankKey<'a> = (bool, bool, usize, usize, &'a str);
+type QuoteGroupScore<'a> = (
+    usize,
+    bool,
+    bool,
+    std::cmp::Reverse<EntryRankKey<'a>>,
+    usize,
+);
+
+impl<'a> CatalogMatcher<'a> {
+    pub fn new(models: &'a [CatalogModel]) -> Self {
+        let mut entries = Vec::new();
+        let mut exact_lower: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut tail_lower: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut compact_map: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for model in models {
+            if is_synthesized_catalog_model(model) {
+                continue;
+            }
+            let Some(card) = model
+                .price_data
+                .as_ref()
+                .and_then(|value| PriceCard::from_json(value).ok())
+            else {
+                continue;
+            };
+            let lower = model.model_name.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            let leaf_raw = lower.rsplit('/').next().unwrap_or(lower.as_str());
+            let stripped_dots = strip_vendor_dot_prefixes(leaf_raw);
+            let leaf_lower = stripped_dots
+                .last()
+                .copied()
+                .unwrap_or(leaf_raw)
+                .to_string();
+
+            let idx = entries.len();
+            entries.push(IndexedCatalogEntry {
+                model,
+                card,
+                leaf_lower,
+            });
+
+            push_unique_index(exact_lower.entry(lower.clone()).or_default(), idx);
+
+            let mut rest = lower.as_str();
+            loop {
+                push_unique_index(tail_lower.entry(rest.to_string()).or_default(), idx);
+                let Some((_, next)) = rest.split_once('/') else {
+                    break;
+                };
+                rest = next;
+            }
+
+            for sv in stripped_dots {
+                push_unique_index(tail_lower.entry(sv.to_string()).or_default(), idx);
+                let br = strip_bedrock_revision(sv);
+                if br != sv {
+                    push_unique_index(tail_lower.entry(br.to_string()).or_default(), idx);
+                }
+                push_unique_index(
+                    compact_map.entry(normalize_compact_key(sv)).or_default(),
+                    idx,
+                );
+            }
+        }
+
+        Self {
+            entries,
+            exact_lower,
+            tail_lower,
+            compact_map,
+        }
+    }
+
+    fn entry_rank_key(&self, idx: usize) -> EntryRankKey<'_> {
+        let entry = &self.entries[idx];
+        let has_cache =
+            entry.card.base.cache_read.is_some() || entry.card.base.cache_write.is_some();
+        let has_tiers = !entry.card.tiers.is_empty();
+        let slash_count = entry
+            .model
+            .model_name
+            .bytes()
+            .filter(|&b| b == b'/')
+            .count();
+        (
+            !has_cache,
+            !has_tiers,
+            slash_count,
+            entry.model.model_name.len(),
+            entry.model.model_name.as_str(),
+        )
+    }
+
+    fn select_best_quote(
+        &self,
+        candidates: &[usize],
+        allow_zero_only: bool,
+    ) -> Option<&'a CatalogModel> {
+        let mut pool = Vec::with_capacity(candidates.len());
+        for &idx in candidates {
+            push_unique_index(&mut pool, idx);
+        }
+        if pool.is_empty() {
+            return None;
+        }
+
+        if !allow_zero_only {
+            let has_positive = pool.iter().any(|&idx| {
+                let base = &self.entries[idx].card.base;
+                base.input.is_some_and(|d| d > Decimal::ZERO)
+                    || base.output.is_some_and(|d| d > Decimal::ZERO)
+            });
+            if has_positive {
+                pool.retain(|&idx| {
+                    let base = &self.entries[idx].card.base;
+                    base.input.is_some_and(|d| d > Decimal::ZERO)
+                        || base.output.is_some_and(|d| d > Decimal::ZERO)
+                });
+            }
+        }
+
+        let makers = first_party_makers(&self.entries[pool[0]].leaf_lower);
+        if !makers.is_empty()
+            && pool
+                .iter()
+                .any(|&idx| makers.contains(&self.entries[idx].model.quote_provider.as_str()))
+        {
+            pool.retain(|&idx| makers.contains(&self.entries[idx].model.quote_provider.as_str()));
+        }
+
+        let bare: Vec<usize> = pool
+            .iter()
+            .copied()
+            .filter(|&idx| !self.entries[idx].model.model_name.contains('/'))
+            .collect();
+        if bare.len() == 1 {
+            return Some(self.entries[bare[0]].model);
+        }
+
+        let mut groups: BTreeMap<(Option<Decimal>, Option<Decimal>), Vec<usize>> = BTreeMap::new();
+        for idx in pool {
+            let base = &self.entries[idx].card.base;
+            let key = (
+                base.input.map(|d| d.normalize()),
+                base.output.map(|d| d.normalize()),
+            );
+            groups.entry(key).or_default().push(idx);
+        }
+
+        let mut best_rep: Option<QuoteGroupScore<'_>> = None;
+
+        for indices in groups.into_values() {
+            let Some(&rep_idx) = indices.iter().min_by_key(|&&idx| self.entry_rank_key(idx)) else {
+                continue;
+            };
+            let has_bare = indices
+                .iter()
+                .any(|&idx| !self.entries[idx].model.model_name.contains('/'));
+            let has_cache = indices.iter().any(|&idx| {
+                let base = &self.entries[idx].card.base;
+                base.cache_read.is_some() || base.cache_write.is_some()
+            });
+            let score = (
+                indices.len(),
+                has_bare,
+                has_cache,
+                std::cmp::Reverse(self.entry_rank_key(rep_idx)),
+                rep_idx,
+            );
+            if best_rep.as_ref().is_none_or(|current| score > *current) {
+                best_rep = Some(score);
+            }
+        }
+
+        best_rep.map(|(_, _, _, _, idx)| self.entries[idx].model)
+    }
+
+    pub fn resolve(&self, raw_model: &str) -> Option<&'a CatalogModel> {
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if is_free_tier_model_name(&lower) {
+            let mut free_cands = Vec::new();
+            if let Some(exact) = self.exact_lower.get(&lower) {
+                free_cands.extend_from_slice(exact);
+            }
+            if let Some(tail) = self.tail_lower.get(&lower) {
+                free_cands.extend_from_slice(tail);
+            }
+            return self.select_best_quote(&free_cands, true);
+        }
+
+        let ml = strip_context_bracket_suffix(&lower);
+        if let Some(exact) = self.exact_lower.get(ml) {
+            return self.select_best_quote(exact, false);
+        }
+
+        let leaf = ml.rsplit('/').next().unwrap_or(ml);
+        let stripped_leaves = strip_vendor_dot_prefixes(leaf);
+        let clean_leaf = stripped_leaves.last().copied().unwrap_or(leaf);
+
+        let mut tail_cands = Vec::new();
+        if let Some(rows) = self.tail_lower.get(ml) {
+            tail_cands.extend_from_slice(rows);
+        }
+        for sv in &stripped_leaves {
+            if let Some(rows) = self.tail_lower.get(*sv) {
+                tail_cands.extend_from_slice(rows);
+            }
+        }
+        if !tail_cands.is_empty() {
+            let makers = first_party_makers(clean_leaf);
+            if !makers.is_empty()
+                && !tail_cands
+                    .iter()
+                    .any(|&idx| makers.contains(&self.entries[idx].model.quote_provider.as_str()))
+                && let Some(compact_rows) = self.compact_map.get(&normalize_compact_key(clean_leaf))
+            {
+                for &idx in compact_rows {
+                    if makers.contains(&self.entries[idx].model.quote_provider.as_str()) {
+                        push_unique_index(&mut tail_cands, idx);
+                    }
+                }
+            }
+            return self.select_best_quote(&tail_cands, false);
+        }
+
+        let base_leaf = strip_runtime_mode_tag(clean_leaf);
+        if base_leaf != clean_leaf
+            && let Some(rows) = self.tail_lower.get(base_leaf)
+        {
+            return self.select_best_quote(rows, false);
+        }
+
+        let colon_dash = base_leaf.replace([':', '@'], "-");
+        if let Some(rows) = self.tail_lower.get(&colon_dash) {
+            return self.select_best_quote(rows, false);
+        }
+
+        let compact = normalize_compact_key(base_leaf);
+        if let Some(rows) = self.compact_map.get(&compact) {
+            return self.select_best_quote(rows, false);
+        }
+        for suffix in ["-instruct", "-it"] {
+            let candidate = format!("{compact}{suffix}");
+            if let Some(rows) = self.compact_map.get(&candidate) {
+                return self.select_best_quote(rows, false);
+            }
+        }
+
+        if let Some(date_stripped) = strip_validated_date_suffix(base_leaf)
+            .or_else(|| strip_validated_date_suffix(&colon_dash))
+        {
+            if let Some(rows) = self.tail_lower.get(date_stripped) {
+                return self.select_best_quote(rows, false);
+            }
+            let date_compact = normalize_compact_key(date_stripped);
+            if let Some(rows) = self.compact_map.get(&date_compact) {
+                return self.select_best_quote(rows, false);
+            }
+        }
+
+        if let Some((stem, tag)) = base_leaf.split_once(':')
+            && !stem.is_empty()
+            && is_param_size_tag(tag)
+            && let Some(rows) = self.tail_lower.get(stem)
+        {
+            let sized_prefix = format!("{stem}-");
+            let has_distinct_sized_variants = self.tail_lower.keys().any(|key| {
+                !key.contains('/')
+                    && key
+                        .strip_prefix(&sized_prefix)
+                        .is_some_and(starts_with_param_size)
+            });
+            if !has_distinct_sized_variants {
+                return self.select_best_quote(rows, false);
+            }
+        }
+
+        let mut ver_cands = Vec::new();
+        let mut majors = HashSet::new();
+        for (key_tail, rows) in &self.tail_lower {
+            if key_tail.contains('/') {
+                continue;
+            }
+            for vendor_prefix in KNOWN_VENDOR_HYPHEN_PREFIXES {
+                let prefix = format!("{vendor_prefix}{colon_dash}-");
+                if let Some(remainder) = key_tail.strip_prefix(&prefix)
+                    && is_pure_numeric_version(remainder)
+                {
+                    let major = remainder
+                        .strip_prefix('v')
+                        .unwrap_or(remainder)
+                        .split('.')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    majors.insert(major);
+                    ver_cands.extend_from_slice(rows);
+                }
+            }
+        }
+        if !ver_cands.is_empty() && majors.len() == 1 {
+            return self.select_best_quote(&ver_cands, false);
+        }
+
+        None
+    }
+
+    pub fn synthesize_for(&self, local_model_name: &str) -> Option<CatalogModel> {
+        let trimmed = local_model_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let matched = self.resolve(trimmed)?;
+        let mut metadata = matched.metadata.clone();
+        if let Some(obj) = metadata.as_object_mut() {
+            obj.insert(
+                "matched_from".into(),
+                Value::String(matched.model_name.clone()),
+            );
+        } else {
+            metadata = json!({
+                "matched_from": matched.model_name,
+                "origin": metadata,
+            });
+        }
+        let display_name = if matched.display_name == matched.model_name {
+            trimmed.to_string()
+        } else {
+            matched.display_name.clone()
+        };
+        Some(CatalogModel {
+            model_name: trimmed.to_string(),
+            display_name,
+            brand: matched.brand.clone(),
+            aliases: vec![],
+            price_data: matched.price_data.clone(),
+            quote_provider: matched.quote_provider.clone(),
+            source_version: matched.source_version.clone(),
+            adaptation: matched.adaptation.clone(),
+            metadata,
+        })
+    }
+}
 fn legacy_rate(item: &toml_edit::Item) -> Result<Decimal, String> {
     let mut value = item.as_value().ok_or("invalid TOML price")?.clone();
     value.decor_mut().clear();
@@ -739,6 +1387,46 @@ async fn start(state: SharedState, preview: bool) -> Result<String, String> {
     });
     Ok(id)
 }
+pub async fn reconcile_inventory_prices(state: &SharedState) {
+    let now = util::now_ms();
+    match state.db.auto_match_missing_models_from_catalog(now).await {
+        Ok(matched) if matched > 0 => {
+            state.caches.upstream.invalidate();
+            if let Err(error) =
+                crate::admin::reconcile_unpriced_usage(state, i64::MIN, i64::MAX).await
+            {
+                log::warn!("price auto-match usage reconciliation pending: {error}");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log::warn!("auto-match inventory prices from cloud catalog failed: {error}");
+        }
+    }
+
+    let config = state.runtime_settings.snapshot().price_sync;
+    if config.enabled
+        && let Ok(status) = state.db.sync_status().await
+        && status["running"] != true
+    {
+        let catalog_version = status["catalog_version"].as_str().unwrap_or_default();
+        let last_attempt = status["last_attempt_ms"].as_i64().unwrap_or(0);
+        let catalog_empty = catalog_version.is_empty();
+        let cooldown_elapsed = now - last_attempt >= 30_000;
+        if (catalog_empty
+            || (cooldown_elapsed
+                && state
+                    .db
+                    .sync_has_missing(catalog_version)
+                    .await
+                    .unwrap_or(false)))
+            && let Err(error) = start(state.clone(), false).await
+        {
+            log::debug!("background price sync trigger skipped: {error}");
+        }
+    }
+}
+
 pub fn spawn(state: SharedState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -746,6 +1434,26 @@ pub fn spawn(state: SharedState) {
         let mut first = true;
         loop {
             interval.tick().await;
+            if first {
+                match state
+                    .db
+                    .auto_match_missing_models_from_catalog(util::now_ms())
+                    .await
+                {
+                    Ok(matched) if matched > 0 => {
+                        state.caches.upstream.invalidate();
+                        if let Err(error) =
+                            crate::admin::reconcile_unpriced_usage(&state, i64::MIN, i64::MAX).await
+                        {
+                            log::warn!("startup price auto-match reconciliation pending: {error}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::warn!("startup price auto-match failed: {error}");
+                    }
+                }
+            }
             // Reload persisted settings so other instances observe administrator changes.
             if let Ok(settings) =
                 crate::runtime_settings::RuntimeSettings::load(&state.config, &state.db).await
@@ -1429,5 +2137,361 @@ output_cost_per_token = 2e-6
         assert!(db.sync_lease("new", "test-job", 300_002).await.unwrap());
         db.sync_release("old").await.unwrap();
         assert!(!db.sync_lease("third", "test-job", 300_003).await.unwrap());
+    }
+
+    #[test]
+    fn litellm_matcher_resolves_prefixed_colon_tagged_versioned_and_official_maker_models() {
+        let (_, models, _) = parse(
+            br#"{
+            "gpt-4o": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": 2.5e-6,
+                "output_cost_per_token": 10e-6,
+                "cache_read_input_token_cost": 1.25e-6
+            },
+            "gmi/openai/gpt-4o": {
+                "litellm_provider": "gmi",
+                "input_cost_per_token": 3.0e-6,
+                "output_cost_per_token": 12e-6
+            },
+            "claude-sonnet-4-5": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 15e-6,
+                "cache_read_input_token_cost": 0.3e-6,
+                "cache_creation_input_token_cost": 3.75e-6
+            },
+            "replicate/anthropic/claude-sonnet-4.5": {
+                "litellm_provider": "replicate",
+                "input_cost_per_token": 3.75e-6,
+                "output_cost_per_token": 18.75e-6
+            },
+            "deepseek-v4-pro": {
+                "litellm_provider": "deepseek",
+                "input_cost_per_token": 1.32e-6,
+                "output_cost_per_token": 3.96e-6,
+                "cache_read_input_token_cost": 0.044e-6
+            },
+            "dashscope/deepseek-v4-pro-0813": {
+                "litellm_provider": "dashscope",
+                "input_cost_per_token": 1.32e-6,
+                "output_cost_per_token": 3.96e-6,
+                "cache_read_input_token_cost": 0.132e-6
+            },
+            "sail/deepseek-ai/DeepSeek-V4.1-Flash": {
+                "litellm_provider": "sail",
+                "input_cost_per_token": 0.09e-6,
+                "output_cost_per_token": 0.3e-6
+            },
+            "dashscope/deepseek-v4.1-flash": {
+                "litellm_provider": "dashscope",
+                "input_cost_per_token": 0.3e-6,
+                "output_cost_per_token": 1.2e-6,
+                "cache_read_input_token_cost": 0.006e-6
+            },
+            "azure_ai/deepseek-v4.1-flash": {
+                "litellm_provider": "azure_ai",
+                "input_cost_per_token": 0.3e-6,
+                "output_cost_per_token": 1.2e-6,
+                "cache_read_input_token_cost": 0.006e-6
+            },
+            "dashscope/deepseek-v4.1-flash-1017": {
+                "litellm_provider": "dashscope",
+                "input_cost_per_token": 0.3e-6,
+                "output_cost_per_token": 1.2e-6,
+                "cache_read_input_token_cost": 0.006e-6
+            },
+            "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+                "litellm_provider": "together_ai",
+                "input_cost_per_token": 0.3e-6,
+                "output_cost_per_token": 1.2e-6,
+                "cache_read_input_token_cost": 0.006e-6
+            },
+            "cloudflare/clef": {
+                "litellm_provider": "cloudflare",
+                "input_cost_per_token": 0.24e-6,
+                "output_cost_per_token": 0.0
+            },
+            "openrouter/cloudflare/clef": {
+                "litellm_provider": "openrouter",
+                "input_cost_per_token": 0.192e-6,
+                "output_cost_per_token": 0.0
+            },
+            "databricks/system.ai.amazon-ergo-1-0": {
+                "litellm_provider": "databricks",
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0
+            },
+            "global.amazon.ergo-1.0": {
+                "litellm_provider": "bedrock_converse",
+                "input_cost_per_token": 1.0e-6,
+                "output_cost_per_token": 3.0e-6,
+                "cache_read_input_token_cost": 0.03e-6
+            },
+            "google.gemma-3-27b-it": {
+                "litellm_provider": "bedrock_converse",
+                "input_cost_per_token": 0.23e-6,
+                "output_cost_per_token": 0.38e-6
+            }
+        }"#,
+        )
+        .unwrap();
+
+        let matcher = CatalogMatcher::new(&models);
+        let rate = |name: &str| {
+            matcher.resolve(name).map(|m| {
+                let card = PriceCard::from_json(m.price_data.as_ref().unwrap()).unwrap();
+                (
+                    m.quote_provider.clone(),
+                    card.base.input.unwrap().normalize().to_string(),
+                    card.base.output.unwrap().normalize().to_string(),
+                )
+            })
+        };
+
+        assert_eq!(
+            rate("deepseek-v4.1-flash"),
+            Some(("azure_ai".into(), "0.3".into(), "1.2".into()))
+        );
+        assert_eq!(
+            rate("deepseek-v4.1-flash:1017"),
+            Some(("dashscope".into(), "0.3".into(), "1.2".into()))
+        );
+        assert_eq!(
+            rate("deepseek-v4.1-flash:1214"),
+            Some(("together_ai".into(), "0.3".into(), "1.2".into()))
+        );
+        assert_eq!(
+            rate("deepseek-v4-pro:0813"),
+            Some(("dashscope".into(), "1.32".into(), "3.96".into()))
+        );
+        assert_eq!(
+            rate("deepseek-v4-pro:0520"),
+            Some(("deepseek".into(), "1.32".into(), "3.96".into()))
+        );
+        assert_eq!(
+            rate("deepseek-v4-pro[1m]"),
+            Some(("deepseek".into(), "1.32".into(), "3.96".into()))
+        );
+        assert_eq!(
+            rate("clef:27b"),
+            Some(("cloudflare".into(), "0.24".into(), "0".into()))
+        );
+        assert_eq!(rate("clef-2:35b-a3b"), None);
+        assert_eq!(
+            rate("ergo"),
+            Some(("bedrock_converse".into(), "1".into(), "3".into()))
+        );
+        assert_eq!(
+            rate("gemma3:27b"),
+            Some(("bedrock_converse".into(), "0.23".into(), "0.38".into()))
+        );
+        assert_eq!(
+            rate("claude-sonnet-4.5"),
+            Some(("anthropic".into(), "3".into(), "15".into()))
+        );
+        assert_eq!(
+            rate("openai/gpt-4o"),
+            Some(("openai".into(), "2.5".into(), "10".into()))
+        );
+        assert_eq!(rate("deepseek-v4.1-flash:free"), None);
+        assert_eq!(rate("gpt-4o-4096"), None);
+
+        let synth = matcher.synthesize_for("deepseek-v4-pro:0813").unwrap();
+        assert_eq!(synth.model_name, "deepseek-v4-pro:0813");
+        assert_eq!(synth.display_name, "deepseek-v4-pro:0813");
+        assert_eq!(
+            synth.metadata["matched_from"],
+            "dashscope/deepseek-v4-pro-0813"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_and_model_additions_auto_match_litellm_catalog_preserving_manual_and_deleted() {
+        let db = crate::db::Database::connect("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+
+        let provider = db
+            .insert_upstream_provider(
+                "relay-test",
+                "openai_compatible",
+                true,
+                100,
+                1,
+                true,
+                false,
+                &[],
+                &crate::request_overrides::RequestOverrides::default(),
+                "round_robin",
+                2,
+                None,
+                true,
+                3,
+                30_000,
+                2,
+                util::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        db.upsert_provider_models(
+            provider,
+            &[
+                "deepseek-v4-pro:0813".into(),
+                "deepseek-v4.1-flash".into(),
+                "clef:27b".into(),
+                "clef-2:35b-a3b".into(),
+                "ergo".into(),
+            ],
+            util::now_ms(),
+        )
+        .await
+        .unwrap();
+
+        let (_, models, failed) = parse(
+            br#"{
+            "dashscope/deepseek-v4-pro-0813": {
+                "litellm_provider": "dashscope",
+                "input_cost_per_token": 1.32e-6,
+                "output_cost_per_token": 3.96e-6
+            },
+            "dashscope/deepseek-v4.1-flash": {
+                "litellm_provider": "dashscope",
+                "input_cost_per_token": 0.3e-6,
+                "output_cost_per_token": 1.2e-6
+            },
+            "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+                "litellm_provider": "together_ai",
+                "input_cost_per_token": 0.3e-6,
+                "output_cost_per_token": 1.2e-6
+            },
+            "cloudflare/clef": {
+                "litellm_provider": "cloudflare",
+                "input_cost_per_token": 0.24e-6,
+                "output_cost_per_token": 0.0
+            },
+            "global.amazon.ergo-1.0": {
+                "litellm_provider": "bedrock_converse",
+                "input_cost_per_token": 1.0e-6,
+                "output_cost_per_token": 3.0e-6
+            }
+        }"#,
+        )
+        .unwrap();
+
+        let mut job = Job {
+            id: ulid::Ulid::new().to_string(),
+            status: "preview".into(),
+            kind: "preview".into(),
+            source_url: DEFAULT_SOURCE.into(),
+            source_version: "litellm-v1".into(),
+            created_at_ms: util::now_ms(),
+            finished_at_ms: None,
+            error: None,
+            counts: Counts {
+                failed,
+                ..Counts::default()
+            },
+            conflicts: vec![],
+            models,
+            expected: BTreeMap::new(),
+            catalog_generation: 0,
+        };
+
+        db.prepare_sync(&mut job).await.unwrap();
+        assert!(
+            db.sync_lease("worker", &job.id, util::now_ms())
+                .await
+                .unwrap()
+        );
+        db.apply_sync(&job, &HashSet::new(), "worker")
+            .await
+            .unwrap();
+        db.sync_release("worker").await.unwrap();
+
+        let active_names: HashSet<String> = db
+            .list_latest_model_prices()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.provider_id.is_none())
+            .map(|p| p.model_name)
+            .collect();
+        for expected in [
+            "deepseek-v4-pro:0813",
+            "deepseek-v4.1-flash",
+            "clef:27b",
+            "ergo",
+        ] {
+            assert!(
+                active_names.contains(expected),
+                "expected {expected} to be priced after sync"
+            );
+        }
+        assert!(!active_names.contains("clef-2:35b-a3b"));
+        assert!(!db.sync_has_missing("litellm-v1").await.unwrap());
+
+        // Adding a new model after sync immediately matches from cached cloud_model_catalog.
+        let manual_card = r#"{"schema_version":2,"unit":"usd_per_million_tokens","base":{"input":"9.9","output":"19.9","cache_read":"0","cache_write":"0"},"tiers":[]}"#;
+        let manual_id = db
+            .insert_model_price(
+                None,
+                "manual-deepseek-v4.1-flash",
+                manual_card,
+                util::now_ms(),
+            )
+            .await
+            .unwrap();
+        let flash_id = db
+            .list_latest_model_prices()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.model_name == "deepseek-v4.1-flash")
+            .unwrap()
+            .id;
+        db.deactivate_model_price(flash_id, util::now_ms())
+            .await
+            .unwrap();
+
+        db.add_provider_models(
+            provider,
+            &[
+                "deepseek-v4.1-flash:1214".into(),
+                "manual-deepseek-v4.1-flash".into(),
+            ],
+            util::now_ms(),
+        )
+        .await
+        .unwrap();
+
+        let auto_matched = db
+            .auto_match_missing_models_from_catalog(util::now_ms())
+            .await
+            .unwrap();
+        assert_eq!(auto_matched, 1);
+
+        let after_add = db.list_latest_model_prices().await.unwrap();
+        assert!(
+            after_add
+                .iter()
+                .any(|p| p.model_name == "deepseek-v4.1-flash:1214" && p.provider_id.is_none())
+        );
+        // Manual price is untouched and deactivated price is not resurrected behind operator's back.
+        assert_eq!(
+            after_add
+                .iter()
+                .find(|p| p.model_name == "manual-deepseek-v4.1-flash")
+                .unwrap()
+                .id,
+            manual_id
+        );
+        assert!(
+            !after_add
+                .iter()
+                .any(|p| p.model_name == "deepseek-v4.1-flash")
+        );
     }
 }

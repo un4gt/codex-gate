@@ -122,11 +122,15 @@ export function ModelsPage(props: ModelsPageProps) {
     ? `?provider_id=${encodeURIComponent(params.get("provider_id")!)}`
     : "";
   const refreshPrices = async (message?: string) => {
-    await prices.reload();
+    await Promise.all([prices.reload(), inventory.reload()]);
     if (message) props.onMessage(message);
   };
   const refreshRoutePolicies = async (message?: string) => {
-    await Promise.all([routePolicies.reload(), inventory.reload()]);
+    await Promise.all([
+      routePolicies.reload(),
+      inventory.reload(),
+      prices.reload(),
+    ]);
     if (message) props.onMessage(message);
   };
   const refresh = () =>
@@ -1235,7 +1239,7 @@ function ModelInventory(props: InventoryProps) {
         defaultProviderId={providerId}
         onClose={() => setAddOpen(false)}
         onAdded={async (message) => {
-          await props.inventory.reload();
+          await Promise.all([props.inventory.reload(), props.prices.reload()]);
           props.onMessage(message);
           setAddOpen(false);
         }}

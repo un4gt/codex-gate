@@ -410,6 +410,7 @@ pub(super) async fn routes(req: Request<Incoming>, state: SharedState) -> HttpRe
         Ok(RoutePolicySaveOutcome::Saved) => {
             state.caches.upstream.invalidate();
             state.affinity.clear();
+            crate::price_sync::reconcile_inventory_prices(&state).await;
             http::json(StatusCode::OK, &policy)
         }
         Ok(RoutePolicySaveOutcome::Conflict) => http::json_error(

@@ -1,8 +1,8 @@
 use super::{Database, DbError};
-use crate::price_sync::{CatalogModel, Conflict, Counts, Job};
+use crate::price_sync::{CatalogMatcher, CatalogModel, Conflict, Counts, Job};
 use serde_json::{Value, json};
 use sqlx::Row;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 // Both supported databases accept numbered parameters and SQL boolean literals.
 macro_rules! with_pool {
@@ -113,10 +113,186 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
             Ok(sqlx::query("SELECT id,source,source_version FROM model_prices WHERE active=TRUE").fetch_all(pool).await?.into_iter().map(|r| (r.get("id"),json!({"source":r.get::<String,_>("source"),"source_version":r.get::<Option<String>,_>("source_version")}))).collect())
         })
     }
+    pub async fn local_inventory_model_names(&self) -> Result<BTreeSet<String>, DbError> {
+        let (provider_models, route_policies, aliases, alias_targets) = tokio::try_join!(
+            self.list_all_provider_models(),
+            self.route_policies(),
+            self.list_model_aliases(),
+            self.list_model_alias_targets(None),
+        )?;
+        let mut names = BTreeSet::new();
+        let mut push = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed != "*" && !trimmed.contains('*') {
+                names.insert(trimmed.to_string());
+            }
+        };
+        for model in provider_models {
+            push(&model.upstream_model);
+            if let Some(alias) = model.alias.as_deref() {
+                push(alias);
+            }
+        }
+        for policy in route_policies.values() {
+            if !policy.is_pattern() {
+                push(&policy.model_name);
+            }
+            for target in &policy.targets {
+                if let Some(upstream_model) = target.upstream_model.as_deref() {
+                    push(upstream_model);
+                }
+            }
+        }
+        for alias in aliases {
+            push(&alias.name);
+        }
+        for target in alias_targets {
+            push(&target.upstream_model);
+        }
+        Ok(names)
+    }
+
+    pub async fn auto_match_missing_models_from_catalog(
+        &self,
+        now_ms: i64,
+    ) -> Result<usize, DbError> {
+        let local_names = self.local_inventory_model_names().await?;
+        if local_names.is_empty() {
+            return Ok(0);
+        }
+        let existing_global: HashSet<String> = with_pool!(self, pool, {
+            sqlx::query("SELECT DISTINCT model_name FROM model_prices WHERE provider_id IS NULL")
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|row| row.get::<String, _>("model_name"))
+                .collect::<HashSet<_>>()
+        });
+        let missing_names: Vec<String> = local_names
+            .into_iter()
+            .filter(|name| !existing_global.contains(name))
+            .collect();
+        if missing_names.is_empty() {
+            return Ok(0);
+        }
+
+        let catalog_rows: Vec<CatalogModel> = with_pool!(self, pool, {
+            sqlx::query("SELECT data_json FROM cloud_model_catalog WHERE present=TRUE")
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    serde_json::from_str::<CatalogModel>(&row.get::<String, _>("data_json"))
+                        .map_err(|e| DbError::new(e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        });
+        if catalog_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let matcher = CatalogMatcher::new(&catalog_rows);
+        let matched: Vec<CatalogModel> = missing_names
+            .iter()
+            .filter_map(|name| matcher.synthesize_for(name))
+            .collect();
+        if matched.is_empty() {
+            return Ok(0);
+        }
+
+        with_pool!(self, pool, {
+            let mut tx = pool.begin().await?;
+            let mut inserted = 0_usize;
+            for m in &matched {
+                let Some(card) = &m.price_data else {
+                    continue;
+                };
+                let already_exists = sqlx::query(
+                    "SELECT 1 FROM model_prices WHERE provider_id IS NULL AND model_name=$1 LIMIT 1",
+                )
+                .bind(&m.model_name)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+                if already_exists {
+                    continue;
+                }
+                let data = serde_json::to_string(m).map_err(|e| DbError::new(e.to_string()))?;
+                sqlx::query("INSERT INTO cloud_model_catalog(model_name,data_json,source_version,present) VALUES($1,$2,$3,TRUE) ON CONFLICT(model_name) DO UPDATE SET data_json=excluded.data_json,source_version=excluded.source_version,present=TRUE")
+                    .bind(&m.model_name)
+                    .bind(data)
+                    .bind(&m.source_version)
+                    .execute(&mut *tx)
+                    .await?;
+                let rows = sqlx::query("INSERT INTO model_prices(provider_id,model_name,price_data_json,active,created_at_ms,updated_at_ms,source,source_version) VALUES(NULL,$1,$2,TRUE,$3,$3,'cloud',$4) ON CONFLICT DO NOTHING")
+                    .bind(&m.model_name)
+                    .bind(card.to_string())
+                    .bind(now_ms)
+                    .bind(&m.source_version)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                if rows == 1 {
+                    inserted += 1;
+                    sqlx::query("DELETE FROM price_sync_missing WHERE model_name=$1")
+                        .bind(&m.model_name)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            if inserted > 0 {
+                sqlx::query("UPDATE price_sync_control SET catalog_generation=catalog_generation+1 WHERE id=1 AND lease_until_ms <= $1")
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            Ok(inserted)
+        })
+    }
+
     pub async fn prepare_sync(&self, job: &mut Job) -> Result<(), DbError> {
         job.catalog_generation = self.sync_status().await?["catalog_generation"]
             .as_i64()
             .ok_or_else(|| DbError::new("invalid catalog generation"))?;
+        let local_names = self.local_inventory_model_names().await?;
+        if !local_names.is_empty() {
+            let mut priced_names: HashSet<String> = job
+                .models
+                .iter()
+                .filter(|m| m.price_data.is_some())
+                .map(|m| m.model_name.clone())
+                .collect();
+            let unpriced_positions: std::collections::HashMap<String, usize> = job
+                .models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.price_data.is_none())
+                .map(|(i, m)| (m.model_name.clone(), i))
+                .collect();
+            let synthesized: Vec<(Option<usize>, CatalogModel)> = {
+                let matcher = CatalogMatcher::new(&job.models);
+                let mut items = Vec::new();
+                for local_name in local_names {
+                    if priced_names.contains(&local_name) {
+                        continue;
+                    }
+                    if let Some(matched) = matcher.synthesize_for(&local_name) {
+                        priced_names.insert(local_name.clone());
+                        items.push((unpriced_positions.get(&local_name).copied(), matched));
+                    }
+                }
+                items
+            };
+            for (replace_idx, matched) in synthesized {
+                if let Some(idx) = replace_idx {
+                    job.models[idx] = matched;
+                    job.counts.failed = job.counts.failed.saturating_sub(1);
+                } else {
+                    job.models.push(matched);
+                }
+            }
+        }
         let prices = self.list_latest_model_prices().await?;
         let sources = self.price_sources().await?;
         let prices: BTreeMap<_, _> = prices
