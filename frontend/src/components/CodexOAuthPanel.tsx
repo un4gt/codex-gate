@@ -2,6 +2,7 @@ import { routingAvailabilityLabel } from "@/lib/routingAvailability";
 import ChevronRight from "@mui/icons-material/ChevronRightOutlined";
 import Copy from "@mui/icons-material/ContentCopyOutlined";
 import Trash2 from "@mui/icons-material/DeleteOutlined";
+import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import KeyRound from "@mui/icons-material/KeyOutlined";
 import LogIn from "@mui/icons-material/LoginOutlined";
 import MoreHorizontal from "@mui/icons-material/MoreHorizOutlined";
@@ -31,6 +32,7 @@ import type {
 CodexOAuthFlow,
 CodexOAuthSession,
 CodexQuotaCredits,
+CodexQuotaSnapshot,
 CodexQuotaWindow,
 ConnectionSettings,
 KeySelectionStrategy,
@@ -53,9 +55,11 @@ import LinearProgress from "@mui/material/LinearProgress";
 import ListItemIcon from "@mui/material/ListItemIcon";
 import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
+import Select from "@mui/material/Select";
 import TextField from "@mui/material/TextField";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
+import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 
 interface CodexOAuthLoginDialogProps {
@@ -776,47 +780,53 @@ export function CodexOAuthPanel(props: CodexOAuthPanelProps) {
       </Box>
 
       {accounts.length > 0 ? (
-        <TextField
-          select
-          size="small"
-          fullWidth={false}
-          label={t("账号调度方式")}
-          value={props.item.provider.key_selection_strategy}
-          disabled={busy !== null}
+        <Box
           sx={{
-            alignSelf: "flex-start",
-            width: { xs: "100%", sm: "auto" },
-            "& .MuiInputBase-root": { width: { xs: "100%", sm: 260 } },
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 1,
           }}
-          helperText={t(
-            props.item.provider.key_selection_strategy === "round_robin"
-              ? "每次请求轮换下一个可用账号，适合多账号分摊限额。"
-              : props.item.provider.key_selection_strategy ===
-                  "sticky_round_robin"
-                ? "新会话轮流分配账号，同会话内优先复用同一账号，适合保持上下文缓存。"
-                : props.item.provider.key_selection_strategy ===
-                    "quota_priority"
-                  ? "优先调度剩余额度比例最高的健康账号（按主/副窗口木桶最小值排序），额度相近时自动轮换。"
-                  : "优先使用排在最前的可用账号，额度耗尽或异常时自动切换备用账号。",
-          )}
-          onChange={(event) =>
-            void updateStrategy(event.target.value as KeySelectionStrategy)
-          }
         >
-          <MenuItem value="round_robin">{t("按请求轮询（默认）")}</MenuItem>
-          <MenuItem value="sticky_round_robin">
-            {t("按会话轮询（同会话复用）")}
-          </MenuItem>
-          <MenuItem value="quota_priority">
-            {t("按剩余额度优先")}
-          </MenuItem>
-          <MenuItem value="ordered">{t("主备顺序")}</MenuItem>
-          {props.item.provider.key_selection_strategy === "weighted" ? (
-            <MenuItem value="weighted" disabled>
-              {t("加权分配（兼容旧配置）")}
+          <Typography variant="caption" color="text.secondary">
+            {t(accounts.length === 1 ? "多账号默认策略" : "账号调度方式")}
+          </Typography>
+          <Select
+            size="small"
+            value={props.item.provider.key_selection_strategy}
+            disabled={busy !== null}
+            inputProps={{ "aria-label": t("账号调度方式") }}
+            sx={{ height: 32, minWidth: 184, bgcolor: "background.paper" }}
+            onChange={(event) =>
+              void updateStrategy(event.target.value as KeySelectionStrategy)
+            }
+          >
+            <MenuItem value="round_robin">{t("按请求轮询（默认）")}</MenuItem>
+            <MenuItem value="sticky_round_robin">
+              {t("按会话轮询（同会话复用）")}
             </MenuItem>
-          ) : null}
-        </TextField>
+            <MenuItem value="quota_priority">
+              {t("按剩余额度优先")}
+            </MenuItem>
+            <MenuItem value="ordered">{t("主备顺序")}</MenuItem>
+            {props.item.provider.key_selection_strategy === "weighted" ? (
+              <MenuItem value="weighted" disabled>
+                {t("加权分配（兼容旧配置）")}
+              </MenuItem>
+            ) : null}
+          </Select>
+          <Tooltip
+            describeChild
+            title={codexStrategyDescription(
+              props.item.provider.key_selection_strategy,
+              t,
+            )}
+          >
+            <IconButton size="small" aria-label={t("查看调度方式说明")}>
+              <InfoOutlined sx={{ fontSize: 16, color: "text.secondary" }} />
+            </IconButton>
+          </Tooltip>
+        </Box>
       ) : null}
 
       {!props.item.provider.routing_availability?.available ? (
@@ -968,25 +978,12 @@ function CodexAccountRow(props: {
   const quotaBlocked = quota?.allowed === false;
   const detailId = `codex-account-detail-${props.item.id}`;
   const planLabel = formatPlan(account?.plan_type ?? quota?.plan_type);
-  const windows = quota
-    ? [
-        {
-          label: windowLabel(quota.primary_window, t("主要额度")),
-          window: quota.primary_window,
-        },
-        {
-          label: windowLabel(quota.secondary_window, t("次级额度")),
-          window: quota.secondary_window,
-        },
-        {
-          label: windowLabel(quota.code_review_window, t("代码审查额度")),
-          window: quota.code_review_window,
-        },
-      ].filter(
-        (entry): entry is { label: string; window: CodexQuotaWindow } =>
-          entry.window !== null,
-      )
-    : [];
+  const resolvedQuota = resolveCodexQuotaWindows(
+    quota,
+    account?.plan_type ?? quota?.plan_type,
+    t,
+  );
+  const windows = resolvedQuota.activeWindows;
   const health = accountHealth(props.item, status, quotaBlocked);
   const flagged = health === "attention" || health === "error";
 
@@ -1468,7 +1465,7 @@ function AccountActions(props: {
   );
 }
 
-function CreditsMeta(props: { credits: CodexQuotaCredits }) {
+export function CreditsMeta(props: { credits: CodexQuotaCredits }) {
   const { t } = useI18n();
   const { credits } = props;
   const balance = credits.unlimited
@@ -1619,7 +1616,7 @@ function QuotaGlance(props: { label: string; window: CodexQuotaWindow }) {
   );
 }
 
-function QuotaWindowRow(props: { label: string; window: CodexQuotaWindow }) {
+export function QuotaWindowRow(props: { label: string; window: CodexQuotaWindow }) {
   const { t } = useI18n();
   const remaining = Math.max(0, Math.min(100, props.window.remaining_percent));
   return (
@@ -1697,31 +1694,166 @@ function statusDotColor(health: AccountHealth) {
 }
 
 /** 订阅计划来自接口原样小写（如 plus），作为产品名展示时首字母大写。 */
-function formatPlan(plan: string | null | undefined) {
+export function formatPlan(plan: string | null | undefined) {
   if (!plan) return null;
   return plan.charAt(0).toUpperCase() + plan.slice(1);
 }
 
-function formatQuantity(value: number) {
+export function isProTierCodexPlan(plan: string | null | undefined): boolean {
+  const normalized = (plan ?? "").trim().toLowerCase();
+  return normalized === "pro" || normalized === "prolite" || normalized.startsWith("pro_");
+}
+
+export function isActiveCodexQuotaWindow(
+  window: CodexQuotaWindow | null | undefined,
+): window is CodexQuotaWindow {
+  if (!window) return false;
+  return (
+    (window.window_seconds != null && window.window_seconds > 0) ||
+    window.reset_at_ms != null ||
+    window.used_percent > 0 ||
+    window.remaining_percent < 100
+  );
+}
+
+export interface ResolvedCodexQuotaWindows {
+  cycleWindow: { label: string; window: CodexQuotaWindow } | null;
+  shortWindow: { label: string; window: CodexQuotaWindow } | null;
+  codeReviewWindow: { label: string; window: CodexQuotaWindow } | null;
+  activeWindows: Array<{ label: string; window: CodexQuotaWindow }>;
+  isProTier: boolean;
+}
+
+export function resolveCodexQuotaWindows(
+  quota: CodexQuotaSnapshot | null | undefined,
+  planType: string | null | undefined,
+  translate: typeof t = t,
+): ResolvedCodexQuotaWindows {
+  const isProTier = isProTierCodexPlan(planType ?? quota?.plan_type);
+  if (!quota) {
+    return {
+      cycleWindow: null,
+      shortWindow: null,
+      codeReviewWindow: null,
+      activeWindows: [],
+      isProTier,
+    };
+  }
+
+  const rawEntries: Array<{
+    window: CodexQuotaWindow;
+    fallback: string;
+  }> = [];
+  if (isActiveCodexQuotaWindow(quota.primary_window)) {
+    rawEntries.push({
+      window: quota.primary_window,
+      fallback: translate("主要额度"),
+    });
+  }
+  if (isActiveCodexQuotaWindow(quota.secondary_window)) {
+    rawEntries.push({
+      window: quota.secondary_window,
+      fallback: translate("次级额度"),
+    });
+  }
+  if (rawEntries.length === 0 && quota.primary_window) {
+    rawEntries.push({
+      window: quota.primary_window,
+      fallback: translate("主要额度"),
+    });
+  }
+
+  let shortWindow: { label: string; window: CodexQuotaWindow } | null = null;
+  let cycleWindow: { label: string; window: CodexQuotaWindow } | null = null;
+  const activeWindows: Array<{ label: string; window: CodexQuotaWindow }> = [];
+
+  for (const entry of rawEntries) {
+    const labeled = {
+      label: windowLabel(entry.window, entry.fallback, translate),
+      window: entry.window,
+    };
+    activeWindows.push(labeled);
+    const secs = entry.window.window_seconds;
+    if (secs != null && secs <= 86_400 && !shortWindow) {
+      shortWindow = labeled;
+    } else if (secs != null && secs > 86_400 && !cycleWindow) {
+      cycleWindow = labeled;
+    }
+  }
+
+  for (const labeled of activeWindows) {
+    if (labeled === shortWindow || labeled === cycleWindow) continue;
+    if (!cycleWindow) cycleWindow = labeled;
+    else if (!shortWindow && !isProTier) shortWindow = labeled;
+  }
+
+  const codeReviewWindow = isActiveCodexQuotaWindow(quota.code_review_window)
+    ? {
+        label: windowLabel(
+          quota.code_review_window,
+          translate("代码审查额度"),
+          translate,
+        ),
+        window: quota.code_review_window,
+      }
+    : null;
+  if (codeReviewWindow) activeWindows.push(codeReviewWindow);
+
+  return {
+    cycleWindow,
+    shortWindow,
+    codeReviewWindow,
+    activeWindows,
+    isProTier,
+  };
+}
+
+export function codexStrategyDescription(
+  strategy: KeySelectionStrategy,
+  translate: typeof t = t,
+): string {
+  if (strategy === "round_robin") {
+    return translate("每次请求轮换下一个可用账号，适合多账号分摊限额。");
+  }
+  if (strategy === "sticky_round_robin") {
+    return translate(
+      "新会话轮流分配账号，同会话内优先复用同一账号，适合保持上下文缓存。",
+    );
+  }
+  if (strategy === "quota_priority") {
+    return translate(
+      "优先调度剩余额度比例最高的健康账号（按主/副窗口木桶最小值排序），额度相近时自动轮换。",
+    );
+  }
+  return translate(
+    "优先使用排在最前的可用账号，额度耗尽或异常时自动切换备用账号。",
+  );
+}
+
+export function formatQuantity(value: number) {
   return new Intl.NumberFormat(getIntlLocale(), {
     maximumFractionDigits: 2,
   }).format(value);
 }
 
-function windowLabel(window: CodexQuotaWindow | null, fallback: string) {
+export function windowLabel(
+  window: CodexQuotaWindow | null,
+  fallback: string,
+  translate: typeof t = t,
+) {
   if (!window?.window_seconds) return fallback;
-  if (window.window_seconds === 18_000) return t("5 小时额度");
-  if (window.window_seconds === 604_800) return t("7 天额度");
+  if (window.window_seconds === 18_000) return translate("5 小时额度");
+  if (window.window_seconds === 604_800) return translate("7 天额度");
   const hours = window.window_seconds / 3_600;
   if (hours < 48) {
-    return t("{{hours}} 小时额度", {
+    return translate("{{hours}} 小时额度", {
       hours: new Intl.NumberFormat(getIntlLocale(), {
         maximumFractionDigits: 1,
       }).format(hours),
     });
   }
   const days = window.window_seconds / 86_400;
-  return t("{{days}} 天额度", {
+  return translate("{{days}} 天额度", {
     days: new Intl.NumberFormat(getIntlLocale(), {
       maximumFractionDigits: 1,
     }).format(days),

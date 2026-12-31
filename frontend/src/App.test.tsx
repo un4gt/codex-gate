@@ -1407,6 +1407,147 @@ describe("admin console smoke test", () => {
     expect(deleted).toEqual([]);
   });
 
+  it("distinguishes Pro vs Plus 5-hour quota limits in the OAuth table and keeps delete confirmation open on error", async () => {
+    const requests: string[] = [];
+    const baseWorkspace = codexProviderWorkspace();
+    const mixedWorkspace: ProviderWorkspace = {
+      ...baseWorkspace,
+      keys: [
+        {
+          id: 271,
+          provider_id: 17,
+          name: "Prolite account",
+          routing_availability: { available: true, reason: null },
+          enabled: true,
+          priority: 100,
+          weight: 1,
+          auth_kind: "codex_oauth",
+          usage: {
+            request_success: 63_066,
+            request_failed: 623,
+            request_count: 63_689,
+            total_tokens: 8_426_910,
+            last_used_ms: 2_000_000_000_000,
+          },
+          codex_oauth: {
+            upstream_key_id: 271,
+            provider_id: 17,
+            email_masked: "m***@gmail.com",
+            account_id_suffix: "...21bb93",
+            plan_type: "prolite",
+            token_expires_at_ms: 2_000_050_000_000,
+            last_refresh_at_ms: 1_999_900_000_000,
+            auth_status: "active",
+            last_error: null,
+            quota_checked_at_ms: 2_000_000_000_000,
+            quota: {
+              plan_type: "prolite",
+              allowed: true,
+              primary_window: {
+                used_percent: 61,
+                remaining_percent: 39,
+                window_seconds: 604_800,
+                reset_at_ms: 2_000_600_000_000,
+              },
+              secondary_window: {
+                used_percent: 0,
+                remaining_percent: 100,
+                window_seconds: null,
+                reset_at_ms: null,
+              },
+              code_review_window: null,
+              credits: {
+                has_credits: true,
+                unlimited: false,
+                balance: 250,
+                reset_credits: null,
+                subscription_end_at_ms: null,
+              },
+            },
+          },
+        },
+        baseWorkspace.keys[0]!,
+      ],
+    };
+
+    fetchRequest.mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      if (method === "GET" && path === "/api/v1/upstreams/17") {
+        return jsonResponse(mixedWorkspace);
+      }
+      requests.push(`${method} ${path}`);
+      if (method === "POST" && path.endsWith("/quota/refresh")) {
+        return jsonResponse({});
+      }
+      if (method === "PATCH") return jsonResponse({ ok: true });
+      if (method === "DELETE" && path === "/api/v1/keys/271") {
+        return jsonResponse({ error: "cannot delete active primary key" }, 500);
+      }
+      return jsonResponse([]);
+    });
+
+    renderWithTheme(
+      <MemoryRouter initialEntries={["/oauth?provider=17"]}>
+        <OAuthPage
+          settings={{
+            apiBase: "http://127.0.0.1:8080",
+            adminToken: "test-token",
+          }}
+          items={[mixedWorkspace]}
+          loading={false}
+          onRefresh={async () => undefined}
+          onMessage={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    const table = await screen.findByRole("table", {
+      name: "Codex OAuth accounts",
+    });
+    const proliteRow = within(table)
+      .getByText("m***@gmail.com")
+      .closest("tr") as HTMLElement;
+    const plusRow = within(table)
+      .getByText("o***@example.com")
+      .closest("tr") as HTMLElement;
+
+    // Prolite shows 7-Day Quota and explicit "No 5h cap" instead of a bogus Secondary Quota bar
+    expect(within(proliteRow).getByText("7-Day Quota")).toBeTruthy();
+    expect(within(proliteRow).getByText("39%")).toBeTruthy();
+    expect(within(proliteRow).getByText("No 5h cap")).toBeTruthy();
+    expect(within(proliteRow).queryByText("Secondary Quota")).toBeNull();
+    expect(within(proliteRow).getByText("8.43M tok")).toBeTruthy();
+
+    // Plus shows both 30-Day cycle quota and 5-Hour burst quota
+    expect(within(plusRow).getByText("30-Day Quota")).toBeTruthy();
+    expect(within(plusRow).getByText("5-Hour Quota")).toBeTruthy();
+    expect(within(plusRow).getByText("75%")).toBeTruthy();
+
+    // Explicit keyboard-accessible detail action opens the right-hand Drawer
+    fireEvent.click(within(proliteRow).getByRole("button", { name: "Details" }));
+    const drawer = await screen.findByRole("dialog", {
+      name: "m***@gmail.com",
+    });
+    expect(within(drawer).getByText("No 5h window on Pro plans")).toBeTruthy();
+    expect(within(drawer).queryByText("Secondary Quota")).toBeNull();
+
+    // Failed delete keeps the destructive confirmation dialog open with inline error
+    fireEvent.click(within(drawer).getByRole("button", { name: "Delete" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Delete OAuth Account",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Delete" }),
+    );
+    expect(
+      await within(confirmDialog).findByText(
+        /cannot delete active primary key/i,
+      ),
+    ).toBeTruthy();
+    expect(requests).toContain("DELETE /api/v1/keys/271");
+  });
+
   it("renders Codex accounts without batch controls and calls per-account APIs", async () => {
     const requests: string[] = [];
     fetchRequest.mockImplementation(async (input, init) => {
