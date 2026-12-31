@@ -420,6 +420,9 @@ export async function loadRequestLogs(settings: ConnectionSettings, params: Requ
   if (typeof params.status_class === 'number') {
     search.set('status_class', String(params.status_class));
   }
+  if (params.status_filter) {
+    search.set('status_filter', params.status_filter);
+  }
   if (typeof params.time_from_ms === 'number') {
     search.set('time_from_ms', String(params.time_from_ms));
   }

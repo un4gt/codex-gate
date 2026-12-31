@@ -307,4 +307,62 @@ describe("OverviewPage helpers and edge states", () => {
     );
     expect(consoleError).not.toHaveBeenCalled();
   });
+
+  it("exposes anomaly log drill-down links from the requests KPI and breakdown rows", async () => {
+    fetchRequest.mockImplementation(async () =>
+      jsonResponse(
+        makeOverview({
+          window: { from_ms: 1_735_603_200_000, to_ms: 1_735_689_599_999 },
+          kpis: {
+            requests: 895,
+            failed: 10,
+            error_rate: 10 / 895,
+            p95_latency_ms: 210,
+            avg_latency_ms: 95,
+          },
+          breakdown: {
+            by_model: [],
+            by_provider: [],
+            by_api_key: [
+              {
+                api_key_id: 3,
+                api_key_name: "Workstation Key",
+                requests: 120,
+                failed: 6,
+                success_rate: 95,
+                avg_latency_ms: 110,
+                cache_hit_rate: 40,
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                total_tokens: 1500,
+                cost_usd: "0.12",
+                priced_requests: 120,
+                unpriced_requests: 0,
+                usage_observed_requests: 120,
+              },
+            ],
+          },
+        }),
+      ),
+    );
+
+    renderWithTheme(<OverviewPage data={makeAppData(0)} />);
+    const kpiFailedLink = await screen.findByRole("link", {
+      name: "10 failed",
+    });
+    expect(kpiFailedLink.getAttribute("href")).toBe(
+      "/logs?status_filter=anomaly&time_from_ms=1735603200000&time_to_ms=1735689599999",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "By API Key" }));
+    const keyFailedLink = await screen.findByRole("link", {
+      name: "6 failed",
+    });
+    expect(keyFailedLink.getAttribute("href")).toBe(
+      "/logs?api_key_id=3&time_from_ms=1735603200000&time_to_ms=1735689599999&status_filter=anomaly",
+    );
+    expect(consoleError).not.toHaveBeenCalled();
+  });
 });

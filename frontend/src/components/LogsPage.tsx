@@ -89,9 +89,17 @@ interface LogsPageProps {
   refreshKey: number;
   onMessage: (message: string) => void;
 }
+export type LogStatusFilterValue =
+  | ""
+  | "anomaly"
+  | "2xx_anomaly"
+  | "4"
+  | "5"
+  | "2";
+
 interface LogFilters {
   query: string;
-  statusClass: string;
+  statusClass: LogStatusFilterValue;
   apiKeyId: string;
   model: string;
   apiFormat: "" | "chat_completions" | "responses" | "messages" | "gemini";
@@ -106,6 +114,8 @@ interface LogFilters {
   reasoningMax: string;
   timeFrom: string;
   timeTo: string;
+  timeFromMs?: number;
+  timeToMs?: number;
 }
 const EMPTY_FILTERS: LogFilters = {
   query: "",
@@ -124,6 +134,8 @@ const EMPTY_FILTERS: LogFilters = {
   reasoningMax: "",
   timeFrom: "",
   timeTo: "",
+  timeFromMs: undefined,
+  timeToMs: undefined,
 };
 
 function msToDatetimeLocal(ms: number): string {
@@ -139,6 +151,127 @@ function datetimeLocalToMs(value: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+export interface LogFilterValidation {
+  timeFromError: string | null;
+  timeToError: string | null;
+  durationMinError: string | null;
+  durationMaxError: string | null;
+  tokenMinError: string | null;
+  tokenMaxError: string | null;
+  reasoningMinError: string | null;
+  reasoningMaxError: string | null;
+  hasError: boolean;
+}
+
+function parseNonNegativeIntField(raw: string): {
+  value: number | undefined;
+  error: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: undefined, error: null };
+  if (!/^\d+$/.test(trimmed)) {
+    return { value: undefined, error: t("请输入非负整数") };
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num)) {
+    return { value: undefined, error: t("请输入非负整数") };
+  }
+  return { value: num, error: null };
+}
+
+function validateNonNegativeIntRange(
+  minRaw: string,
+  maxRaw: string,
+): { minError: string | null; maxError: string | null } {
+  const minParsed = parseNonNegativeIntField(minRaw);
+  const maxParsed = parseNonNegativeIntField(maxRaw);
+  if (minParsed.error || maxParsed.error) {
+    return { minError: minParsed.error, maxError: maxParsed.error };
+  }
+  if (
+    minParsed.value !== undefined &&
+    maxParsed.value !== undefined &&
+    minParsed.value > maxParsed.value
+  ) {
+    return { minError: null, maxError: t("上限不能小于下限") };
+  }
+  return { minError: null, maxError: null };
+}
+
+export function validateLogFilters(
+  filters: Pick<
+    LogFilters,
+    | "timeFrom"
+    | "timeTo"
+    | "timeFromMs"
+    | "timeToMs"
+    | "durationMin"
+    | "durationMax"
+    | "tokenMin"
+    | "tokenMax"
+    | "reasoningMin"
+    | "reasoningMax"
+  >,
+): LogFilterValidation {
+  const fromTrimmed = filters.timeFrom.trim();
+  const toTrimmed = filters.timeTo.trim();
+  const fromMs = filters.timeFromMs ?? datetimeLocalToMs(fromTrimmed);
+  const toMs = filters.timeToMs ?? datetimeLocalToMs(toTrimmed);
+  let timeFromError: string | null = null;
+  let timeToError: string | null = null;
+  if (fromTrimmed && fromMs === undefined) {
+    timeFromError = t("请输入有效的时间");
+  }
+  if (toTrimmed && toMs === undefined) {
+    timeToError = t("请输入有效的时间");
+  }
+  if (
+    !timeFromError &&
+    !timeToError &&
+    fromMs !== undefined &&
+    toMs !== undefined &&
+    fromMs > toMs
+  ) {
+    timeToError = t("结束时间不能早于开始时间");
+  }
+
+  const duration = validateNonNegativeIntRange(
+    filters.durationMin,
+    filters.durationMax,
+  );
+  const tokens = validateNonNegativeIntRange(
+    filters.tokenMin,
+    filters.tokenMax,
+  );
+  const reasoning = validateNonNegativeIntRange(
+    filters.reasoningMin,
+    filters.reasoningMax,
+  );
+
+  const hasError = Boolean(
+    timeFromError ||
+      timeToError ||
+      duration.minError ||
+      duration.maxError ||
+      tokens.minError ||
+      tokens.maxError ||
+      reasoning.minError ||
+      reasoning.maxError,
+  );
+
+  return {
+    timeFromError,
+    timeToError,
+    durationMinError: duration.minError,
+    durationMaxError: duration.maxError,
+    tokenMinError: tokens.minError,
+    tokenMaxError: tokens.maxError,
+    reasoningMinError: reasoning.minError,
+    reasoningMaxError: reasoning.maxError,
+    hasError,
+  };
+}
+
 export function logFiltersFromSearch(search: string): LogFilters {
   const params = new URLSearchParams(search);
   const id = (key: string) => {
@@ -146,20 +279,36 @@ export function logFiltersFromSearch(search: string): LogFilters {
     return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0
       ? String(Number(value)) : "";
   };
-  const parseTs = (key: string) => {
+  const parseTsMs = (key: string): number | undefined => {
     const raw = params.get(key) ?? "";
-    if (!/^\d+$/.test(raw)) return "";
+    if (!/^\d+$/.test(raw)) return undefined;
     const n = Number(raw);
-    return Number.isSafeInteger(n) && n > 0 ? msToDatetimeLocal(n) : "";
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
   };
+  const parseStatus = (): LogStatusFilterValue => {
+    const statusFilter = params.get("status_filter") ?? "";
+    if (statusFilter === "anomaly" || statusFilter === "2xx_anomaly") {
+      return statusFilter;
+    }
+    const statusClass = params.get("status_class") ?? "";
+    if (statusClass === "2" || statusClass === "4" || statusClass === "5") {
+      return statusClass;
+    }
+    return "";
+  };
+  const timeFromMs = parseTsMs("time_from_ms");
+  const timeToMs = parseTsMs("time_to_ms");
   return {
     ...EMPTY_FILTERS,
+    statusClass: parseStatus(),
     providerId: id("provider_id"),
     endpointId: id("endpoint_id"),
     apiKeyId: id("api_key_id"),
     model: params.get("model") ?? "",
-    timeFrom: parseTs("time_from_ms"),
-    timeTo: parseTs("time_to_ms"),
+    timeFrom: timeFromMs !== undefined ? msToDatetimeLocal(timeFromMs) : "",
+    timeTo: timeToMs !== undefined ? msToDatetimeLocal(timeToMs) : "",
+    timeFromMs,
+    timeToMs,
   };
 }
 export const LOG_COLUMN_DEFINITIONS = [
@@ -335,31 +484,104 @@ function totalTokens(row: RequestLogRow) {
 function visibleOutputTokens(row: RequestLogRow) {
   return Math.max(row.output_tokens - row.reasoning_output_tokens, 0);
 }
-function rowStatus(row: RequestLogRow) {
-  if (row.http_status === null) {
-    return row.error_type
+export interface LogRowStatusDisplay {
+  tone: "normal" | "warning" | "error";
+  label: string;
+  tooltip: string | null;
+}
+
+export function isAnomalyLogRow(
+  row: Pick<RequestLogRow, "http_status" | "error_type">,
+): boolean {
+  return (row.http_status ?? 0) >= 400 || Boolean(row.error_type?.trim());
+}
+
+function formatLogErrorTooltip(
+  row: Pick<RequestLogRow, "http_status" | "error_type" | "error_message">,
+): string | null {
+  const errorType = row.error_type?.trim() || "";
+  const errorMessage = row.error_message?.trim() || "";
+  if (!errorType && !errorMessage) return null;
+  const statusPrefix =
+    row.http_status != null ? `HTTP ${row.http_status} · ` : "";
+  if (errorType && errorMessage) {
+    return `${statusPrefix}${errorType}: ${errorMessage}`;
+  }
+  return `${statusPrefix}${errorType || errorMessage}`;
+}
+
+export function rowStatus(
+  row: Pick<RequestLogRow, "http_status" | "error_type" | "error_message">,
+): LogRowStatusDisplay {
+  const errorType = row.error_type?.trim() || "";
+  const tooltip = formatLogErrorTooltip(row);
+  if (row.http_status === null || row.http_status === undefined) {
+    return errorType
       ? {
-          tone: "error" as const,
-          label: "失败",
+          tone: "error",
+          label: t("失败"),
+          tooltip,
         }
       : {
-          tone: "normal" as const,
+          tone: "normal",
           label: "—",
+          tooltip: null,
         };
   }
   if (row.http_status >= 500)
     return {
-      tone: "error" as const,
+      tone: "error",
       label: String(row.http_status),
+      tooltip,
     };
   if (row.http_status >= 400)
     return {
-      tone: "warning" as const,
+      tone: "warning",
       label: String(row.http_status),
+      tooltip,
     };
+  if (errorType) {
+    if (errorType === "client_disconnected") {
+      return {
+        tone: "warning",
+        label: t("{{status}} · 断流", { status: row.http_status }),
+        tooltip,
+      };
+    }
+    if (errorType === "response_cancelled") {
+      return {
+        tone: "warning",
+        label: t("{{status}} · 已取消", { status: row.http_status }),
+        tooltip,
+      };
+    }
+    if (errorType === "response_incomplete") {
+      return {
+        tone: "warning",
+        label: t("{{status}} · 未完成", { status: row.http_status }),
+        tooltip,
+      };
+    }
+    if (
+      errorType === "upstream_timeout" ||
+      errorType === "upstream_stream_timeout"
+    ) {
+      return {
+        tone: "error",
+        label: t("{{status}} · 流超时", { status: row.http_status }),
+        tooltip,
+      };
+    }
+    return {
+      tone: "error",
+      label: t("{{status}} · 流异常", { status: row.http_status }),
+      tooltip,
+    };
+  }
   return {
-    tone: "normal" as const,
+    tone: "normal",
     label: String(row.http_status),
+    tooltip: null,
   };
 }
 function formatMaybeMs(value: number | null | undefined) {
@@ -396,7 +618,14 @@ export function LogsPage(props: LogsPageProps) {
   const [searchParams] = useSearchParams();
   const search = searchParams.toString();
   const [filters, setFilters] = useState<LogFilters>(() => logFiltersFromSearch(search));
-  const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(filters.providerId || filters.endpointId));
+  const [advancedOpen, setAdvancedOpen] = useState(() =>
+    Boolean(
+      filters.providerId ||
+        filters.endpointId ||
+        filters.timeFrom ||
+        filters.timeTo,
+    ),
+  );
   const [rows, setRows] = useState<RequestLogRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<RequestLogRow | null>(null);
@@ -418,13 +647,25 @@ export function LogsPage(props: LogsPageProps) {
     const next = logFiltersFromSearch(search);
     setFilters(next);
     setPage(0);
-    setAdvancedOpen(Boolean(next.providerId || next.endpointId));
+    setAdvancedOpen(
+      Boolean(
+        next.providerId || next.endpointId || next.timeFrom || next.timeTo,
+      ),
+    );
     setQuery((current) => ({ filters: next, revision: current.revision + 1 }));
   }, [search]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const requestSequence = useRef(0);
   const preferenceSequence = useRef(0);
+  const filterValidation = useMemo(
+    () => validateLogFilters(filters),
+    [filters],
+  );
   const submitQuery = (next = filters) => {
+    if (validateLogFilters(next).hasError) {
+      setAdvancedOpen(true);
+      return;
+    }
     setPage(0);
     setQuery((current) => ({ filters: next, revision: current.revision + 1 }));
   };
@@ -466,6 +707,10 @@ export function LogsPage(props: LogsPageProps) {
         return;
       }
       const current = query.filters;
+      if (validateLogFilters(current).hasError) {
+        setRows([]);
+        return;
+      }
       const result = await loadRequestLogs(props.settings, {
         page: page + 1,
         page_size: pageSize,
@@ -479,9 +724,17 @@ export function LogsPage(props: LogsPageProps) {
           ? Number(current.endpointId)
           : undefined,
         api_format: current.apiFormat || undefined,
-        status_class: current.statusClass
-          ? Number(current.statusClass)
-          : undefined,
+        status_filter:
+          current.statusClass === "anomaly" ||
+          current.statusClass === "2xx_anomaly"
+            ? current.statusClass
+            : undefined,
+        status_class:
+          current.statusClass === "2" ||
+          current.statusClass === "4" ||
+          current.statusClass === "5"
+            ? Number(current.statusClass)
+            : undefined,
         duration_ms_min: current.durationMin
           ? Number(current.durationMin)
           : undefined,
@@ -503,8 +756,8 @@ export function LogsPage(props: LogsPageProps) {
         reasoning_output_tokens_max: current.reasoningMax
           ? Number(current.reasoningMax)
           : undefined,
-        time_from_ms: datetimeLocalToMs(current.timeFrom),
-        time_to_ms: datetimeLocalToMs(current.timeTo),
+        time_from_ms: current.timeFromMs ?? datetimeLocalToMs(current.timeFrom),
+        time_to_ms: current.timeToMs ?? datetimeLocalToMs(current.timeTo),
       });
       if (sequence === requestSequence.current) {
         setRows(result);
@@ -597,10 +850,7 @@ export function LogsPage(props: LogsPageProps) {
     return out;
   }, [expandedSessions, filteredRows]);
   const errorCount = useMemo(
-    () =>
-      filteredRows.filter(
-        (row) => (row.http_status ?? 0) >= 400 || row.error_type,
-      ).length,
+    () => filteredRows.filter(isAnomalyLogRow).length,
     [filteredRows],
   );
   const pageSummary = useMemo(() => {
@@ -781,10 +1031,10 @@ export function LogsPage(props: LogsPageProps) {
         >
           <Box
             sx={{
-              display: "grid",
-              gridTemplateColumns:
-                "repeat(auto-fit, minmax(min(100%, 180px), 1fr))",
-              gap: 2,
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 1.25,
               flex: 1,
               minWidth: 0,
             }}
@@ -792,6 +1042,7 @@ export function LogsPage(props: LogsPageProps) {
             {
               <>
                 <TextField
+                  fullWidth={false}
                   value={filters.query}
                   placeholder={t("搜索请求 ID、模型或错误")}
                   onChange={(event) =>
@@ -801,19 +1052,27 @@ export function LogsPage(props: LogsPageProps) {
                     }))
                   }
                   label={t("搜索请求 ID、模型或错误")}
+                  sx={{
+                    flex: { sm: "1 1 220px" },
+                    maxWidth: { sm: 300 },
+                    width: { xs: "100%", sm: "auto" },
+                  }}
                 />
                 <Select
                   inputProps={{ "aria-label": t("全部状态") }}
                   displayEmpty
                   value={filters.statusClass}
+                  sx={{ width: { xs: "100%", sm: 172 } }}
                   onChange={(event) =>
                     setFilters((current) => ({
                       ...current,
-                      statusClass: event.target.value,
+                      statusClass: event.target.value as LogStatusFilterValue,
                     }))
                   }
                 >
                   <MenuItem value="">{t("全部状态")}</MenuItem>
+                  <MenuItem value="anomaly">{t("全部异常")}</MenuItem>
+                  <MenuItem value="2xx_anomaly">{t("2xx 流中断")}</MenuItem>
                   <MenuItem value="4">4xx</MenuItem>
                   <MenuItem value="5">5xx</MenuItem>
                   <MenuItem value="2">2xx</MenuItem>
@@ -822,6 +1081,7 @@ export function LogsPage(props: LogsPageProps) {
                   inputProps={{ "aria-label": t("全部密钥") }}
                   displayEmpty
                   value={filters.apiKeyId}
+                  sx={{ width: { xs: "100%", sm: 164 } }}
                   onChange={(event) =>
                     setFilters((current) => ({
                       ...current,
@@ -837,6 +1097,7 @@ export function LogsPage(props: LogsPageProps) {
                   ))}
                 </Select>
                 <TextField
+                  fullWidth={false}
                   value={filters.model}
                   placeholder={t("模型")}
                   onChange={(event) =>
@@ -846,11 +1107,13 @@ export function LogsPage(props: LogsPageProps) {
                     }))
                   }
                   label={t("模型")}
+                  sx={{ width: { xs: "100%", sm: 176 } }}
                 />
                 <Select
                   inputProps={{ "aria-label": t("全部请求类型") }}
                   displayEmpty
                   value={filters.apiFormat}
+                  sx={{ width: { xs: "100%", sm: 184 } }}
                   onChange={(event) =>
                     setFilters((current) => ({
                       ...current,
@@ -875,7 +1138,7 @@ export function LogsPage(props: LogsPageProps) {
                   type="button"
                   size="small"
                   onClick={() => submitQuery()}
-                  disabled={loading}
+                  disabled={loading || filterValidation.hasError}
                 >
                   <Search
                     sx={{
@@ -912,11 +1175,12 @@ export function LogsPage(props: LogsPageProps) {
           <AccordionDetails
             sx={{
               display: "grid",
-              gap: 2,
+              gap: 1.5,
+              alignItems: "start",
               gridTemplateColumns: {
                 xs: "1fr",
-                md: "repeat(2, 1fr)",
-                xl: "repeat(4, 1fr)",
+                sm: "repeat(2, minmax(0, 1fr))",
+                lg: "repeat(4, minmax(0, 1fr))",
               },
             }}
           >
@@ -960,6 +1224,45 @@ export function LogsPage(props: LogsPageProps) {
                   ))}
                 </Select>
                 <TextField
+                  type="datetime-local"
+                  value={filters.timeFrom}
+                  onChange={(event) =>
+                    setFilters((current) => ({
+                      ...current,
+                      timeFrom: event.target.value,
+                      timeFromMs: undefined,
+                    }))
+                  }
+                  label={t("开始时间")}
+                  error={Boolean(
+                    filterValidation.timeFromError ||
+                      filterValidation.timeToError,
+                  )}
+                  helperText={filterValidation.timeFromError ?? undefined}
+                  slotProps={{
+                    inputLabel: { shrink: true },
+                    htmlInput: { max: filters.timeTo || undefined },
+                  }}
+                />
+                <TextField
+                  type="datetime-local"
+                  value={filters.timeTo}
+                  onChange={(event) =>
+                    setFilters((current) => ({
+                      ...current,
+                      timeTo: event.target.value,
+                      timeToMs: undefined,
+                    }))
+                  }
+                  label={t("结束时间")}
+                  error={Boolean(filterValidation.timeToError)}
+                  helperText={filterValidation.timeToError ?? undefined}
+                  slotProps={{
+                    inputLabel: { shrink: true },
+                    htmlInput: { min: filters.timeFrom || undefined },
+                  }}
+                />
+                <TextField
                   value={filters.durationMin}
                   placeholder={t("延迟下限")}
                   onChange={(event) =>
@@ -969,6 +1272,9 @@ export function LogsPage(props: LogsPageProps) {
                     }))
                   }
                   label={t("延迟下限")}
+                  error={Boolean(filterValidation.durationMinError)}
+                  helperText={filterValidation.durationMinError ?? undefined}
+                  slotProps={{ htmlInput: { inputMode: "numeric" } }}
                 />
                 <TextField
                   value={filters.durationMax}
@@ -980,6 +1286,9 @@ export function LogsPage(props: LogsPageProps) {
                     }))
                   }
                   label={t("延迟上限")}
+                  error={Boolean(filterValidation.durationMaxError)}
+                  helperText={filterValidation.durationMaxError ?? undefined}
+                  slotProps={{ htmlInput: { inputMode: "numeric" } }}
                 />
                 <TextField
                   value={filters.tokenMin}
@@ -991,6 +1300,9 @@ export function LogsPage(props: LogsPageProps) {
                     }))
                   }
                   label={t("用量下限")}
+                  error={Boolean(filterValidation.tokenMinError)}
+                  helperText={filterValidation.tokenMinError ?? undefined}
+                  slotProps={{ htmlInput: { inputMode: "numeric" } }}
                 />
                 <TextField
                   value={filters.tokenMax}
@@ -1002,11 +1314,46 @@ export function LogsPage(props: LogsPageProps) {
                     }))
                   }
                   label={t("用量上限")}
+                  error={Boolean(filterValidation.tokenMaxError)}
+                  helperText={filterValidation.tokenMaxError ?? undefined}
+                  slotProps={{ htmlInput: { inputMode: "numeric" } }}
+                />
+                <TextField
+                  value={filters.reasoningMin}
+                  placeholder={t("思考下限")}
+                  onChange={(event) =>
+                    setFilters((current) => ({
+                      ...current,
+                      reasoningMin: event.target.value,
+                    }))
+                  }
+                  label={t("思考下限")}
+                  error={Boolean(filterValidation.reasoningMinError)}
+                  helperText={filterValidation.reasoningMinError ?? undefined}
+                  slotProps={{ htmlInput: { inputMode: "numeric" } }}
+                />
+                <TextField
+                  value={filters.reasoningMax}
+                  placeholder={t("思考上限")}
+                  onChange={(event) =>
+                    setFilters((current) => ({
+                      ...current,
+                      reasoningMax: event.target.value,
+                    }))
+                  }
+                  label={t("思考上限")}
+                  error={Boolean(filterValidation.reasoningMaxError)}
+                  helperText={filterValidation.reasoningMaxError ?? undefined}
+                  slotProps={{ htmlInput: { inputMode: "numeric" } }}
                 />
                 <Select
                   inputProps={{ "aria-label": t("全部用量") }}
                   displayEmpty
                   value={filters.usageObserved}
+                  sx={{
+                    width: { xs: "100%", sm: 164 },
+                    justifySelf: "start",
+                  }}
                   onChange={(event) =>
                     setFilters((current) => ({
                       ...current,
@@ -1019,52 +1366,6 @@ export function LogsPage(props: LogsPageProps) {
                   <MenuItem value="true">{t("已返回用量")}</MenuItem>
                   <MenuItem value="false">{t("未返回用量")}</MenuItem>
                 </Select>
-                <TextField
-                  value={filters.reasoningMin}
-                  placeholder={t("思考下限")}
-                  onChange={(event) =>
-                    setFilters((current) => ({
-                      ...current,
-                      reasoningMin: event.target.value,
-                    }))
-                  }
-                  label={t("思考下限")}
-                />
-                <TextField
-                  value={filters.reasoningMax}
-                  placeholder={t("思考上限")}
-                  onChange={(event) =>
-                    setFilters((current) => ({
-                      ...current,
-                      reasoningMax: event.target.value,
-                    }))
-                  }
-                  label={t("思考上限")}
-                />
-                <TextField
-                  type="datetime-local"
-                  value={filters.timeFrom}
-                  onChange={(event) =>
-                    setFilters((current) => ({
-                      ...current,
-                      timeFrom: event.target.value,
-                    }))
-                  }
-                  label={t("开始时间")}
-                  slotProps={{ inputLabel: { shrink: true } }}
-                />
-                <TextField
-                  type="datetime-local"
-                  value={filters.timeTo}
-                  onChange={(event) =>
-                    setFilters((current) => ({
-                      ...current,
-                      timeTo: event.target.value,
-                    }))
-                  }
-                  label={t("结束时间")}
-                  slotProps={{ inputLabel: { shrink: true } }}
-                />
               </>
             }
           </AccordionDetails>
@@ -1189,23 +1490,47 @@ export function LogsPage(props: LogsPageProps) {
                       : ""}
                   </Typography>
                 ) : null}
-                <Chip
-                  color={
-                    (
-                      {
-                        normal: "success",
-                        warning: "warning",
-                        error: "error",
-                        disabled: "default",
-                        draft: "default",
-                        archived: "default",
-                      } as const
-                    )[errorCount > 0 ? "warning" : "normal"]
-                  }
-                  label={t("{{count}} 条异常", {
-                    count: errorCount,
-                  })}
-                />
+                {(() => {
+                  const anomalyFilterActive =
+                    query.filters.statusClass === "anomaly";
+                  return (
+                    <Tooltip
+                      describeChild
+                      title={
+                        anomalyFilterActive
+                          ? t("点击恢复全部状态")
+                          : t("点击仅看异常请求")
+                      }
+                    >
+                      <Chip
+                        clickable
+                        variant={
+                          anomalyFilterActive || errorCount > 0
+                            ? "filled"
+                            : "outlined"
+                        }
+                        color={
+                          errorCount > 0 || anomalyFilterActive
+                            ? "warning"
+                            : "success"
+                        }
+                        onClick={() => {
+                          const nextStatus: LogStatusFilterValue =
+                            anomalyFilterActive ? "" : "anomaly";
+                          const next = {
+                            ...filters,
+                            statusClass: nextStatus,
+                          };
+                          setFilters(next);
+                          submitQuery(next);
+                        }}
+                        label={t("{{count}} 条异常", {
+                          count: errorCount,
+                        })}
+                      />
+                    </Tooltip>
+                  );
+                })()}
                 <Box
                   sx={{
                     borderRadius: "8px",
@@ -1622,6 +1947,17 @@ export function LogsPage(props: LogsPageProps) {
                   help?: string;
                   mono?: boolean;
                 }> = [
+                  ...(row.error_type
+                    ? [
+                        {
+                          label: t("错误类型"),
+                          value: row.error_type,
+                          copyValue: row.error_type,
+                          copyLabel: "错误类型",
+                          mono: true,
+                        },
+                      ]
+                    : []),
                   {
                     label: t("时间"),
                     value: formatDateTime(row.time_ms),
@@ -1742,17 +2078,6 @@ export function LogsPage(props: LogsPageProps) {
                         },
                       ]
                     : []),
-                  ...(row.error_type
-                    ? [
-                        {
-                          label: t("错误类型"),
-                          value: row.error_type,
-                          copyValue: row.error_type,
-                          copyLabel: "错误类型",
-                          mono: true,
-                        },
-                      ]
-                    : []),
                 ];
                 return (
                   <Box
@@ -1786,11 +2111,27 @@ export function LogsPage(props: LogsPageProps) {
                           >
                             {t("状态")}
                           </Typography>
-                          <Chip
-                            size="small"
-                            color={statusToneMap[status.tone]}
-                            label={t(status.label)}
-                          />
+                          {status.tooltip ? (
+                            <Tooltip describeChild title={status.tooltip}>
+                              <Box
+                                component="span"
+                                tabIndex={0}
+                                sx={{ display: "inline-flex" }}
+                              >
+                                <Chip
+                                  size="small"
+                                  color={statusToneMap[status.tone]}
+                                  label={status.label}
+                                />
+                              </Box>
+                            </Tooltip>
+                          ) : (
+                            <Chip
+                              size="small"
+                              color={statusToneMap[status.tone]}
+                              label={status.label}
+                            />
+                          )}
                         </Box>
                         <Box sx={{ minWidth: 0 }}>
                           <Typography
@@ -1906,6 +2247,50 @@ export function LogsPage(props: LogsPageProps) {
                         </Typography>
                       ) : null}
                     </Paper>
+
+                    {row.error_message ? (
+                      <Alert
+                        severity={
+                          status.tone === "warning" ? "warning" : "error"
+                        }
+                        action={
+                          <IconButton
+                            type="button"
+                            size="small"
+                            color="inherit"
+                            onClick={() =>
+                              void copyField(
+                                row.error_message ?? "",
+                                "错误信息",
+                              )
+                            }
+                            aria-label={t("复制 {{label}}", {
+                              label: "错误信息",
+                            })}
+                          >
+                            <Copy fontSize="small" aria-hidden="true" />
+                          </IconButton>
+                        }
+                      >
+                        <Typography
+                          variant="caption"
+                          sx={{ display: "block", fontWeight: 600, mb: 0.25 }}
+                        >
+                          {t("错误信息")}
+                        </Typography>
+                        <Typography
+                          variant="body2"
+                          sx={{
+                            fontSize: 12.5,
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Consolas, monospace",
+                            overflowWrap: "anywhere",
+                          }}
+                        >
+                          {row.error_message}
+                        </Typography>
+                      </Alert>
+                    ) : null}
 
                     <Paper
                       variant="outlined"
@@ -2884,61 +3269,6 @@ export function LogsPage(props: LogsPageProps) {
                           </Box>
                         ))}
                       </Box>
-                      {row.error_message ? (
-                        <>
-                          <Divider sx={{ my: 1.75 }} />
-                          <Box sx={{ minWidth: 0 }}>
-                            <Stack
-                              direction="row"
-                              sx={{
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                mb: 0.5,
-                              }}
-                            >
-                              <Typography
-                                variant="caption"
-                                color="error.main"
-                                sx={{ fontSize: 11.5, fontWeight: 600 }}
-                              >
-                                {t("错误信息")}
-                              </Typography>
-                              <IconButton
-                                type="button"
-                                size="small"
-                                onClick={() =>
-                                  void copyField(
-                                    row.error_message ?? "",
-                                    "错误信息",
-                                  )
-                                }
-                                aria-label={t("复制 {{label}}", {
-                                  label: "错误信息",
-                                })}
-                                sx={{
-                                  p: 0.25,
-                                  color: "text.secondary",
-                                  "& .MuiSvgIcon-root": { fontSize: 13 },
-                                }}
-                              >
-                                <Copy fontSize="small" aria-hidden="true" />
-                              </IconButton>
-                            </Stack>
-                            <Typography
-                              variant="body2"
-                              sx={{
-                                fontSize: 12.5,
-                                color: "text.primary",
-                                fontFamily:
-                                  "ui-monospace, SFMono-Regular, Consolas, monospace",
-                                overflowWrap: "anywhere",
-                              }}
-                            >
-                              {row.error_message}
-                            </Typography>
-                          </Box>
-                        </>
-                      ) : null}
                     </Paper>
                   </Box>
                 );
@@ -3059,8 +3389,8 @@ function LogColumnValue(props: {
           {formatRequestPath(row.api_format, row.upstream_api_format)}
         </Box>
       );
-    case "status":
-      return (
+    case "status": {
+      const chip = (
         <Chip
           sx={{ height: 20, fontSize: 11, fontWeight: 500 }}
           color={
@@ -3069,15 +3399,22 @@ function LogColumnValue(props: {
                 normal: "success",
                 warning: "warning",
                 error: "error",
-                disabled: "default",
-                draft: "default",
-                archived: "default",
               } as const
             )[status.tone]
           }
-          label={t(status.label)}
+          label={status.label}
         />
       );
+      return status.tooltip ? (
+        <Tooltip describeChild title={status.tooltip}>
+          <Box component="span" tabIndex={0} sx={{ display: "inline-flex" }}>
+            {chip}
+          </Box>
+        </Tooltip>
+      ) : (
+        chip
+      );
+    }
     case "duration":
       return (
         <Box

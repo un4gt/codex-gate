@@ -232,4 +232,116 @@ describe("submitted server log queries", () => {
       screen.queryByRole("button", { name: /ws-child details/ }),
     ).toBeNull();
   });
+
+  it("highlights HTTP 200 mid-stream disconnects and filters anomalies in one click", async () => {
+    const requests: URL[] = [];
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("console-preferences"))
+        return response({ log_visible_columns: ["status", "model"] });
+      requests.push(url);
+      if (url.searchParams.get("status_filter") === "anomaly") {
+        return response([
+          {
+            ...row("mid-stream-disconnect", 200, false),
+            error_type: "client_disconnected",
+            error_message:
+              "client disconnected; upstream metering collection finished",
+          },
+        ]);
+      }
+      return response([
+        row("normal-ok", 200, true),
+        {
+          ...row("mid-stream-disconnect", 200, false),
+          error_type: "client_disconnected",
+          error_message:
+            "client disconnected; upstream metering collection finished",
+        },
+      ]);
+    });
+
+    mount();
+    const table = await screen.findByRole("table", { name: "Request Logs" });
+    expect(await within(table).findByText("200 · Disconnected")).toBeTruthy();
+    expect(within(table).getByText("200")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "1 anomalies" }));
+    await waitFor(() =>
+      expect(
+        requests[requests.length - 1]?.searchParams.get("status_filter"),
+      ).toBe("anomaly"),
+    );
+    await waitFor(() =>
+      expect(within(table).queryByText("200")).toBeNull(),
+    );
+    expect(within(table).getByText("200 · Disconnected")).toBeTruthy();
+
+    fireEvent.click(
+      within(table).getByRole("button", {
+        name: /mid-stream-disconnect details/,
+      }),
+    );
+    const detail = await screen.findByRole("dialog", {
+      name: "mid-stream-disconnect",
+    });
+    expect(within(detail).getByText("200 · Disconnected")).toBeTruthy();
+    expect(within(detail).getByText("client_disconnected")).toBeTruthy();
+    expect(
+      within(detail).getByText(
+        "client disconnected; upstream metering collection finished",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("links start and end time bounds and blocks inverted ranges on the frontend without hitting the backend", async () => {
+    const requests: URL[] = [];
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("console-preferences"))
+        return response({ log_visible_columns: ["status", "model"] });
+      if (url.pathname.endsWith("/logs")) requests.push(url);
+      return response([row("ok-row", 200, true)]);
+    });
+
+    mount();
+    await screen.findByRole("button", { name: /ok-row details/ });
+    const initialCount = requests.length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Advanced filters" }));
+    const startInput = screen.getByLabelText("Start time") as HTMLInputElement;
+    const endInput = screen.getByLabelText("End time") as HTMLInputElement;
+
+    fireEvent.change(startInput, { target: { value: "2026-12-31T15:50" } });
+    expect(endInput.getAttribute("min")).toBe("2026-12-31T15:50");
+
+    fireEvent.change(endInput, { target: { value: "2026-12-31T14:50" } });
+    expect(startInput.getAttribute("max")).toBe("2026-12-31T14:50");
+    expect(
+      screen.getByText("End time cannot be earlier than start time"),
+    ).toBeTruthy();
+
+    const searchButton = screen.getByRole("button", {
+      name: "Search",
+    }) as HTMLButtonElement;
+    expect(searchButton.disabled).toBe(true);
+
+    // Pressing Enter must not send any invalid request to the backend
+    fireEvent.keyDown(endInput, { key: "Enter" });
+    expect(requests.length).toBe(initialCount);
+
+    // Fixing End time clears the error and submits cleanly
+    fireEvent.change(endInput, { target: { value: "2026-12-31T16:50" } });
+    expect(
+      screen.queryByText("End time cannot be earlier than start time"),
+    ).toBeNull();
+    expect(searchButton.disabled).toBe(false);
+
+    fireEvent.click(searchButton);
+    await waitFor(() => expect(requests.length).toBe(initialCount + 1));
+    const latest = requests[requests.length - 1]!;
+    expect(Number(latest.searchParams.get("time_from_ms"))).toBeLessThan(
+      Number(latest.searchParams.get("time_to_ms")),
+    );
+  });
 });

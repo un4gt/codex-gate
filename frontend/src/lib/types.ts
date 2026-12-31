@@ -154,6 +154,7 @@ export interface RequestLogSearchParams {
   api_format?: "chat_completions" | "responses" | "messages" | "gemini";
   error_type?: string;
   status_class?: number;
+  status_filter?: "anomaly" | "2xx_anomaly";
   time_from_ms?: number;
   time_to_ms?: number;
   duration_ms_min?: number;

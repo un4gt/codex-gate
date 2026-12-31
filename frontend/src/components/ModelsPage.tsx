@@ -419,10 +419,10 @@ function ModelInventory(props: InventoryProps) {
         >
           <Box
             sx={{
-              display: "grid",
-              gridTemplateColumns:
-                "repeat(auto-fit, minmax(min(100%, 168px), 1fr))",
-              gap: 1.25,
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 1,
               flex: 1,
               minWidth: 0,
               "& .MuiInputBase-root": { height: 34, bgcolor: "background.paper" },
@@ -431,9 +431,15 @@ function ModelInventory(props: InventoryProps) {
             {
               <>
                 <TextField
+                  fullWidth={false}
                   value={search}
                   placeholder={t("搜索模型、别名或上游")}
                   onChange={(event) => filter("q", event.target.value, true)}
+                  sx={{
+                    flex: { sm: "1 1 220px" },
+                    maxWidth: { sm: 320 },
+                    width: { xs: "100%", sm: "auto" },
+                  }}
                   slotProps={{
                     input: {
                       startAdornment: (
@@ -451,6 +457,7 @@ function ModelInventory(props: InventoryProps) {
                   displayEmpty
                   value={providerId}
                   inputProps={{ "aria-label": t("上游") }}
+                  sx={{ width: { xs: "100%", sm: 164 } }}
                   onChange={(event) =>
                     filter("provider_id", String(event.target.value))
                   }
@@ -466,6 +473,7 @@ function ModelInventory(props: InventoryProps) {
                   displayEmpty
                   value={protocol}
                   inputProps={{ "aria-label": t("原生端点") }}
+                  sx={{ width: { xs: "100%", sm: 172 } }}
                   onChange={(event) =>
                     filter("protocol", String(event.target.value))
                   }
@@ -480,6 +488,7 @@ function ModelInventory(props: InventoryProps) {
                   displayEmpty
                   value={availability}
                   inputProps={{ "aria-label": t("库存") }}
+                  sx={{ width: { xs: "100%", sm: 156 } }}
                   onChange={(event) =>
                     filter("availability", String(event.target.value))
                   }
@@ -492,6 +501,7 @@ function ModelInventory(props: InventoryProps) {
                   displayEmpty
                   value={conversion}
                   inputProps={{ "aria-label": t("转协议") }}
+                  sx={{ width: { xs: "100%", sm: 164 } }}
                   onChange={(event) =>
                     filter("conversion", String(event.target.value))
                   }

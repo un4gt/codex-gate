@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::db::RequestLogFilter;
+use crate::db::{RequestLogFilter, RequestLogStatusFilter};
 use crate::health::{
     EndpointHealthView, ProviderHealthView, UpstreamKeyHealthView, summarize_provider_health,
 };
@@ -25,6 +25,17 @@ use crate::types::{
 use crate::upstream_url;
 use crate::util;
 use tokio::time as tokio_time;
+
+fn parse_request_log_status_filter(
+    raw: Option<&str>,
+) -> Result<Option<RequestLogStatusFilter>, &'static str> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some("anomaly") => Ok(Some(RequestLogStatusFilter::Anomaly)),
+        Some("2xx_anomaly") => Ok(Some(RequestLogStatusFilter::StreamAnomaly2xx)),
+        Some(_) => Err("invalid status_filter"),
+    }
+}
 
 const ALLOWED_PROVIDER_TYPES: [&str; 6] = [
     "openai",
@@ -1160,6 +1171,7 @@ async fn patch_provider_model(req: Request<Incoming>, state: SharedState) -> Htt
         }
     }
 
+    let updated_alias = patch.alias.is_some();
     if let Err(e) = state
         .db
         .update_provider_model(model_id, patch, util::now_ms())
@@ -6218,6 +6230,12 @@ async fn list_logs(req: Request<Incoming>, state: SharedState) -> HttpResponse {
     let api_format = query_string(req.uri().query(), "api_format");
     let error_type = query_string(req.uri().query(), "error_type");
     let status_class = query_i64(req.uri().query(), "status_class").map(|value| value as i32);
+    let status_filter = match parse_request_log_status_filter(
+        query_string(req.uri().query(), "status_filter").as_deref(),
+    ) {
+        Ok(value) => value,
+        Err(message) => return http::json_error(StatusCode::BAD_REQUEST, message),
+    };
     let time_from_ms = query_i64(req.uri().query(), "time_from_ms");
     let time_to_ms = query_i64(req.uri().query(), "time_to_ms");
     let duration_ms_min = query_i64(req.uri().query(), "duration_ms_min");
@@ -6316,6 +6334,7 @@ async fn list_logs(req: Request<Incoming>, state: SharedState) -> HttpResponse {
         api_format,
         error_type,
         status_class,
+        status_filter,
         time_from_ms,
         time_to_ms,
         duration_ms_min,
@@ -7142,5 +7161,23 @@ mod tests {
         assert_eq!(next_auto_key_name(&mut names, "Key", &mut counter), "Key 3");
         assert_eq!(next_auto_key_name(&mut names, "Key", &mut counter), "Key 4");
         assert_eq!(next_auto_key_name(&mut names, "   ", &mut counter), "Key 5");
+    }
+
+    #[test]
+    fn request_log_status_filter_parser_accepts_known_modes_and_rejects_unknown() {
+        assert_eq!(parse_request_log_status_filter(None), Ok(None));
+        assert_eq!(parse_request_log_status_filter(Some("  ")), Ok(None));
+        assert_eq!(
+            parse_request_log_status_filter(Some("anomaly")),
+            Ok(Some(RequestLogStatusFilter::Anomaly))
+        );
+        assert_eq!(
+            parse_request_log_status_filter(Some("2xx_anomaly")),
+            Ok(Some(RequestLogStatusFilter::StreamAnomaly2xx))
+        );
+        assert_eq!(
+            parse_request_log_status_filter(Some("unknown")),
+            Err("invalid status_filter")
+        );
     }
 }

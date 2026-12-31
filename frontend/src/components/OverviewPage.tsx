@@ -48,7 +48,7 @@ import useMediaQuery from "@mui/material/useMediaQuery";
 import { BarChart } from "@mui/x-charts/BarChart";
 import { LineChart, lineClasses } from "@mui/x-charts/LineChart";
 import Decimal from "decimal.js-light";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link, useInRouterContext } from "react-router";
 import { ReceiptDialog } from "./console/ReceiptDialog";
@@ -253,6 +253,7 @@ export default function OverviewPage(props: { data: AppDataContext }) {
     pricedRequests: number;
     unpricedRequests: number;
     logsHref: string | null;
+    anomalyLogsHref: string | null;
   }
 
   const breakdownRows = useMemo<NormalizedBreakdownRow[]>(() => {
@@ -302,6 +303,10 @@ export default function OverviewPage(props: { data: AppDataContext }) {
           pricedRequests: item.priced_requests,
           unpricedRequests: item.unpriced_requests,
           logsHref,
+          anomalyLogsHref:
+            logsHref && item.failed > 0
+              ? `${logsHref}&status_filter=anomaly`
+              : null,
         };
       });
 
@@ -347,6 +352,7 @@ export default function OverviewPage(props: { data: AppDataContext }) {
           breakdownView === "model" && row.label
             ? `/logs?model=${encodeURIComponent(row.label)}${windowQuery}`
             : null,
+        anomalyLogsHref: null,
       };
     });
   }, [breakdownView, overview]);
@@ -390,24 +396,104 @@ export default function OverviewPage(props: { data: AppDataContext }) {
   );
   const tickStep = Math.max(1, Math.ceil(points.length / 5));
 
-  const kpiCards = [
+  const anomalyLogsHref =
+    overview && kpis && kpis.failed > 0
+      ? `/logs?status_filter=anomaly&time_from_ms=${overview.window.from_ms}&time_to_ms=${overview.window.to_ms}`
+      : null;
+
+  const kpiCards: Array<{
+    key: string;
+    label: string;
+    value: string;
+    sub: ReactNode;
+    title: string | undefined;
+  }> = [
     {
       key: "requests",
       label: t("请求数"),
       value: kpis ? formatCompactInteger(kpis.requests) : "—",
-      sub: !kpis
-        ? "—"
-        : kpis.requests === 0
-          ? t("暂无请求")
-          : kpis.failed > 0
-            ? t("成功率 {{rate}}% · 失败 {{failed}}", {
-                rate: (successRate ?? 0).toFixed(1),
-                failed: formatCompactInteger(kpis.failed),
-              })
-            : t("成功率 {{rate}}%", {
-                rate: (successRate ?? 100).toFixed(1),
-              }),
-      title: undefined as string | undefined,
+      sub: !kpis ? (
+        "—"
+      ) : kpis.requests === 0 ? (
+        t("暂无请求")
+      ) : kpis.failed > 0 && anomalyLogsHref ? (
+        <Stack
+          direction="row"
+          sx={{
+            alignItems: "center",
+            gap: 0.5,
+            minWidth: 0,
+            flexWrap: "nowrap",
+          }}
+        >
+          <Box
+            component="span"
+            sx={{
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {t("成功率 {{rate}}%", {
+              rate: (successRate ?? 0).toFixed(1),
+            })}
+          </Box>
+          <Box component="span" aria-hidden="true">
+            ·
+          </Box>
+          <Tooltip describeChild title={t("查看异常日志")}>
+            {inRouter ? (
+              <Button
+                component={Link}
+                to={anomalyLogsHref}
+                variant="text"
+                color="error"
+                size="small"
+                sx={{
+                  minWidth: 0,
+                  minHeight: 0,
+                  px: 0.5,
+                  py: 0.125,
+                  fontSize: 11.5,
+                  lineHeight: 1.3,
+                  fontWeight: 600,
+                  flexShrink: 0,
+                }}
+              >
+                {t("失败 {{count}}", {
+                  count: formatCompactInteger(kpis.failed),
+                })}
+              </Button>
+            ) : (
+              <Button
+                href={anomalyLogsHref}
+                variant="text"
+                color="error"
+                size="small"
+                sx={{
+                  minWidth: 0,
+                  minHeight: 0,
+                  px: 0.5,
+                  py: 0.125,
+                  fontSize: 11.5,
+                  lineHeight: 1.3,
+                  fontWeight: 600,
+                  flexShrink: 0,
+                }}
+              >
+                {t("失败 {{count}}", {
+                  count: formatCompactInteger(kpis.failed),
+                })}
+              </Button>
+            )}
+          </Tooltip>
+        </Stack>
+      ) : (
+        t("成功率 {{rate}}%", {
+          rate: (successRate ?? 100).toFixed(1),
+        })
+      ),
+      title: undefined,
     },
     {
       key: "tokens",
@@ -591,7 +677,10 @@ export default function OverviewPage(props: { data: AppDataContext }) {
             label={t("开始日期")}
             value={customDraftStart}
             onChange={(e) => setCustomDraftStart(e.target.value)}
-            slotProps={{ inputLabel: { shrink: true } }}
+            slotProps={{
+              inputLabel: { shrink: true },
+              htmlInput: { max: customDraftEnd || undefined },
+            }}
             sx={{ width: 148 }}
           />
           <TextField
@@ -600,7 +689,10 @@ export default function OverviewPage(props: { data: AppDataContext }) {
             label={t("结束日期")}
             value={customDraftEnd}
             onChange={(e) => setCustomDraftEnd(e.target.value)}
-            slotProps={{ inputLabel: { shrink: true } }}
+            slotProps={{
+              inputLabel: { shrink: true },
+              htmlInput: { min: customDraftStart || undefined },
+            }}
             sx={{ width: 148 }}
           />
           <Button
@@ -723,6 +815,7 @@ export default function OverviewPage(props: { data: AppDataContext }) {
               </Typography>
             </Tooltip>
             <Typography
+              component="div"
               variant="caption"
               color="text.secondary"
               sx={{
@@ -1439,32 +1532,86 @@ export default function OverviewPage(props: { data: AppDataContext }) {
                           </TableCell>
                           <TableCell align="right" sx={{ py: 1.25, pr: 0 }}>
                             {row.logsHref ? (
-                              inRouter ? (
-                                <Button
-                                  component={Link}
-                                  to={row.logsHref}
-                                  variant="text"
-                                  size="small"
-                                  endIcon={
-                                    <OpenInNewOutlined fontSize="inherit" />
-                                  }
-                                  sx={{ minWidth: 0, px: 0.75, fontSize: 12 }}
-                                >
-                                  {t("明细")}
-                                </Button>
-                              ) : (
-                                <Button
-                                  href={row.logsHref}
-                                  variant="text"
-                                  size="small"
-                                  endIcon={
-                                    <OpenInNewOutlined fontSize="inherit" />
-                                  }
-                                  sx={{ minWidth: 0, px: 0.75, fontSize: 12 }}
-                                >
-                                  {t("明细")}
-                                </Button>
-                              )
+                              <Stack
+                                direction="row"
+                                spacing={0.5}
+                                sx={{
+                                  justifyContent: "flex-end",
+                                  alignItems: "center",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {row.anomalyLogsHref &&
+                                row.failed !== null &&
+                                row.failed > 0 ? (
+                                  <Tooltip describeChild title={t("查看异常日志")}>
+                                    {inRouter ? (
+                                      <Button
+                                        component={Link}
+                                        to={row.anomalyLogsHref}
+                                        variant="text"
+                                        color="error"
+                                        size="small"
+                                        sx={{
+                                          minWidth: 0,
+                                          px: 0.75,
+                                          fontSize: 12,
+                                        }}
+                                      >
+                                        {t("失败 {{count}}", {
+                                          count: formatCompactInteger(
+                                            row.failed,
+                                          ),
+                                        })}
+                                      </Button>
+                                    ) : (
+                                      <Button
+                                        href={row.anomalyLogsHref}
+                                        variant="text"
+                                        color="error"
+                                        size="small"
+                                        sx={{
+                                          minWidth: 0,
+                                          px: 0.75,
+                                          fontSize: 12,
+                                        }}
+                                      >
+                                        {t("失败 {{count}}", {
+                                          count: formatCompactInteger(
+                                            row.failed,
+                                          ),
+                                        })}
+                                      </Button>
+                                    )}
+                                  </Tooltip>
+                                ) : null}
+                                {inRouter ? (
+                                  <Button
+                                    component={Link}
+                                    to={row.logsHref}
+                                    variant="text"
+                                    size="small"
+                                    endIcon={
+                                      <OpenInNewOutlined fontSize="inherit" />
+                                    }
+                                    sx={{ minWidth: 0, px: 0.75, fontSize: 12 }}
+                                  >
+                                    {t("明细")}
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    href={row.logsHref}
+                                    variant="text"
+                                    size="small"
+                                    endIcon={
+                                      <OpenInNewOutlined fontSize="inherit" />
+                                    }
+                                    sx={{ minWidth: 0, px: 0.75, fontSize: 12 }}
+                                  >
+                                    {t("明细")}
+                                  </Button>
+                                )}
+                              </Stack>
                             ) : (
                               "—"
                             )}

@@ -92,6 +92,12 @@ impl From<sqlx::Error> for DbError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestLogStatusFilter {
+    Anomaly,
+    StreamAnomaly2xx,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RequestLogFilter {
     pub query: Option<String>,
@@ -104,6 +110,7 @@ pub struct RequestLogFilter {
     pub api_format: Option<String>,
     pub error_type: Option<String>,
     pub status_class: Option<i32>,
+    pub status_filter: Option<RequestLogStatusFilter>,
     pub time_from_ms: Option<i64>,
     pub time_to_ms: Option<i64>,
     pub duration_ms_min: Option<i64>,
@@ -5025,6 +5032,18 @@ fn append_request_logs_filters_sqlite(
         qb.push(" AND http_status < ");
         qb.push_bind(end);
     }
+    if let Some(status_filter) = filter.status_filter {
+        qb.push(if has_where { " AND " } else { " WHERE " });
+        has_where = true;
+        match status_filter {
+            RequestLogStatusFilter::Anomaly => {
+                qb.push("(request_logs.http_status >= 400 OR (request_logs.error_type IS NOT NULL AND TRIM(request_logs.error_type) <> ''))");
+            }
+            RequestLogStatusFilter::StreamAnomaly2xx => {
+                qb.push("(request_logs.http_status >= 200 AND request_logs.http_status < 300 AND request_logs.error_type IS NOT NULL AND TRIM(request_logs.error_type) <> '')");
+            }
+        }
+    }
     if let Some(time_from_ms) = filter.time_from_ms {
         qb.push(if has_where { " AND " } else { " WHERE " });
         has_where = true;
@@ -5215,6 +5234,18 @@ fn append_request_logs_filters_postgres(
         qb.push_bind(start);
         qb.push(" AND http_status < ");
         qb.push_bind(end);
+    }
+    if let Some(status_filter) = filter.status_filter {
+        qb.push(if has_where { " AND " } else { " WHERE " });
+        has_where = true;
+        match status_filter {
+            RequestLogStatusFilter::Anomaly => {
+                qb.push("(request_logs.http_status >= 400 OR (request_logs.error_type IS NOT NULL AND TRIM(request_logs.error_type) <> ''))");
+            }
+            RequestLogStatusFilter::StreamAnomaly2xx => {
+                qb.push("(request_logs.http_status >= 200 AND request_logs.http_status < 300 AND request_logs.error_type IS NOT NULL AND TRIM(request_logs.error_type) <> '')");
+            }
+        }
     }
     if let Some(time_from_ms) = filter.time_from_ms {
         qb.push(if has_where { " AND " } else { " WHERE " });
@@ -9172,6 +9203,132 @@ CREATE TABLE stats_events (
             rows[0].upstream_api_format.as_deref(),
             Some("chat_completions")
         );
+    }
+
+    #[tokio::test]
+    async fn request_logs_status_filter_should_match_http_errors_and_2xx_stream_anomalies() {
+        let db = sqlite_memory_db().await;
+        let make_log = |id: &str,
+                        time_ms: i64,
+                        http_status: Option<i32>,
+                        error_type: Option<&str>,
+                        span_kind: &str| RequestLogRow {
+            id: id.to_string(),
+            time_ms,
+            api_key_id: 1,
+            provider_id: Some(7),
+            endpoint_id: Some(8),
+            upstream_key_id: Some(9),
+            api_format: "responses".to_string(),
+            upstream_api_format: Some("responses".to_string()),
+            model: Some("model-a".to_string()),
+            http_status,
+            error_type: error_type.map(str::to_string),
+            error_message: error_type.map(|kind| format!("detail: {kind}")),
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            reasoning_output_tokens: 0,
+            usage_observed: true,
+            price_version_id: None,
+            price_tier_index: None,
+            t_stream_ms: Some(1),
+            t_first_byte_ms: Some(2),
+            t_first_token_ms: Some(3),
+            duration_ms: Some(4),
+            span_kind: span_kind.to_string(),
+            transport: "http".to_string(),
+            parent_id: None,
+            ws_session_id: None,
+            ttft_source: Some("delta".into()),
+            requested_reasoning_effort: None,
+            upstream_reasoning_effort: None,
+            requested_service_tier: None,
+            upstream_service_tier: None,
+            service_tier: None,
+            routing_trace: None,
+            created_at_ms: time_ms,
+        };
+
+        db.insert_request_logs(&[
+            make_log("ok-200", 1, Some(200), None, "request"),
+            make_log("ws-open-101", 2, Some(101), None, "ws_session"),
+            make_log(
+                "disconnect-200",
+                3,
+                Some(200),
+                Some("client_disconnected"),
+                "request",
+            ),
+            make_log(
+                "stream-err-200",
+                4,
+                Some(200),
+                Some("upstream_stream_error"),
+                "request",
+            ),
+            make_log(
+                "http-429",
+                5,
+                Some(429),
+                Some("upstream_quota_unavailable"),
+                "request",
+            ),
+            make_log("http-502", 6, Some(502), None, "request"),
+            make_log(
+                "null-status-err",
+                7,
+                None,
+                Some("upstream_timeout"),
+                "request",
+            ),
+        ])
+        .await
+        .expect("insert logs");
+
+        let anomalies = db
+            .list_request_logs(
+                1,
+                20,
+                &RequestLogFilter {
+                    status_filter: Some(RequestLogStatusFilter::Anomaly),
+                    ..RequestLogFilter::default()
+                },
+            )
+            .await
+            .expect("list anomalies");
+        let anomaly_ids = anomalies
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            anomaly_ids,
+            vec![
+                "null-status-err",
+                "http-502",
+                "http-429",
+                "stream-err-200",
+                "disconnect-200",
+            ]
+        );
+
+        let stream_anomalies = db
+            .list_request_logs(
+                1,
+                20,
+                &RequestLogFilter {
+                    status_filter: Some(RequestLogStatusFilter::StreamAnomaly2xx),
+                    ..RequestLogFilter::default()
+                },
+            )
+            .await
+            .expect("list 2xx stream anomalies");
+        let stream_ids = stream_anomalies
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stream_ids, vec!["stream-err-200", "disconnect-200"]);
     }
 
     #[tokio::test]

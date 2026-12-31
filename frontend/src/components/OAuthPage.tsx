@@ -270,8 +270,7 @@ export function OAuthPage(props: OAuthPageProps) {
             {codexProviders.length > 1 ? (
               <FormControl
                 sx={{
-                  width: "100%",
-                  "@media (width >= 64rem)": { width: "20rem" },
+                  width: { xs: "100%", sm: 220 },
                 }}
               >
                 <InputLabel id={`${formId}-provider`}>{t("Codex 上游")}</InputLabel>

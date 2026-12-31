@@ -476,23 +476,29 @@ export function ProvidersPage(
       <Stack
         direction={{ xs: "column", sm: "row" }}
         spacing={1}
-        sx={{ alignItems: { sm: "center" } }}
+        sx={{ alignItems: { sm: "center" }, flexWrap: "wrap" }}
       >
         <TextField
           size="small"
+          fullWidth={false}
           label={t("搜索上游")}
           placeholder={t("按名称或协议筛选")}
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          sx={{ minWidth: { sm: 220 } }}
+          sx={{
+            flex: { sm: "1 1 220px" },
+            maxWidth: { sm: 320 },
+            width: { xs: "100%", sm: "auto" },
+          }}
         />
         <TextField
           select
           size="small"
+          fullWidth={false}
           label={t("协议")}
           value={typeFilter}
           onChange={(e) => setTypeFilter(e.target.value)}
-          sx={{ minWidth: { sm: 170 } }}
+          sx={{ width: { xs: "100%", sm: 224 }, flexShrink: 0 }}
         >
           <MenuItem value="all">{t("全部协议")}</MenuItem>
           {providerTypes.map(([v, l]) => (
@@ -504,10 +510,11 @@ export function ProvidersPage(
         <TextField
           select
           size="small"
+          fullWidth={false}
           label={t("健康筛选")}
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          sx={{ minWidth: { sm: 140 } }}
+          sx={{ width: { xs: "100%", sm: 144 }, flexShrink: 0 }}
         >
           <MenuItem value="all">{t("全部状态")}</MenuItem>
           <MenuItem value="enabled">{t("已启用")}</MenuItem>
@@ -1881,12 +1888,17 @@ function ConnectionEditor({
             <TextField
               size="small"
               select
-              fullWidth
+              fullWidth={false}
               label={t("Key 使用方式")}
               value={p.key_selection_strategy}
               disabled={busy}
               helperText={t(keyStrategyHelperText(p.key_selection_strategy))}
-              sx={{ mb: 1.5 }}
+              sx={{
+                mb: 1.5,
+                alignSelf: "flex-start",
+                width: { xs: "100%", sm: "auto" },
+                "& .MuiInputBase-root": { width: { xs: "100%", sm: 260 } },
+              }}
               onChange={(e) =>
                 action(() =>
                   api.updateProvider(settings, p.id, {

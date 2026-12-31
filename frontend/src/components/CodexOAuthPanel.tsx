@@ -779,9 +779,15 @@ export function CodexOAuthPanel(props: CodexOAuthPanelProps) {
         <TextField
           select
           size="small"
+          fullWidth={false}
           label={t("账号调度方式")}
           value={props.item.provider.key_selection_strategy}
           disabled={busy !== null}
+          sx={{
+            alignSelf: "flex-start",
+            width: { xs: "100%", sm: "auto" },
+            "& .MuiInputBase-root": { width: { xs: "100%", sm: 260 } },
+          }}
           helperText={t(
             props.item.provider.key_selection_strategy === "round_robin"
               ? "每次请求轮换下一个可用账号，适合多账号分摊限额。"
