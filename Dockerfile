@@ -37,7 +37,8 @@ ENV LISTEN_ADDR=0.0.0.0:8080 \
     CODEX_OAUTH_CALLBACK_LISTEN_ADDR=0.0.0.0:1455 \
     STATIC_DIR=/app/static \
     RUST_LOG=info \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    MALLOC_ARENA_MAX=2
 VOLUME ["/app/data"]
 EXPOSE 8080 1455
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \

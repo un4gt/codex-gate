@@ -100,12 +100,36 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
         })
     }
     pub async fn cloud_display(&self) -> Result<BTreeMap<String, Value>, DbError> {
+        #[derive(serde::Deserialize)]
+        struct CloudDisplayRow {
+            display_name: String,
+            brand: String,
+            #[serde(default)]
+            aliases: Vec<String>,
+            quote_provider: String,
+            adaptation: String,
+        }
         with_pool!(self, pool, {
             let rows = sqlx::query("SELECT model_name,data_json,present FROM cloud_model_catalog")
                 .fetch_all(pool)
                 .await?;
-            rows.into_iter().map(|r| { let m:CatalogModel=serde_json::from_str(&r.get::<String,_>("data_json")).map_err(|e| DbError::new(e.to_string()))?;
-                Ok((r.get("model_name"),json!({"display_name":m.display_name,"brand":m.brand,"aliases":m.aliases,"quote_provider":m.quote_provider,"adaptation":m.adaptation,"present":r.get::<bool,_>("present")}))) }).collect()
+            rows.into_iter()
+                .map(|r| {
+                    let m: CloudDisplayRow = serde_json::from_str(&r.get::<String, _>("data_json"))
+                        .map_err(|e| DbError::new(e.to_string()))?;
+                    Ok((
+                        r.get("model_name"),
+                        json!({
+                            "display_name": m.display_name,
+                            "brand": m.brand,
+                            "aliases": m.aliases,
+                            "quote_provider": m.quote_provider,
+                            "adaptation": m.adaptation,
+                            "present": r.get::<bool, _>("present")
+                        }),
+                    ))
+                })
+                .collect()
         })
     }
     pub async fn price_sources(&self) -> Result<BTreeMap<i64, Value>, DbError> {
@@ -247,6 +271,7 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
                     .await?;
             }
             tx.commit().await?;
+            crate::util::trim_allocator_memory();
             Ok(inserted)
         })
     }

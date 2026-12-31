@@ -8,11 +8,56 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::cache::policy::UpstreamCachePolicy;
 use crate::codex_oauth::CodexOAuthRoutingAccount;
 use crate::db::Database;
-use crate::pricing::PriceVersion;
+use crate::pricing::{PriceCard, PriceVersion};
 use crate::types::{
     ModelAlias, ModelAliasTarget, ModelRoute, ProviderGroupMembership, UpstreamEndpoint,
     UpstreamKey, UpstreamProvider,
 };
+
+/// Compact, sorted lookup table for global model prices.
+/// Interns identical `PriceCard` structures so thousands of synced catalog entries
+/// occupy ~250 KiB instead of a multi-megabyte power-of-two `HashMap`.
+#[derive(Clone, Debug, Default)]
+pub struct GlobalPriceTable {
+    cards: Box<[PriceCard]>,
+    entries: Box<[(Box<str>, i64, u32)]>,
+}
+
+impl GlobalPriceTable {
+    pub fn from_prices(prices: impl IntoIterator<Item = (String, PriceVersion)>) -> Self {
+        let mut raw: Vec<(String, PriceVersion)> = prices.into_iter().collect();
+        raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut cards: Vec<PriceCard> = Vec::new();
+        let mut entries: Vec<(Box<str>, i64, u32)> = Vec::with_capacity(raw.len());
+        for (name, version) in raw {
+            let card_idx = match cards.iter().position(|existing| existing == &version.card) {
+                Some(idx) => idx as u32,
+                None => {
+                    let idx = cards.len() as u32;
+                    cards.push(version.card);
+                    idx
+                }
+            };
+            entries.push((name.into_boxed_str(), version.id, card_idx));
+        }
+        Self {
+            cards: cards.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
+        }
+    }
+
+    pub fn get(&self, model_name: &str) -> Option<PriceVersion> {
+        let idx = self
+            .entries
+            .binary_search_by(|(name, _, _)| (**name).cmp(model_name))
+            .ok()?;
+        let (_, id, card_idx) = &self.entries[idx];
+        Some(PriceVersion {
+            id: *id,
+            card: self.cards[*card_idx as usize].clone(),
+        })
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct UpstreamSnapshot {
@@ -30,8 +75,8 @@ pub struct UpstreamSnapshot {
     pub globally_disabled_models: HashSet<String>,
     pub codex_oauth_by_key: HashMap<i64, CodexOAuthRoutingAccount>,
     pub model_registry_ids: Vec<String>,
-    pub provider_prices_by_model: HashMap<i64, HashMap<String, PriceVersion>>,
-    pub global_prices_by_model: HashMap<String, PriceVersion>,
+    pub provider_prices_by_model: Arc<HashMap<i64, HashMap<String, PriceVersion>>>,
+    pub global_prices: Arc<GlobalPriceTable>,
 }
 
 impl UpstreamSnapshot {
@@ -42,12 +87,16 @@ impl UpstreamSnapshot {
             .collect()
     }
 
+    pub fn find_global_price(&self, model_name: &str) -> Option<PriceVersion> {
+        self.global_prices.get(model_name)
+    }
+
     pub fn find_price(&self, provider_id: i64, model_name: &str) -> Option<PriceVersion> {
         self.provider_prices_by_model
             .get(&provider_id)
             .and_then(|items| items.get(model_name))
             .cloned()
-            .or_else(|| self.global_prices_by_model.get(model_name).cloned())
+            .or_else(|| self.global_prices.get(model_name))
     }
 
     pub fn find_price_for_request(
@@ -279,9 +328,17 @@ struct UpstreamCached {
     loaded_at: Instant,
 }
 
+#[derive(Clone)]
+struct CachedPriceTables {
+    fingerprint: (i64, i64, i64),
+    provider_prices_by_model: Arc<HashMap<i64, HashMap<String, PriceVersion>>>,
+    global_prices: Arc<GlobalPriceTable>,
+}
+
 pub struct UpstreamCache {
     policy: UpstreamCachePolicy,
     state: RwLock<Option<UpstreamCached>>,
+    prices_cache: RwLock<Option<CachedPriceTables>>,
     refresh_lock: AsyncMutex<()>,
 }
 
@@ -290,6 +347,7 @@ impl UpstreamCache {
         Self {
             policy,
             state: RwLock::new(None),
+            prices_cache: RwLock::new(None),
             refresh_lock: AsyncMutex::new(()),
         }
     }
@@ -321,6 +379,7 @@ impl UpstreamCache {
 
     pub fn invalidate(&self) {
         *self.state.write() = None;
+        *self.prices_cache.write() = None;
     }
 
     fn get_fresh(&self) -> Option<Arc<UpstreamSnapshot>> {
@@ -388,10 +447,53 @@ impl UpstreamCache {
             .list_all_upstream_key_models()
             .await
             .map_err(|e| e.to_string())?;
-        let prices = db
-            .list_latest_model_prices()
+        let prices_fingerprint = db
+            .active_model_prices_fingerprint()
             .await
             .map_err(|e| e.to_string())?;
+        let cached_prices = self
+            .prices_cache
+            .read()
+            .as_ref()
+            .filter(|entry| entry.fingerprint == prices_fingerprint)
+            .cloned();
+        let (provider_prices_by_model, global_prices) = if let Some(hit) = cached_prices {
+            (hit.provider_prices_by_model, hit.global_prices)
+        } else {
+            let prices = db
+                .list_latest_model_prices()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut provider_map: HashMap<i64, HashMap<String, PriceVersion>> = HashMap::new();
+            let mut global_entries: Vec<(String, PriceVersion)> = Vec::new();
+            for price in prices {
+                let version = PriceVersion {
+                    id: price.id,
+                    card: price.price,
+                };
+                if let Some(provider_id) = price.provider_id {
+                    provider_map
+                        .entry(provider_id)
+                        .or_default()
+                        .insert(price.model_name, version);
+                } else {
+                    global_entries.push((price.model_name, version));
+                }
+            }
+            for items in provider_map.values_mut() {
+                items.shrink_to_fit();
+            }
+            provider_map.shrink_to_fit();
+            let provider_arc = Arc::new(provider_map);
+            let global_arc = Arc::new(GlobalPriceTable::from_prices(global_entries));
+            *self.prices_cache.write() = Some(CachedPriceTables {
+                fingerprint: prices_fingerprint,
+                provider_prices_by_model: provider_arc.clone(),
+                global_prices: global_arc.clone(),
+            });
+            crate::util::trim_allocator_memory();
+            (provider_arc, global_arc)
+        };
 
         let mut keys_by_provider: HashMap<i64, Vec<UpstreamKey>> = HashMap::new();
         for key in upstream_keys {
@@ -487,32 +589,6 @@ impl UpstreamCache {
             .map(|policy| policy.model_name)
             .collect::<HashSet<_>>();
 
-        let mut provider_prices_by_model: HashMap<i64, HashMap<String, PriceVersion>> =
-            HashMap::new();
-        let mut global_prices_by_model = HashMap::new();
-        for price in prices {
-            if let Some(provider_id) = price.provider_id {
-                provider_prices_by_model
-                    .entry(provider_id)
-                    .or_default()
-                    .insert(
-                        price.model_name.clone(),
-                        PriceVersion {
-                            id: price.id,
-                            card: price.price.clone(),
-                        },
-                    );
-            } else {
-                global_prices_by_model.insert(
-                    price.model_name.clone(),
-                    PriceVersion {
-                        id: price.id,
-                        card: price.price.clone(),
-                    },
-                );
-            }
-        }
-
         let mut snapshot = UpstreamSnapshot {
             route_policies: db.route_policies().await.map_err(|e| e.to_string())?,
             providers,
@@ -529,7 +605,7 @@ impl UpstreamCache {
             codex_oauth_by_key,
             model_registry_ids: Vec::new(),
             provider_prices_by_model,
-            global_prices_by_model,
+            global_prices,
         };
         let options = db
             .request_options(master_key)
@@ -550,11 +626,12 @@ impl UpstreamCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProviderModelAliasTarget, ProviderModelState, UpstreamSnapshot};
+    use super::{GlobalPriceTable, ProviderModelAliasTarget, ProviderModelState, UpstreamSnapshot};
     use crate::pricing::{PriceCard, PriceRates, PriceVersion};
     use crate::types::{ModelAlias, ModelAliasTarget, UpstreamKey, UpstreamProvider};
     use rust_decimal::Decimal;
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     fn price(tag: i64) -> PriceVersion {
         PriceVersion {
@@ -574,7 +651,8 @@ mod tests {
         provider_prices_by_model
             .insert(7, HashMap::from([("upstream-model".to_string(), price(7))]));
 
-        let global_prices_by_model = HashMap::from([("gateway-alias".to_string(), price(3))]);
+        let global_prices =
+            GlobalPriceTable::from_prices([("gateway-alias".to_string(), price(3))]);
 
         UpstreamSnapshot {
             route_policies: HashMap::new(),
@@ -591,8 +669,8 @@ mod tests {
             globally_disabled_models: HashSet::new(),
             codex_oauth_by_key: HashMap::new(),
             model_registry_ids: Vec::new(),
-            provider_prices_by_model,
-            global_prices_by_model,
+            provider_prices_by_model: Arc::new(provider_prices_by_model),
+            global_prices: Arc::new(global_prices),
         }
     }
 
@@ -658,7 +736,7 @@ mod tests {
     #[test]
     fn find_price_for_request_falls_back_to_requested_model_price() {
         let mut snapshot = snapshot_with_prices();
-        snapshot.provider_prices_by_model.clear();
+        Arc::make_mut(&mut snapshot.provider_prices_by_model).clear();
 
         let found = snapshot
             .find_price_for_request(7, "gateway-alias", "upstream-model")
@@ -689,7 +767,7 @@ mod tests {
     #[test]
     fn historical_price_should_skip_ambiguous_alias_targets() {
         let mut snapshot = snapshot_with_prices();
-        snapshot.provider_prices_by_model.insert(
+        Arc::make_mut(&mut snapshot.provider_prices_by_model).insert(
             7,
             HashMap::from([
                 ("upstream-model".to_string(), price(7)),

@@ -1,9 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    fmt::Write,
-    path::PathBuf,
-    sync::{Arc, LazyLock},
-};
+use std::{collections::BTreeSet, fmt::Write, path::PathBuf, sync::Arc};
 
 use super::{Receipt, ReceiptTotals};
 use resvg::{tiny_skia, usvg};
@@ -86,12 +81,12 @@ fn cache_receipt_font_files(db: &mut usvg::fontdb::Database) {
     }
 }
 
-static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+fn load_receipt_fonts() -> Arc<usvg::fontdb::Database> {
     let mut db = usvg::fontdb::Database::new();
     db.load_system_fonts();
     cache_receipt_font_files(&mut db);
     Arc::new(db)
-});
+}
 
 fn xml(s: &str) -> String {
     s.chars()
@@ -301,32 +296,36 @@ impl Receipt {
     }
 
     pub fn png_pages(&self, en: bool) -> Result<Vec<Vec<u8>>, String> {
-        let rows = self.lines(en);
-        let (default_font, font_stack, _) = receipt_font_config();
-        let options = usvg::Options {
-            font_family: default_font.into(),
-            fontdb: FONTS.clone(),
-            ..Default::default()
+        let result = {
+            let rows = self.lines(en);
+            let (default_font, font_stack, _) = receipt_font_config();
+            let options = usvg::Options {
+                font_family: default_font.into(),
+                fontdb: load_receipt_fonts(),
+                ..Default::default()
+            };
+            if options.fontdb.faces().next().is_none() {
+                return Err("no fonts available for receipt rendering".into());
+            }
+            let mut output = Vec::new();
+            let pages = paginate(&rows);
+            for (index, lines) in pages.iter().enumerate() {
+                let svg = self.page_svg(en, font_stack, lines, index + 1, pages.len());
+                let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
+                let size = tree.size().to_int_size();
+                let mut pixels = tiny_skia::Pixmap::new(size.width(), size.height())
+                    .ok_or("invalid receipt dimensions")?;
+                resvg::render(
+                    &tree,
+                    tiny_skia::Transform::identity(),
+                    &mut pixels.as_mut(),
+                );
+                output.push(pixels.encode_png().map_err(|e| e.to_string())?);
+            }
+            Ok(output)
         };
-        if options.fontdb.faces().next().is_none() {
-            return Err("no fonts available for receipt rendering".into());
-        }
-        let mut output = Vec::new();
-        let pages = paginate(&rows);
-        for (index, lines) in pages.iter().enumerate() {
-            let svg = self.page_svg(en, font_stack, lines, index + 1, pages.len());
-            let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
-            let size = tree.size().to_int_size();
-            let mut pixels = tiny_skia::Pixmap::new(size.width(), size.height())
-                .ok_or("invalid receipt dimensions")?;
-            resvg::render(
-                &tree,
-                tiny_skia::Transform::identity(),
-                &mut pixels.as_mut(),
-            );
-            output.push(pixels.encode_png().map_err(|e| e.to_string())?);
-        }
-        Ok(output)
+        crate::util::trim_allocator_memory();
+        result
     }
 
     fn page_svg(&self, en: bool, font: &str, rows: &[&Line], page: usize, pages: usize) -> String {

@@ -5168,7 +5168,12 @@ async fn list_prices(req: Request<Incoming>, state: SharedState) -> HttpResponse
                     })
                 })
                 .collect();
-            http::json(StatusCode::OK, &out)
+            drop(display);
+            drop(sources);
+            let resp = http::json(StatusCode::OK, &out);
+            drop(out);
+            util::trim_allocator_memory();
+            resp
         }
         Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -5268,7 +5273,7 @@ pub(crate) async fn reconcile_unpriced_usage(
             Some(provider_id) => {
                 snapshot.find_price_for_historical_request(provider_id, &key.model)
             }
-            None => snapshot.global_prices_by_model.get(&key.model).cloned(),
+            None => snapshot.find_global_price(&key.model),
         };
         let Some(price) = price else {
             continue;
@@ -5283,6 +5288,7 @@ pub(crate) async fn reconcile_unpriced_usage(
                 .await?,
         );
     }
+    util::trim_allocator_memory();
     Ok(backfilled_requests)
 }
 

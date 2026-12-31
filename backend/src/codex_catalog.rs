@@ -2,7 +2,6 @@
 //! Route/credential authorization is resolved by proxy before rendering this catalog.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
 
 use hyper::Uri;
 use serde::Deserialize;
@@ -32,96 +31,94 @@ pub fn client_version(uri: &Uri) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-fn templates() -> Result<&'static BTreeMap<String, Value>, &'static str> {
-    static CATALOG: OnceLock<Result<BTreeMap<String, Value>, &'static str>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            #[derive(Deserialize)]
-            struct Catalog {
-                models: Vec<Value>,
-            }
-            let catalog: Catalog =
-                serde_json::from_str(MODELS_JSON).map_err(|_| "invalid bundled Codex catalog")?;
-            let mut models = BTreeMap::new();
-            for model in catalog.models {
-                let slug = model
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .filter(|slug| !slug.trim().is_empty())
-                    .ok_or("bundled Codex catalog has an empty slug")?;
-                if models.insert(slug.to_owned(), model).is_some() {
-                    return Err("bundled Codex catalog has duplicate slugs");
-                }
-            }
-            Ok(models)
-        })
-        .as_ref()
-        .map_err(|error| *error)
+fn templates() -> Result<BTreeMap<String, Value>, &'static str> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<Value>,
+    }
+    let catalog: Catalog =
+        serde_json::from_str(MODELS_JSON).map_err(|_| "invalid bundled Codex catalog")?;
+    let mut models = BTreeMap::new();
+    for model in catalog.models {
+        let slug = model
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|slug| !slug.trim().is_empty())
+            .ok_or("bundled Codex catalog has an empty slug")?;
+        if models.insert(slug.to_owned(), model).is_some() {
+            return Err("bundled Codex catalog has duplicate slugs");
+        }
+    }
+    Ok(models)
 }
 
 pub fn build_catalog(
     mut candidates: Vec<CatalogCandidate>,
     version: &str,
 ) -> Result<CatalogResponse, &'static str> {
-    let templates = templates()?;
-    candidates.sort_by(|left, right| {
-        let priority = |candidate: &CatalogCandidate| {
-            candidate
+    let response = {
+        let templates = templates()?;
+        candidates.sort_by(|left, right| {
+            let priority = |candidate: &CatalogCandidate| {
+                candidate
+                    .metadata_model
+                    .as_ref()
+                    .and_then(|model| templates.get(model))
+                    .and_then(|model| model.get("priority"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MAX)
+            };
+            priority(left)
+                .cmp(&priority(right))
+                .then_with(|| left.slug.cmp(&right.slug))
+        });
+        let mut seen = HashSet::new();
+        candidates.retain(|candidate| seen.insert(candidate.slug.clone()));
+        let total = candidates.len();
+        let models = candidates.iter().enumerate().map(|(index, candidate)| {
+            let mut model = candidate
                 .metadata_model
                 .as_ref()
-                .and_then(|model| templates.get(model))
-                .and_then(|model| model.get("priority"))
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::MAX)
-        };
-        priority(left)
-            .cmp(&priority(right))
-            .then_with(|| left.slug.cmp(&right.slug))
-    });
-    let mut seen = HashSet::new();
-    candidates.retain(|candidate| seen.insert(candidate.slug.clone()));
-    let total = candidates.len();
-    let models = candidates.iter().enumerate().map(|(index, candidate)| {
-        let mut model = candidate
-            .metadata_model
-            .as_ref()
-            .and_then(|name| templates.get(name))
-            .cloned()
-            .unwrap_or_else(|| fallback_model(&candidate.slug));
-        // Codex also lists agent modes (Ultra and Persistent) alongside API efforts.
-        if candidate.metadata_model.as_deref() == Some("gpt-6.3-astra")
-            && let Some(levels) = model["supported_reasoning_levels"].as_array_mut()
-        {
-            levels.retain(|level| {
-                matches!(
-                    level["effort"].as_str(),
-                    Some("low" | "medium" | "high" | "xhigh" | "max")
-                )
-            });
+                .and_then(|name| templates.get(name))
+                .cloned()
+                .unwrap_or_else(|| fallback_model(&candidate.slug));
+            // Codex also lists agent modes (Ultra and Persistent) alongside API efforts.
+            if candidate.metadata_model.as_deref() == Some("gpt-6.3-astra")
+                && let Some(levels) = model["supported_reasoning_levels"].as_array_mut()
+            {
+                levels.retain(|level| {
+                    matches!(
+                        level["effort"].as_str(),
+                        Some("low" | "medium" | "high" | "xhigh" | "max")
+                    )
+                });
+            }
+            if model["slug"].as_str() != Some(&candidate.slug) {
+                model["display_name"] = json!(candidate.slug);
+                model["upgrade"] = Value::Null;
+                model["availability_nux"] = Value::Null;
+            }
+            model["slug"] = json!(candidate.slug);
+            model["priority"] = json!(index);
+            // A bridge or alias can have the same public name as an unrelated bundled model.
+            if candidate.metadata_model.as_ref() != Some(&candidate.slug) {
+                model["faro_allow_local_metadata"] = json!(false);
+            }
+            // Every candidate is authorized through this gateway's Responses API.
+            // This describes gateway access, not eligibility for a direct OpenAI API key.
+            model["supported_in_api"] = json!(true);
+            adapt_instructions(&mut model, version);
+            model
+        });
+        let (body, included) = encode_bounded(models, MAX_CATALOG_BYTES)?;
+        CatalogResponse {
+            body,
+            included,
+            total,
         }
-        if model["slug"].as_str() != Some(&candidate.slug) {
-            model["display_name"] = json!(candidate.slug);
-            model["upgrade"] = Value::Null;
-            model["availability_nux"] = Value::Null;
-        }
-        model["slug"] = json!(candidate.slug);
-        model["priority"] = json!(index);
-        // A bridge or alias can have the same public name as an unrelated bundled model.
-        if candidate.metadata_model.as_ref() != Some(&candidate.slug) {
-            model["faro_allow_local_metadata"] = json!(false);
-        }
-        // Every candidate is authorized through this gateway's Responses API.
-        // This describes gateway access, not eligibility for a direct OpenAI API key.
-        model["supported_in_api"] = json!(true);
-        adapt_instructions(&mut model, version);
-        model
-    });
-    let (body, included) = encode_bounded(models, MAX_CATALOG_BYTES)?;
-    Ok(CatalogResponse {
-        body,
-        included,
-        total,
-    })
+    };
+    crate::util::trim_allocator_memory();
+    Ok(response)
 }
 
 fn fallback_model(slug: &str) -> Value {

@@ -63,6 +63,84 @@ impl SyncConfig {
         Ok(())
     }
 }
+fn deserialize_compact_metadata<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CompactMetaVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CompactMetaVisitor {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("any JSON metadata value")
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(Value::Null)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut matched_from: Option<String> = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "matched_from" {
+                    matched_from = map.next_value::<Option<String>>()?;
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(match matched_from {
+                Some(origin) => json!({ "matched_from": origin }),
+                None => Value::Null,
+            })
+        }
+    }
+
+    deserializer.deserialize_any(CompactMetaVisitor)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CatalogModel {
     pub model_name: String,
@@ -73,6 +151,11 @@ pub struct CatalogModel {
     pub quote_provider: String,
     pub source_version: String,
     pub adaptation: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Value::is_null",
+        deserialize_with = "deserialize_compact_metadata"
+    )]
     pub metadata: Value,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -211,10 +294,16 @@ pub fn parse(bytes: &[u8]) -> Result<(String, Vec<CatalogModel>, usize), String>
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return parse_toml(bytes, &hash);
     }
-    let root: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if root.get("schema").is_none() {
-        return parse_litellm(&root, &hash);
+    #[derive(Deserialize)]
+    struct SchemaProbe {
+        #[serde(default)]
+        schema: Option<String>,
     }
+    let probe: SchemaProbe = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if probe.schema.is_none() {
+        return parse_litellm_streaming(bytes, &hash);
+    }
+    let root: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if root["schema"] != "cchp.pricing-table/v1" || root["currency"] != "USD" {
         return Err("unsupported pricing schema or currency".into());
     }
@@ -237,23 +326,16 @@ pub fn parse(bytes: &[u8]) -> Result<(String, Vec<CatalogModel>, usize), String>
                 .filter(|p| p["official"].as_bool().unwrap_or(false) == official)
                 .find_map(|p| quote(p).ok().map(|q| (p, q)))
         });
-        let (price_data, quote_provider, adaptation, metadata) = if let Some((p, (card, partial))) =
-            selected
+        let (price_data, quote_provider, adaptation) = if let Some((p, (card, partial))) = selected
         {
             (
                 Some(card.to_json()),
                 p["provider"].as_str().unwrap_or_default().to_string(),
                 if partial { "partial" } else { "supported" },
-                json!({"charges":p["charges"],"tracks":p["tracks"],"warnings":p["warnings"],"source":p["source"]}),
             )
         } else {
             failed += 1;
-            (
-                None,
-                String::new(),
-                "unsupported",
-                json!({"pricing":offers}),
-            )
+            (None, String::new(), "unsupported")
         };
         out.push(CatalogModel {
             model_name: name.into(),
@@ -270,7 +352,7 @@ pub fn parse(bytes: &[u8]) -> Result<(String, Vec<CatalogModel>, usize), String>
             quote_provider,
             source_version: version.clone(),
             adaptation: adaptation.into(),
-            metadata,
+            metadata: Value::Null,
         });
     }
     finalize(version, out, failed)
@@ -359,37 +441,27 @@ fn litellm_card(row: &Value) -> Result<(PriceCard, bool), String> {
     ))
 }
 
-fn parse_litellm(
-    root: &Value,
-    version: &str,
-) -> Result<(String, Vec<CatalogModel>, usize), String> {
-    let rows = root
-        .as_object()
-        .ok_or("LiteLLM catalog must be an object")?;
-    let mut out = Vec::new();
-    let mut failed = 0;
-    for (name, row) in rows {
-        if name == "sample_spec" {
-            continue;
-        }
-        if name.is_empty() || !row.is_object() {
-            failed += 1;
-            continue;
-        }
-        let (price_data, adaptation) = match litellm_card(row) {
-            Ok((card, partial)) => (
-                Some(card.to_json()),
-                if partial { "partial" } else { "supported" },
-            ),
-            Err(_) => {
-                failed += 1;
-                (None, "unsupported")
-            }
-        };
-        let provider = row["litellm_provider"].as_str().unwrap_or_default();
-        out.push(CatalogModel {
-            model_name: name.clone(),
-            display_name: row["display_name"].as_str().unwrap_or(name).into(),
+fn parse_litellm_entry(name: String, row: &Value, version: &str) -> (Option<CatalogModel>, bool) {
+    if name == "sample_spec" {
+        return (None, false);
+    }
+    if name.is_empty() || !row.is_object() {
+        return (None, true);
+    }
+    let (price_data, adaptation, failed) = match litellm_card(row) {
+        Ok((card, partial)) => (
+            Some(card.to_json()),
+            if partial { "partial" } else { "supported" },
+            false,
+        ),
+        Err(_) => (None, "unsupported", true),
+    };
+    let provider = row["litellm_provider"].as_str().unwrap_or_default();
+    let display_name = row["display_name"].as_str().unwrap_or(&name).to_owned();
+    (
+        Some(CatalogModel {
+            model_name: name,
+            display_name,
             // Hosting providers do not necessarily identify the model's manufacturer.
             brand: String::new(),
             aliases: vec![],
@@ -397,9 +469,56 @@ fn parse_litellm(
             quote_provider: provider.into(),
             source_version: version.into(),
             adaptation: adaptation.into(),
-            metadata: row.clone(),
-        });
+            metadata: Value::Null,
+        }),
+        failed,
+    )
+}
+
+fn parse_litellm_streaming(
+    bytes: &[u8],
+    version: &str,
+) -> Result<(String, Vec<CatalogModel>, usize), String> {
+    struct LiteLlmMapVisitor<'a> {
+        version: &'a str,
+        out: Vec<CatalogModel>,
+        failed: usize,
     }
+
+    impl<'de> serde::de::Visitor<'de> for LiteLlmMapVisitor<'_> {
+        type Value = (Vec<CatalogModel>, usize);
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("LiteLLM catalog JSON object")
+        }
+
+        fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while let Some((name, row)) = map.next_entry::<String, Value>()? {
+                let (model, failed) = parse_litellm_entry(name, &row, self.version);
+                if failed {
+                    self.failed += 1;
+                }
+                if let Some(m) = model {
+                    self.out.push(m);
+                }
+            }
+            Ok((self.out, self.failed))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let (out, failed) = serde::Deserializer::deserialize_map(
+        &mut de,
+        LiteLlmMapVisitor {
+            version,
+            out: Vec::new(),
+            failed: 0,
+        },
+    )
+    .map_err(|e| e.to_string())?;
     finalize(version.into(), out, failed)
 }
 
@@ -1062,18 +1181,9 @@ impl<'a> CatalogMatcher<'a> {
             return None;
         }
         let matched = self.resolve(trimmed)?;
-        let mut metadata = matched.metadata.clone();
-        if let Some(obj) = metadata.as_object_mut() {
-            obj.insert(
-                "matched_from".into(),
-                Value::String(matched.model_name.clone()),
-            );
-        } else {
-            metadata = json!({
-                "matched_from": matched.model_name,
-                "origin": metadata,
-            });
-        }
+        let metadata = json!({
+            "matched_from": matched.model_name,
+        });
         let display_name = if matched.display_name == matched.model_name {
             trimmed.to_string()
         } else {
@@ -1204,7 +1314,7 @@ fn parse_toml(bytes: &[u8], hash: &str) -> Result<(String, Vec<CatalogModel>, us
                 .unwrap_or("legacy")
                 .into(),
             source_version: version.into(),
-            metadata: json!({"legacy_toml":item.to_string()}),
+            metadata: Value::Null,
         });
     }
     finalize(version.into(), out, failed)
@@ -1384,6 +1494,8 @@ async fn start(state: SharedState, preview: bool) -> Result<String, String> {
         if let Err(e) = state.db.sync_release(&job.id).await {
             log::error!("release price sync lease: {e}");
         }
+        drop(job);
+        util::trim_allocator_memory();
     });
     Ok(id)
 }
@@ -1453,6 +1565,7 @@ pub fn spawn(state: SharedState) {
                         log::warn!("startup price auto-match failed: {error}");
                     }
                 }
+                util::trim_allocator_memory();
             }
             // Reload persisted settings so other instances observe administrator changes.
             if let Ok(settings) =
@@ -1628,6 +1741,8 @@ pub async fn handle(req: Request<hyper::body::Incoming>, state: SharedState) -> 
                     if let Err(e) = state.db.sync_release(&owner).await {
                         log::error!("release sync lease: {e}");
                     }
+                    drop(job);
+                    util::trim_allocator_memory();
                 });
                 Ok(view)
             }

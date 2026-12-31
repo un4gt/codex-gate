@@ -156,14 +156,22 @@ impl Database {
         if dsn.starts_with("sqlite:") {
             let mut opts =
                 SqliteConnectOptions::from_str(dsn).map_err(|e| DbError::new(e.to_string()))?;
-            opts = opts.create_if_missing(true);
+            opts = opts.create_if_missing(true).statement_cache_capacity(32);
 
             let pool = SqlitePoolOptions::new()
                 .max_connections(max_connections)
                 .after_connect(|conn, _meta| {
                     Box::pin(async move {
-                        // SQLite foreign keys are connection-local; enable for every pooled connection.
-                        let _ = sqlx::query("PRAGMA foreign_keys = ON;").execute(conn).await;
+                        // Connection-local SQLite pragmas: enable foreign keys, cap per-connection
+                        // heap page cache to 512 KiB (OS page cache handles warm reads), and spill
+                        // large temporary sort/group B-trees to disk instead of process RAM.
+                        let _ = sqlx::query("PRAGMA foreign_keys = ON;")
+                            .execute(&mut *conn)
+                            .await;
+                        let _ = sqlx::query("PRAGMA cache_size = -512;")
+                            .execute(&mut *conn)
+                            .await;
+                        let _ = sqlx::query("PRAGMA temp_store = FILE;").execute(conn).await;
                         Ok(())
                     })
                 })
@@ -172,15 +180,10 @@ impl Database {
 
             // Sensible defaults for a single-node gateway.
             // WAL improves concurrent reads; NORMAL is a good tradeoff for durability vs throughput.
-            // NOTE: these PRAGMAs are per-connection; setting them via pool executes on one conn,
-            // but SQLite applies some (like journal_mode) globally per DB file.
             let _ = sqlx::query("PRAGMA journal_mode = WAL;")
                 .execute(&pool)
                 .await;
             let _ = sqlx::query("PRAGMA synchronous = NORMAL;")
-                .execute(&pool)
-                .await;
-            let _ = sqlx::query("PRAGMA temp_store = MEMORY;")
                 .execute(&pool)
                 .await;
 
@@ -2859,6 +2862,35 @@ ON CONFLICT (model_name) DO UPDATE SET enabled = excluded.enabled, updated_at_ms
         match self {
             Database::Sqlite(pool) => list_latest_model_prices_sqlite(pool).await,
             Database::Postgres(pool) => list_latest_model_prices_postgres(pool).await,
+        }
+    }
+
+    pub async fn active_model_prices_fingerprint(&self) -> Result<(i64, i64, i64), DbError> {
+        match self {
+            Database::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at_ms), 0) AS max_upd, COALESCE(MAX(id), 0) AS max_id FROM model_prices WHERE active != 0",
+                )
+                .fetch_one(pool)
+                .await?;
+                Ok((
+                    row.get::<i64, _>("cnt"),
+                    row.get::<i64, _>("max_upd"),
+                    row.get::<i64, _>("max_id"),
+                ))
+            }
+            Database::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT COUNT(*)::BIGINT AS cnt, COALESCE(MAX(updated_at_ms), 0)::BIGINT AS max_upd, COALESCE(MAX(id), 0)::BIGINT AS max_id FROM model_prices WHERE active",
+                )
+                .fetch_one(pool)
+                .await?;
+                Ok((
+                    row.get::<i64, _>("cnt"),
+                    row.get::<i64, _>("max_upd"),
+                    row.get::<i64, _>("max_id"),
+                ))
+            }
         }
     }
 

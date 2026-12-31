@@ -38,3 +38,22 @@ pub fn process_resident_memory_bytes() -> Option<u64> {
 pub fn new_ulid() -> String {
     ulid::Ulid::new().to_string()
 }
+
+/// Advise the system allocator to release unused free pages back to the OS
+/// after bursty background tasks (catalog sync, receipt PNG rasterization, migrations).
+pub fn trim_allocator_memory() {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(any(feature = "mimalloc", feature = "jemalloc"))
+    ))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's `malloc_trim` is thread-safe and reclaims unused pages across arenas.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}

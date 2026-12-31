@@ -236,8 +236,30 @@ async fn serve_static(req: Request<hyper::body::Incoming>, state: SharedState) -
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let worker_threads = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or(default_workers);
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .thread_stack_size(768 * 1024)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let runtime = build_tokio_runtime()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let config = config::Config::from_env().map_err(|e| format!("config error: {e}"))?;
@@ -340,6 +362,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     codex_version::spawn(state.clone());
     notification::spawn(state.clone(), notification_rx);
     codex_oauth_callback::spawn(state.clone());
+    util::trim_allocator_memory();
 
     let addr: SocketAddr = state.config.listen_addr;
     log::info!("listening on {}", addr);
