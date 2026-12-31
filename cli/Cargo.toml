@@ -1,6 +1,6 @@
 [package]
 name = "faro-cli"
-version = "0.0.68-beta"
+version = "0.0.69-beta"
 edition = "2024"
 publish = false
 rust-version = "1.88"
