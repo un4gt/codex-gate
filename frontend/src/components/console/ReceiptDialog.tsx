@@ -137,7 +137,7 @@ export function ReceiptDialog({ settings, onClose }: { settings: ConnectionSetti
     <GlobalStyles styles={{ '@media print': { '#root': { display: 'none' }, body: { overflow: 'visible !important' } } }} />
     <DialogTitle id="receipt-title" sx={{ displayPrint: 'none', py: 1.75 }}>{t('每日小票')}</DialogTitle>
     <DialogContent dividers sx={{ py: 2 }}>
-      <Box component="form" onSubmit={event => { event.preventDefault(); setRange({ from, to }); }}
+      <Box component="form" onSubmit={event => { event.preventDefault(); if (!from || !to || from > to) return; setRange({ from, to }); }}
         sx={{
           display: 'flex',
           flexWrap: 'wrap',
@@ -147,11 +147,15 @@ export function ReceiptDialog({ settings, onClose }: { settings: ConnectionSetti
           displayPrint: 'none',
           '& .MuiInputBase-root': { height: 36 },
         }}>
-        <TextField type="date" label={t('开始日期')} value={from} onChange={event => setFrom(event.target.value)} required
+        <TextField type="date" label={t('开始日期')} value={from} onChange={event => {
+          const nextFrom = event.target.value;
+          setFrom(nextFrom);
+          if (nextFrom && to && nextFrom > to) setTo(nextFrom);
+        }} required
           slotProps={{ htmlInput: { max: today }, inputLabel: { shrink: true } }} sx={{ flex: '1 1 140px' }} />
         <TextField type="date" label={t('结束日期')} value={to} onChange={event => setTo(event.target.value)} required
           slotProps={{ htmlInput: { min: from, max: today }, inputLabel: { shrink: true } }} sx={{ flex: '1 1 140px' }} />
-        <Button type="submit" sx={{ minHeight: 36, px: 2, flex: { xs: '1 1 100%', sm: '0 0 auto' } }}>
+        <Button type="submit" disabled={!from || !to || from > to} sx={{ minHeight: 36, px: 2, flex: { xs: '1 1 100%', sm: '0 0 auto' } }}>
           {t('生成小票')}
         </Button>
       </Box>
@@ -174,7 +178,7 @@ export function ReceiptDialog({ settings, onClose }: { settings: ConnectionSetti
         {displayData.pages.map((png, index) => {
           const image = "data:image/png;base64," + png;
           return <Stack key={index} spacing={1} sx={{ alignItems: 'center', bgcolor: 'background.default', borderRadius: 2, p: 1.5, '@media print': { breakInside: 'avoid', p: 0, bgcolor: 'transparent' } }}>
-            <Box component="img" src={image} alt={t('小票第 {{page}} 页', { page: index + 1 })} sx={{ display: 'block', width: '100%', maxWidth: 480, borderRadius: 1, '@media print': { maxHeight: '250mm', objectFit: 'contain' } }} />
+            <Box component="img" src={image} alt={t('小票第 {{page}} 页', { page: index + 1 })} sx={{ display: 'block', width: '100%', maxWidth: 480, borderRadius: 1, '@media print': { maxWidth: '120mm', height: 'auto' } }} />
             {displayData.pages.length > 1 ? (
               <Button
                 component="a"

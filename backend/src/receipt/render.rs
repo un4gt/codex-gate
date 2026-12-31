@@ -10,7 +10,9 @@ use resvg::{tiny_skia, usvg};
 use rust_decimal::Decimal;
 
 const WIDTH: u32 = 720;
-const ROWS_PER_PAGE: usize = 18;
+// Render receipts as one continuous thermal-slip long image; only split at an
+// extreme safety ceiling so raster dimensions stay well within tiny-skia limits.
+const ROWS_PER_PAGE: usize = 500;
 const INK_PRIMARY: &str = "#272422";
 const INK_MUTED: &str = "#6d6862";
 const RULE_COLOR: &str = "#c8c3ba";
@@ -336,6 +338,12 @@ impl Receipt {
             bold,
             fill,
         };
+        let rule = |body: &mut String, y| {
+            let _ = write!(
+                body,
+                r#"<path d="M40 {y}h640" fill="none" stroke="{RULE_COLOR}" stroke-dasharray="6 5"/>"#
+            );
+        };
         let mut body = String::new();
         let mut y = 64;
         let _ = write!(
@@ -343,17 +351,17 @@ impl Receipt {
             r#"<text x="360" y="{y}" font-size="15" text-anchor="middle" font-weight="600" letter-spacing="2.4" fill="{INK_MUTED}">FARO</text>"#
         );
         y += 52;
-        text(
-            &mut body,
-            360,
-            y,
-            center(36, true, INK_PRIMARY),
-            if self.from == self.to {
-                l("每日 Token 小票", "Daily token receipt")
-            } else {
-                l("Token 小票", "Token receipt")
-            },
-        );
+        let base_title = if self.from == self.to {
+            l("每日 Token 小票", "Daily token receipt")
+        } else {
+            l("Token 小票", "Token receipt")
+        };
+        let title = if page > 1 {
+            format!("{base_title}{}", l("（续）", " (cont.)"))
+        } else {
+            base_title.to_string()
+        };
+        text(&mut body, 360, y, center(36, true, INK_PRIMARY), &title);
         y += 40;
         let dates = if self.from == self.to {
             self.from.clone()
@@ -361,106 +369,104 @@ impl Receipt {
             format!("{} — {}", self.from, self.to)
         };
         text(&mut body, 360, y, center(20, false, INK_PRIMARY), &dates);
-        let issued = chrono::DateTime::from_timestamp_millis(self.issued_at_ms)
-            .zip(self.timezone.parse::<chrono_tz::Tz>().ok())
-            .map(|(time, zone)| {
-                time.with_timezone(&zone)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_default();
-        y += 30;
-        text(
-            &mut body,
-            360,
-            y,
-            center(15, false, INK_MUTED),
-            &format!("{} {} · {}", l("开具", "Issued"), issued, self.timezone),
-        );
-        let rule = |body: &mut String, y| {
-            let _ = write!(
-                body,
-                r#"<path d="M40 {y}h640" fill="none" stroke="{RULE_COLOR}" stroke-dasharray="6 5"/>"#
+        if page == 1 {
+            let issued = chrono::DateTime::from_timestamp_millis(self.issued_at_ms)
+                .zip(self.timezone.parse::<chrono_tz::Tz>().ok())
+                .map(|(time, zone)| {
+                    time.with_timezone(&zone)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            y += 30;
+            text(
+                &mut body,
+                360,
+                y,
+                center(15, false, INK_MUTED),
+                &format!("{} {} · {}", l("开具", "Issued"), issued, self.timezone),
             );
-        };
-        y += 26;
-        rule(&mut body, y);
-        y += 34;
-        text(
-            &mut body,
-            360,
-            y,
-            center(16, false, INK_MUTED),
-            l("TOKEN 总量", "TOTAL TOKENS"),
-        );
-        y += 60;
-        text(
-            &mut body,
-            360,
-            y,
-            center(48, true, INK_PRIMARY),
-            &t.quantity(number),
-        );
-        y += 44;
-        text(
-            &mut body,
-            360,
-            y,
-            center(21, true, INK_PRIMARY),
-            &format!(
-                "{}   {}",
-                l("等量 API 费用", "API-equivalent cost"),
-                t.amount()
-            ),
-        );
-        y += 28;
-        rule(&mut body, y);
-        let input = t.input + t.cache_read + t.cache_write;
-        let hit = if input > 0 {
-            format!("{:.1}%", 100.0 * t.cache_read as f64 / input as f64)
-        } else {
-            "—".into()
-        };
-        let observed = t.requests == 0 || t.requests > t.missing_usage;
-        let measured = |v| {
-            if observed {
-                compact_tokens(v)
+            y += 26;
+            rule(&mut body, y);
+            y += 34;
+            text(
+                &mut body,
+                360,
+                y,
+                center(16, false, INK_MUTED),
+                l("TOKEN 总量", "TOTAL TOKENS"),
+            );
+            y += 60;
+            text(
+                &mut body,
+                360,
+                y,
+                center(48, true, INK_PRIMARY),
+                &t.quantity(number),
+            );
+            y += 44;
+            text(
+                &mut body,
+                360,
+                y,
+                center(21, true, INK_PRIMARY),
+                &format!(
+                    "{}   {}",
+                    l("等量 API 费用", "API-equivalent cost"),
+                    t.amount()
+                ),
+            );
+            y += 28;
+            rule(&mut body, y);
+            let input = t.input + t.cache_read + t.cache_write;
+            let hit = if input > 0 {
+                format!("{:.1}%", 100.0 * t.cache_read as f64 / input as f64)
             } else {
                 "—".into()
+            };
+            let observed = t.requests == 0 || t.requests > t.missing_usage;
+            let measured = |v| {
+                if observed {
+                    compact_tokens(v)
+                } else {
+                    "—".into()
+                }
+            };
+            let fact_label = TextStyle {
+                size: 18,
+                anchor: "start",
+                bold: false,
+                fill: INK_MUTED,
+            };
+            let fact_value = TextStyle {
+                size: 18,
+                anchor: "end",
+                bold: false,
+                fill: INK_PRIMARY,
+            };
+            for (label, value) in [
+                (
+                    l("请求 / 失败", "Requests / failed"),
+                    format!("{} / {}", number(t.requests), number(t.failed)),
+                ),
+                (
+                    l("普通输入 / 输出", "Uncached input / output"),
+                    format!("{} / {}", measured(t.input), measured(t.output)),
+                ),
+                (
+                    l("缓存读取 / 写入", "Cache read / write"),
+                    format!("{} / {}", measured(t.cache_read), measured(t.cache_write)),
+                ),
+                (l("缓存命中率", "Cache hit rate"), hit),
+            ] {
+                y += 34;
+                text(&mut body, 42, y, fact_label, label);
+                text(&mut body, 678, y, fact_value, &value);
             }
-        };
-        let fact_label = TextStyle {
-            size: 18,
-            anchor: "start",
-            bold: false,
-            fill: INK_MUTED,
-        };
-        let fact_value = TextStyle {
-            size: 18,
-            anchor: "end",
-            bold: false,
-            fill: INK_PRIMARY,
-        };
-        for (label, value) in [
-            (
-                l("请求 / 失败", "Requests / failed"),
-                format!("{} / {}", number(t.requests), number(t.failed)),
-            ),
-            (
-                l("普通输入 / 输出", "Uncached input / output"),
-                format!("{} / {}", measured(t.input), measured(t.output)),
-            ),
-            (
-                l("缓存读取 / 写入", "Cache read / write"),
-                format!("{} / {}", measured(t.cache_read), measured(t.cache_write)),
-            ),
-            (l("缓存命中率", "Cache hit rate"), hit),
-        ] {
-            y += 34;
-            text(&mut body, 42, y, fact_label, label);
-            text(&mut body, 678, y, fact_value, &value);
+            y += 22;
+        } else {
+            y += 26;
         }
-        y += 22;
         rule(&mut body, y);
         y += 34;
         let col_head_left = TextStyle {
@@ -569,14 +575,16 @@ impl Receipt {
                 l("区间超过明细保留期", "Period exceeds retention"),
             );
         }
-        y += 32;
-        text(
-            &mut body,
-            360,
-            y,
-            center(15, false, INK_MUTED),
-            &format!("{page} / {pages}"),
-        );
+        if pages > 1 {
+            y += 32;
+            text(
+                &mut body,
+                360,
+                y,
+                center(15, false, INK_MUTED),
+                &format!("{page} / {pages}"),
+            );
+        }
         let h = y + 36;
         let mut edge = String::from("M0 8");
         for _ in 0..45 {
@@ -720,5 +728,55 @@ mod tests {
         assert!(!zh.contains("区间 Token 小票"));
         let en = receipt.page_svg(true, "sans-serif", &[], 1, 1);
         assert!(en.contains(">Token receipt<"));
+    }
+
+    #[test]
+    fn multi_day_receipt_with_dozens_of_models_renders_one_continuous_png() {
+        use super::super::{ReceiptModel, ReceiptProvider};
+
+        let sample_totals = ReceiptTotals {
+            requests: 5,
+            input: 10_000,
+            output: 2_000,
+            cost_usd: Decimal::new(12, 2),
+            ..ReceiptTotals::default()
+        };
+        let models = (0..30)
+            .map(|idx| ReceiptModel {
+                model: Some(format!("model-{idx:02}")),
+                totals: sample_totals.clone(),
+            })
+            .collect::<Vec<_>>();
+        let receipt = Receipt {
+            from: "2026-12-01".into(),
+            to: "2026-12-31".into(),
+            timezone: "Asia/Shanghai".into(),
+            issued_at_ms: 1_798_710_000_000,
+            outside_retention: false,
+            totals: sample_totals.clone(),
+            providers: vec![ReceiptProvider {
+                id: Some(1),
+                name: Some("Primary Relay".into()),
+                totals: sample_totals,
+                models,
+            }],
+        };
+
+        let pages = receipt
+            .png_pages(false)
+            .expect("render continuous receipt PNG");
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let lines = receipt.lines(false);
+        let line_refs = lines.iter().collect::<Vec<_>>();
+        let single_svg = receipt.page_svg(false, "sans-serif", &line_refs, 1, 1);
+        assert!(single_svg.contains("model-29"));
+        assert!(!single_svg.contains("1 / 1"));
+
+        let cont_svg = receipt.page_svg(false, "sans-serif", &line_refs[..2], 2, 2);
+        assert!(cont_svg.contains(">Token 小票（续）<"));
+        assert!(!cont_svg.contains("TOKEN 总量"));
+        assert!(cont_svg.contains("2 / 2"));
     }
 }
