@@ -4,6 +4,50 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CloudDisplayMeta {
+    pub display_name: Box<str>,
+    pub brand: Box<str>,
+    pub aliases: Box<[Box<str>]>,
+    pub quote_provider: Box<str>,
+    pub adaptation: Box<str>,
+    pub present: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PriceSourceMeta {
+    pub source: Box<str>,
+    pub source_version: Option<Box<str>>,
+}
+
+#[derive(serde::Deserialize)]
+struct CloudDisplayRow {
+    display_name: String,
+    brand: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    quote_provider: String,
+    adaptation: String,
+}
+
+fn parse_cloud_display_entry(data_json: &str, present: bool) -> Result<CloudDisplayMeta, DbError> {
+    let m: CloudDisplayRow =
+        serde_json::from_str(data_json).map_err(|e| DbError::new(e.to_string()))?;
+    Ok(CloudDisplayMeta {
+        display_name: m.display_name.into_boxed_str(),
+        brand: m.brand.into_boxed_str(),
+        aliases: m
+            .aliases
+            .into_iter()
+            .map(String::into_boxed_str)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+        quote_provider: m.quote_provider.into_boxed_str(),
+        adaptation: m.adaptation.into_boxed_str(),
+        present,
+    })
+}
+
 // Both supported databases accept numbered parameters and SQL boolean literals.
 macro_rules! with_pool {
     ($db:expr, $pool:ident, $body:block) => {
@@ -99,42 +143,92 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
             .transpose()
         })
     }
-    pub async fn cloud_display(&self) -> Result<BTreeMap<String, Value>, DbError> {
-        #[derive(serde::Deserialize)]
-        struct CloudDisplayRow {
-            display_name: String,
-            brand: String,
-            #[serde(default)]
-            aliases: Vec<String>,
-            quote_provider: String,
-            adaptation: String,
-        }
+    pub async fn cloud_display(&self) -> Result<BTreeMap<String, CloudDisplayMeta>, DbError> {
         with_pool!(self, pool, {
             let rows = sqlx::query("SELECT model_name,data_json,present FROM cloud_model_catalog")
                 .fetch_all(pool)
                 .await?;
             rows.into_iter()
                 .map(|r| {
-                    let m: CloudDisplayRow = serde_json::from_str(&r.get::<String, _>("data_json"))
-                        .map_err(|e| DbError::new(e.to_string()))?;
-                    Ok((
-                        r.get("model_name"),
-                        json!({
-                            "display_name": m.display_name,
-                            "brand": m.brand,
-                            "aliases": m.aliases,
-                            "quote_provider": m.quote_provider,
-                            "adaptation": m.adaptation,
-                            "present": r.get::<bool, _>("present")
-                        }),
-                    ))
+                    let meta = parse_cloud_display_entry(
+                        &r.get::<String, _>("data_json"),
+                        r.get::<bool, _>("present"),
+                    )?;
+                    Ok((r.get("model_name"), meta))
                 })
                 .collect()
         })
     }
-    pub async fn price_sources(&self) -> Result<BTreeMap<i64, Value>, DbError> {
+    pub async fn cloud_display_for_models(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, CloudDisplayMeta>, DbError> {
+        if names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if names.len() > 250 {
+            let mut all = self.cloud_display().await?;
+            all.retain(|name, _| names.contains(name));
+            return Ok(all);
+        }
+        let placeholders = (1..=names.len())
+            .map(|idx| format!("${idx}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT model_name,data_json,present FROM cloud_model_catalog WHERE model_name IN ({placeholders})"
+        );
         with_pool!(self, pool, {
-            Ok(sqlx::query("SELECT id,source,source_version FROM model_prices WHERE active=TRUE").fetch_all(pool).await?.into_iter().map(|r| (r.get("id"),json!({"source":r.get::<String,_>("source"),"source_version":r.get::<Option<String>,_>("source_version")}))).collect())
+            let mut query = sqlx::query(&sql).persistent(false);
+            for name in names {
+                query = query.bind(name);
+            }
+            let rows = query.fetch_all(pool).await?;
+            rows.into_iter()
+                .map(|r| {
+                    let meta = parse_cloud_display_entry(
+                        &r.get::<String, _>("data_json"),
+                        r.get::<bool, _>("present"),
+                    )?;
+                    Ok((r.get("model_name"), meta))
+                })
+                .collect()
+        })
+    }
+    pub async fn price_sources(&self) -> Result<BTreeMap<i64, PriceSourceMeta>, DbError> {
+        with_pool!(self, pool, {
+            Ok(
+                sqlx::query("SELECT id,source,source_version FROM model_prices WHERE active=TRUE")
+                    .fetch_all(pool)
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("id"),
+                            PriceSourceMeta {
+                                source: r.get::<String, _>("source").into_boxed_str(),
+                                source_version: r
+                                    .get::<Option<String>, _>("source_version")
+                                    .map(String::into_boxed_str),
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        })
+    }
+    pub async fn price_source_for_id(&self, id: i64) -> Result<Option<PriceSourceMeta>, DbError> {
+        with_pool!(self, pool, {
+            let row = sqlx::query("SELECT source,source_version FROM model_prices WHERE id=$1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+            Ok(row.map(|r| PriceSourceMeta {
+                source: r.get::<String, _>("source").into_boxed_str(),
+                source_version: r
+                    .get::<Option<String>, _>("source_version")
+                    .map(String::into_boxed_str),
+            }))
         })
     }
     pub async fn local_inventory_model_names(&self) -> Result<BTreeSet<String>, DbError> {
@@ -271,6 +365,9 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
                     .await?;
             }
             tx.commit().await?;
+            if inserted > 0 {
+                super::bump_stats_generation();
+            }
             crate::util::trim_allocator_memory();
             Ok(inserted)
         })
@@ -334,7 +431,9 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
                 Some(p)
                     if sources
                         .get(&p.id)
-                        .ok_or_else(|| DbError::new("local prices changed during preview"))?["source"]
+                        .ok_or_else(|| DbError::new("local prices changed during preview"))?
+                        .source
+                        .as_ref()
                         == "manual" =>
                 {
                     job.counts.manual_preserved += 1;
@@ -359,7 +458,7 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
         owner: &str,
     ) -> Result<Counts, DbError> {
         let now = crate::util::now_ms();
-        with_pool!(self, pool, {
+        let result: Result<Counts, DbError> = with_pool!(self, pool, {
             let mut tx = pool.begin().await?;
             // Fence the lease for the entire transaction, including a recovered worker.
             if sqlx::query("UPDATE price_sync_control SET lease_until_ms=$1 WHERE id=1 AND owner=$2 AND lease_until_ms>$3").bind(now+300_000).bind(owner).bind(now).execute(&mut *tx).await?.rows_affected()!=1 {return Err(DbError::new("sync lease expired"));}
@@ -426,6 +525,14 @@ INSERT INTO price_sync_control (id) VALUES (1) ON CONFLICT (id) DO NOTHING;").ex
             .await?;
             tx.commit().await?;
             Ok(counts)
-        })
+        });
+        let counts = result?;
+        super::bump_stats_generation();
+        if let Database::Sqlite(sqlite_pool) = self {
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+                .execute(sqlite_pool)
+                .await;
+        }
+        Ok(counts)
     }
 }

@@ -575,6 +575,9 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
                 .rows_affected()
                 > 0;
             tx.commit().await?;
+            if deleted {
+                super::bump_stats_generation();
+            }
             Ok(deleted)
         })
     }
@@ -664,6 +667,22 @@ CREATE TABLE IF NOT EXISTS upstream_sync_state (provider_id BIGINT PRIMARY KEY R
     pub async fn allowed_provider_ids(&self, id: i64) -> Result<Vec<i64>, DbError> {
         with_pool!(self, pool, {
             Ok(sqlx::query_scalar("SELECT provider_id FROM api_key_allowed_providers WHERE api_key_id=$1 ORDER BY provider_id").bind(id).fetch_all(pool).await?)
+        })
+    }
+    pub async fn list_all_allowed_provider_ids(&self) -> Result<HashMap<i64, Vec<i64>>, DbError> {
+        with_pool!(self, pool, {
+            let rows = sqlx::query(
+                "SELECT api_key_id, provider_id FROM api_key_allowed_providers ORDER BY api_key_id, provider_id",
+            )
+            .fetch_all(pool)
+            .await?;
+            let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
+            for row in rows {
+                out.entry(row.get("api_key_id"))
+                    .or_default()
+                    .push(row.get("provider_id"));
+            }
+            Ok(out)
         })
     }
     pub async fn authorization_is_direct(&self, id: i64) -> Result<bool, DbError> {

@@ -300,7 +300,7 @@ impl StatsOverviewAggRow {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PricingUsageGroupRow {
     pub price_version_id: Option<i64>,
     pub price_tier_index: Option<i32>,
@@ -311,7 +311,7 @@ pub struct PricingUsageGroupRow {
     pub cache_creation_input_tokens: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct StatsUsageBreakdownRow {
     #[serde(skip)]
     pub usage_observed: bool,
@@ -332,7 +332,7 @@ pub struct StatsUsageBreakdownRow {
     pub cache_creation_input_tokens: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatsSeriesCostGroupRow {
     pub bucket_start_ms: i64,
     pub provider_id: Option<i64>,
@@ -345,7 +345,7 @@ pub struct StatsSeriesCostGroupRow {
     pub cache_creation_input_tokens: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatsApiKeyBreakdownRow {
     pub api_key_id: i64,
     pub api_key_name: Option<String>,
@@ -360,6 +360,22 @@ pub struct StatsApiKeyBreakdownRow {
     pub output_tokens: i64,
     pub cache_read_input_tokens: i64,
     pub cache_creation_input_tokens: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatsOverviewCubeRow {
+    pub bucket_start_ms: i64,
+    pub api_key_id: i64,
+    pub api_key_name: Option<String>,
+    pub provider_id: Option<i64>,
+    pub provider_name: Option<String>,
+    pub model: Option<String>,
+    pub usage_observed: bool,
+    pub raw_price_version_id: Option<i64>,
+    pub raw_price_tier_index: Option<i32>,
+    pub token_mask: i32,
+    pub request_count: i64,
+    pub agg: StatsOverviewAggRow,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

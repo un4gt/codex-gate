@@ -119,6 +119,7 @@ impl Database {
                 query.push_bind(id).push(" ON CONFLICT(api_key_id,provider_id) DO NOTHING");
                 query.build().execute(&mut *tx).await?;
                 tx.commit().await?;
+                super::bump_stats_generation();
                 Ok(CreatedProviderBundle { id, endpoint_ids, key_ids })
             }};
         }

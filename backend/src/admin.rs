@@ -713,10 +713,6 @@ async fn list_provider_models(req: Request<Incoming>, state: SharedState) -> Htt
 }
 
 async fn list_all_provider_models(_req: Request<Incoming>, state: SharedState) -> HttpResponse {
-    let display = match state.db.cloud_display().await {
-        Ok(v) => v,
-        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
     let (models, providers) = match tokio::try_join!(
         state.db.list_all_provider_models(),
         state.db.list_upstream_providers(),
@@ -725,6 +721,14 @@ async fn list_all_provider_models(_req: Request<Incoming>, state: SharedState) -
         Err(error) => {
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
+    };
+    let model_names = models
+        .iter()
+        .map(|model| model.upstream_model.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let display = match state.db.cloud_display_for_models(&model_names).await {
+        Ok(v) => v,
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let providers = providers
         .into_iter()
@@ -2705,26 +2709,14 @@ pub(super) fn mask_upstream_secret(secret: &str) -> String {
 pub(super) async fn provider_usage_totals(state: &SharedState) -> HashMap<i64, Value> {
     match tokio_time::timeout(
         std::time::Duration::from_secs(2),
-        state.db.aggregate_stats_provider_usage_totals(),
+        state
+            .caches
+            .query
+            .get_or_load_provider_usage_totals(&state.db),
     )
     .await
     {
-        Ok(Ok(rows)) => rows
-            .into_iter()
-            .map(|row| {
-                (
-                    row.provider_id,
-                    serde_json::json!({
-                        "request_count": row.request_count,
-                        "input_tokens": row.input_tokens,
-                        "output_tokens": row.output_tokens,
-                        "cache_read_input_tokens": row.cache_read_input_tokens,
-                        "cache_creation_input_tokens": row.cache_creation_input_tokens,
-                        "total_tokens": row.total_tokens,
-                    }),
-                )
-            })
-            .collect::<HashMap<_, _>>(),
+        Ok(Ok(map)) => (*map).clone(),
         Ok(Err(error)) => {
             log::warn!("Failed to aggregate provider lifetime usage: {error}");
             HashMap::new()
@@ -5142,6 +5134,30 @@ async fn upsert_route(req: Request<Incoming>, state: SharedState) -> HttpRespons
 }
 
 async fn list_prices(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    struct LazyPriceJson<'a>(&'a crate::pricing::PriceCard);
+
+    impl Serialize for LazyPriceJson<'_> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            self.0.to_json().serialize(serializer)
+        }
+    }
+
+    #[derive(Serialize)]
+    struct PriceListItem<'a> {
+        id: i64,
+        provider_id: Option<i64>,
+        model_name: &'a str,
+        display: Option<&'a crate::db::price_sync::CloudDisplayMeta>,
+        source: Option<&'a str>,
+        source_version: Option<&'a str>,
+        price_data: LazyPriceJson<'a>,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+    }
+
     let (display, sources) =
         match tokio::try_join!(state.db.cloud_display(), state.db.price_sources()) {
             Ok(v) => v,
@@ -5151,27 +5167,29 @@ async fn list_prices(req: Request<Incoming>, state: SharedState) -> HttpResponse
 
     match state.db.list_latest_model_prices().await {
         Ok(items) => {
-            let out: Vec<Value> = items
-                .into_iter()
+            let out: Vec<PriceListItem<'_>> = items
+                .iter()
                 .filter(|p| provider_id.is_none_or(|id| p.provider_id == Some(id)))
                 .map(|p| {
-                    serde_json::json!({
-                        "id": p.id,
-                        "provider_id": p.provider_id,
-                        "model_name": p.model_name,
-                        "display": display.get(&p.model_name),
-                        "source": sources.get(&p.id).and_then(|v|v.get("source")),
-                        "source_version": sources.get(&p.id).and_then(|v|v.get("source_version")),
-                        "price_data": p.price.to_json(),
-                        "created_at_ms": p.created_at_ms,
-                        "updated_at_ms": p.updated_at_ms
-                    })
+                    let meta = sources.get(&p.id);
+                    PriceListItem {
+                        id: p.id,
+                        provider_id: p.provider_id,
+                        model_name: &p.model_name,
+                        display: display.get(&p.model_name),
+                        source: meta.map(|v| v.source.as_ref()),
+                        source_version: meta.and_then(|v| v.source_version.as_deref()),
+                        price_data: LazyPriceJson(&p.price),
+                        created_at_ms: p.created_at_ms,
+                        updated_at_ms: p.updated_at_ms,
+                    }
                 })
                 .collect();
-            drop(display);
-            drop(sources);
             let resp = http::json(StatusCode::OK, &out);
             drop(out);
+            drop(items);
+            drop(display);
+            drop(sources);
             util::trim_allocator_memory();
             resp
         }
@@ -5223,9 +5241,14 @@ pub(crate) async fn reconcile_unpriced_usage(
     time_from_ms: i64,
     time_to_ms: i64,
 ) -> Result<u64, crate::db::DbError> {
+    let incomplete_ids = state
+        .caches
+        .query
+        .get_or_load_incomplete_price_version_ids(&state.db)
+        .await?;
     let keys = state
         .db
-        .list_pricing_reconciliation_keys(time_from_ms, time_to_ms)
+        .list_pricing_reconciliation_keys_with_incomplete(time_from_ms, time_to_ms, &incomplete_ids)
         .await?;
     if keys.is_empty() {
         return Ok(0);
@@ -5237,7 +5260,11 @@ pub(crate) async fn reconcile_unpriced_usage(
         .collect::<Vec<_>>();
     existing_version_ids.sort_unstable();
     existing_version_ids.dedup();
-    let existing_versions = state.db.list_price_versions(&existing_version_ids).await?;
+    let existing_versions = state
+        .caches
+        .query
+        .get_or_load_price_versions(&state.db, &existing_version_ids)
+        .await?;
     let existing_versions = existing_versions
         .into_iter()
         .map(|version| (version.id, version))
@@ -5453,11 +5480,14 @@ async fn get_price(req: Request<Incoming>, state: SharedState) -> HttpResponse {
     let Some(p) = price else {
         return http::json_error(StatusCode::NOT_FOUND, "price not found");
     };
-    let (display, sources) =
-        match tokio::try_join!(state.db.cloud_display(), state.db.price_sources()) {
-            Ok(v) => v,
-            Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
+    let target_names = std::collections::BTreeSet::from([p.model_name.clone()]);
+    let (display, source_meta) = match tokio::try_join!(
+        state.db.cloud_display_for_models(&target_names),
+        state.db.price_source_for_id(p.id),
+    ) {
+        Ok(v) => v,
+        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     http::json(
         StatusCode::OK,
         &serde_json::json!({
@@ -5465,8 +5495,8 @@ async fn get_price(req: Request<Incoming>, state: SharedState) -> HttpResponse {
             "provider_id": p.provider_id,
             "model_name": p.model_name,
             "display": display.get(&p.model_name),
-            "source": sources.get(&p.id).and_then(|v|v.get("source")),
-            "source_version": sources.get(&p.id).and_then(|v|v.get("source_version")),
+            "source": source_meta.as_ref().map(|v| v.source.as_ref()),
+            "source_version": source_meta.as_ref().and_then(|v| v.source_version.as_deref()),
             "price_data": p.price.to_json(),
             "created_at_ms": p.created_at_ms,
             "updated_at_ms": p.updated_at_ms
@@ -5600,75 +5630,38 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
     } else {
         MILLIS_PER_HOUR
     };
-    let breakdown_timeout = std::time::Duration::from_secs(2);
-    let (
-        buckets_res,
-        series_cost_res,
-        pricing_groups_res,
-        breakdown_res,
-        api_key_breakdown_res,
-        snapshot_res,
-    ) = tokio::join!(
-        state.db.aggregate_stats_series(from_ms, to_ms, interval_ms),
-        state
-            .db
-            .aggregate_stats_series_cost_groups(from_ms, to_ms, interval_ms),
-        state.db.aggregate_pricing_usage_groups(from_ms, to_ms),
-        tokio_time::timeout(
-            breakdown_timeout,
-            state
-                .db
-                .aggregate_stats_usage_breakdown(from_ms, to_ms, true),
-        ),
-        tokio_time::timeout(
-            breakdown_timeout,
-            state.db.aggregate_stats_api_key_breakdown(from_ms, to_ms),
+    let quantize_window = period != "custom" || query_i64(query, "from_ms").is_none();
+    let (cube_res, snapshot_res) = tokio::join!(
+        state.caches.query.get_or_load_overview_cube(
+            &state.db,
+            from_ms,
+            to_ms,
+            interval_ms,
+            quantize_window,
         ),
         state
             .caches
             .upstream
             .get(&state.db, &state.config.master_key),
     );
-    let (buckets, pricing_groups) = match (buckets_res, pricing_groups_res) {
-        (Ok(agg), Ok(groups)) => (agg, groups),
-        (Err(error), _) | (_, Err(error)) => {
-            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-        }
-    };
-    let series_cost_groups = match series_cost_res {
+    let cube = match cube_res {
         Ok(rows) => rows,
         Err(error) => {
-            log::warn!("Failed to aggregate series cost groups: {error}");
-            Vec::new()
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
     };
     let snapshot = match snapshot_res {
         Ok(snapshot) => snapshot,
         Err(error) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
+    let crate::cache::query_cache::FoldedStatsOverview {
+        buckets,
+        series_cost_groups,
+        pricing_groups,
+        usage_breakdown_all,
+        api_key_breakdown_rows,
+    } = crate::cache::query_cache::fold_stats_overview_cube(&cube);
     let (agg, mut points) = stats_series_points(from_ms, to_ms, interval_ms, buckets);
-    let usage_breakdown_all = match breakdown_res {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(error)) => {
-            log::warn!("Failed to aggregate usage breakdown: {error}");
-            Vec::new()
-        }
-        Err(_) => {
-            log::warn!("Usage breakdown aggregation timed out");
-            Vec::new()
-        }
-    };
-    let api_key_breakdown_rows = match api_key_breakdown_res {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(error)) => {
-            log::warn!("Failed to aggregate api key breakdown: {error}");
-            Vec::new()
-        }
-        Err(_) => {
-            log::warn!("API key breakdown aggregation timed out");
-            Vec::new()
-        }
-    };
     // Preserve legacy by_model / by_provider contract (usage-observed rows only)
     let usage_breakdown = usage_breakdown_all
         .iter()
@@ -5710,7 +5703,12 @@ async fn stats_overview(req: Request<Incoming>, state: SharedState) -> HttpRespo
         .collect::<Vec<_>>();
     price_version_ids.sort_unstable();
     price_version_ids.dedup();
-    let price_versions = match state.db.list_price_versions(&price_version_ids).await {
+    let price_versions = match state
+        .caches
+        .query
+        .get_or_load_price_versions(&state.db, &price_version_ids)
+        .await
+    {
         Ok(versions) => versions,
         Err(error) => {
             return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
@@ -6364,7 +6362,12 @@ async fn list_logs(req: Request<Incoming>, state: SharedState) -> HttpResponse {
                 .collect::<Vec<_>>();
             price_version_ids.sort_unstable();
             price_version_ids.dedup();
-            let versions = match state.db.list_price_versions(&price_version_ids).await {
+            let versions = match state
+                .caches
+                .query
+                .get_or_load_price_versions(&state.db, &price_version_ids)
+                .await
+            {
                 Ok(versions) => versions,
                 Err(error) => {
                     return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());

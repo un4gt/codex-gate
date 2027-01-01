@@ -2144,7 +2144,7 @@ output_cost_per_token = 2e-6
         db.apply_sync(&missing_source, &HashSet::new(), "worker")
             .await
             .unwrap();
-        assert_eq!(db.cloud_display().await.unwrap()["n"]["present"], false);
+        assert!(!db.cloud_display().await.unwrap()["n"].present);
         assert_eq!(db.list_latest_model_prices().await.unwrap().len(), 2);
         // Negative results are shared across workers and invalidated by new model IDs.
         let provider = db

@@ -3,11 +3,13 @@ use std::time::Duration;
 
 pub mod api_key_cache;
 pub mod policy;
+pub mod query_cache;
 pub mod transport_capability;
 pub mod upstream_cache;
 
 use api_key_cache::ApiKeyCache;
 use policy::{ApiKeyCachePolicy, UpstreamCachePolicy};
+use query_cache::QueryCache;
 use transport_capability::TransportCapabilityCache;
 use upstream_cache::UpstreamCache;
 
@@ -16,6 +18,7 @@ pub struct Caches {
     pub api_keys: Arc<ApiKeyCache>,
     pub upstream: Arc<UpstreamCache>,
     pub transport_capability: Arc<TransportCapabilityCache>,
+    pub query: Arc<QueryCache>,
 }
 
 impl Caches {
@@ -35,6 +38,7 @@ impl Caches {
                 upstream_stale_grace,
             ))),
             transport_capability: Arc::new(TransportCapabilityCache::new()),
+            query: Arc::new(QueryCache::new()),
         }
     }
 }

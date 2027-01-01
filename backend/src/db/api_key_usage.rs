@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS api_key_spend_events (
   cost_usd TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_api_key_spend_events_key_time ON api_key_spend_events(api_key_id, time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_api_key_spend_events_time ON api_key_spend_events(time_ms DESC, api_key_id);
 "#;
 
 const CREATE_SPEND_EVENTS_TABLE_POSTGRES: &str = r#"
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS api_key_spend_events (
   cost_usd TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_api_key_spend_events_key_time ON api_key_spend_events(api_key_id, time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_api_key_spend_events_time ON api_key_spend_events(time_ms DESC, api_key_id);
 "#;
 
 pub(super) fn decode_limit(value: Option<String>) -> Result<Option<ApiKeyLimit>, DbError> {
@@ -345,20 +347,21 @@ WHERE k.id = $1 AND k.enabled = TRUE AND (k.expires_at_ms IS NULL OR k.expires_a
         key_id: i64,
         now_ms: i64,
     ) -> Result<ApiKeyWindowSpend, DbError> {
+        use futures_util::TryStreamExt;
+
         let bounds = window_boundaries_ms(now_ms);
         let earliest = bounds.earliest_ms();
         with_pool!(self, pool, {
-            let rows = sqlx::query(
+            let mut stream = sqlx::query(
                 "SELECT time_ms, cost_usd FROM api_key_spend_events WHERE api_key_id = $1 AND time_ms >= $2",
             )
             .bind(key_id)
             .bind(earliest)
-            .fetch_all(pool)
-            .await?;
+            .fetch(pool);
             let mut spend = ApiKeyWindowSpend::default();
-            for row in rows {
+            while let Some(row) = stream.try_next().await? {
                 let ts: i64 = row.get("time_ms");
-                let raw: String = row.get("cost_usd");
+                let raw: &str = row.get("cost_usd");
                 let Ok(amount) = Decimal::from_str(raw.trim()) else {
                     continue;
                 };
@@ -386,20 +389,21 @@ WHERE k.id = $1 AND k.enabled = TRUE AND (k.expires_at_ms IS NULL OR k.expires_a
         &self,
         now_ms: i64,
     ) -> Result<HashMap<i64, ApiKeyWindowSpend>, DbError> {
+        use futures_util::TryStreamExt;
+
         let bounds = window_boundaries_ms(now_ms);
         let earliest = bounds.earliest_ms();
         with_pool!(self, pool, {
-            let rows = sqlx::query(
+            let mut stream = sqlx::query(
                 "SELECT api_key_id, time_ms, cost_usd FROM api_key_spend_events WHERE time_ms >= $1",
             )
             .bind(earliest)
-            .fetch_all(pool)
-            .await?;
+            .fetch(pool);
             let mut out: HashMap<i64, ApiKeyWindowSpend> = HashMap::new();
-            for row in rows {
+            while let Some(row) = stream.try_next().await? {
                 let key_id: i64 = row.get("api_key_id");
                 let ts: i64 = row.get("time_ms");
-                let raw: String = row.get("cost_usd");
+                let raw: &str = row.get("cost_usd");
                 let Ok(amount) = Decimal::from_str(raw.trim()) else {
                     continue;
                 };

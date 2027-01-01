@@ -1061,7 +1061,7 @@ CREATE TABLE IF NOT EXISTS codex_oauth_accounts (
   FOREIGN KEY(provider_id) REFERENCES upstream_providers(id) ON DELETE CASCADE,
   UNIQUE(provider_id, account_hash)
 );
-CREATE INDEX IF NOT EXISTS idx_codex_oauth_accounts_provider ON codex_oauth_accounts(provider_id);
+DROP INDEX IF EXISTS idx_codex_oauth_accounts_provider;
 CREATE INDEX IF NOT EXISTS idx_codex_oauth_accounts_refresh_lease ON codex_oauth_accounts(refresh_lease_until_ms);
 "#,
     )
@@ -1091,7 +1091,7 @@ CREATE TABLE IF NOT EXISTS codex_oauth_accounts (
   updated_at_ms BIGINT NOT NULL,
   UNIQUE(provider_id, account_hash)
 );
-CREATE INDEX IF NOT EXISTS idx_codex_oauth_accounts_provider ON codex_oauth_accounts(provider_id);
+DROP INDEX IF EXISTS idx_codex_oauth_accounts_provider;
 CREATE INDEX IF NOT EXISTS idx_codex_oauth_accounts_refresh_lease ON codex_oauth_accounts(refresh_lease_until_ms);
 "#,
     )

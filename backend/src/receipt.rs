@@ -142,8 +142,9 @@ impl Receipt {
         ids.sort_unstable();
         ids.dedup();
         let prices = state
-            .db
-            .list_price_versions(&ids)
+            .caches
+            .query
+            .get_or_load_price_versions(&state.db, &ids)
             .await?
             .into_iter()
             .map(|p| (p.id, p))

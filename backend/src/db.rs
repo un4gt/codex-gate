@@ -1,5 +1,5 @@
 mod api_key_usage;
-mod price_sync;
+pub(crate) mod price_sync;
 mod provider_config;
 pub mod upstream_config;
 pub use provider_config::ProviderBundle;
@@ -7,10 +7,12 @@ pub use provider_config::ProviderBundle;
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::api_key_usage::ApiKeyLimit;
 use crate::crypto;
@@ -19,12 +21,24 @@ use crate::pricing::{PriceCard, PriceVersion};
 use crate::request_overrides::RequestOverrides;
 use crate::types::{
     ApiKeyAuth, GatewayModelPolicy, ModelAlias, ModelAliasTarget, ModelPrice, ModelRoute,
-    PricingReconciliationKeyRow, PricingUsageGroupRow, ProviderGroup, ProviderGroupMembership,
-    ProviderGroupRef, ProviderModel, RequestLogRow, RuntimeSettingRow, StatsApiKeyBreakdownRow,
-    StatsDailyRow, StatsEventRow, StatsHourlyRow, StatsOverviewAggRow, StatsProviderUsageTotalsRow,
-    StatsSeriesCostGroupRow, StatsUpstreamKeyUsageRow, StatsUsageBreakdownRow, UpstreamEndpoint,
-    UpstreamKey, UpstreamKeyMeta, UpstreamKeyModel, UpstreamProvider,
+    PricingReconciliationKeyRow, ProviderGroup, ProviderGroupMembership, ProviderGroupRef,
+    ProviderModel, RequestLogRow, RuntimeSettingRow, StatsDailyRow, StatsEventRow, StatsHourlyRow,
+    StatsOverviewAggRow, StatsOverviewCubeRow, StatsProviderUsageTotalsRow,
+    StatsUpstreamKeyUsageRow, StatsUsageBreakdownRow, UpstreamEndpoint, UpstreamKey,
+    UpstreamKeyMeta, UpstreamKeyModel, UpstreamProvider,
 };
+#[cfg(test)]
+use crate::types::{PricingUsageGroupRow, StatsApiKeyBreakdownRow, StatsSeriesCostGroupRow};
+
+static STATS_DATA_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn stats_generation() -> u64 {
+    STATS_DATA_GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_stats_generation() {
+    STATS_DATA_GENERATION.fetch_add(1, Ordering::Release);
+}
 
 const REQUEST_LOG_SELECT_COLUMNS: &str = r#"
   request_logs.id, request_logs.time_ms, request_logs.api_key_id, request_logs.provider_id, request_logs.endpoint_id, request_logs.upstream_key_id,
@@ -156,7 +170,10 @@ impl Database {
         if dsn.starts_with("sqlite:") {
             let mut opts =
                 SqliteConnectOptions::from_str(dsn).map_err(|e| DbError::new(e.to_string()))?;
-            opts = opts.create_if_missing(true).statement_cache_capacity(32);
+            opts = opts
+                .create_if_missing(true)
+                .statement_cache_capacity(128)
+                .busy_timeout(std::time::Duration::from_secs(5));
 
             let pool = SqlitePoolOptions::new()
                 .max_connections(max_connections)
@@ -191,9 +208,12 @@ impl Database {
         }
 
         if dsn.starts_with("postgres:") || dsn.starts_with("postgresql:") {
+            let opts = PgConnectOptions::from_str(dsn)
+                .map_err(|e| DbError::new(e.to_string()))?
+                .statement_cache_capacity(128);
             let pool = PgPoolOptions::new()
                 .max_connections(max_connections)
-                .connect(dsn)
+                .connect_with(opts)
                 .await?;
             return Ok(Database::Postgres(pool));
         }
@@ -290,9 +310,14 @@ LIMIT 1
             }
         };
         if let Some(value) = item.as_mut() {
-            value.provider_groups = self.list_api_key_provider_groups(value.id).await?;
-            value.allowed_provider_ids = self.allowed_provider_ids(value.id).await?;
-            value.policy_limits = self.get_api_key_policy(value.id).await?;
+            let (groups, allowed, policy) = tokio::try_join!(
+                self.list_api_key_provider_groups(value.id),
+                self.allowed_provider_ids(value.id),
+                self.get_api_key_policy(value.id),
+            )?;
+            value.provider_groups = groups;
+            value.allowed_provider_ids = allowed;
+            value.policy_limits = policy;
         }
         Ok(item)
     }
@@ -322,6 +347,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 .bind(limit)
                 .execute(pool)
                 .await?;
+                bump_stats_generation();
                 Ok(res.last_insert_rowid())
             }
             Database::Postgres(pool) => {
@@ -342,6 +368,7 @@ RETURNING id
                 .bind(limit)
                 .fetch_one(pool)
                 .await?;
+                bump_stats_generation();
                 Ok(row.get::<i64, _>("id"))
             }
         }
@@ -404,11 +431,14 @@ ORDER BY id DESC
                     .collect::<Result<_, DbError>>()?
             }
         };
-        let groups_by_key = self.list_all_api_key_provider_groups().await?;
-        let policies_by_key = self.list_api_key_policies().await?;
+        let (groups_by_key, allowed_by_key, policies_by_key) = tokio::try_join!(
+            self.list_all_api_key_provider_groups(),
+            self.list_all_allowed_provider_ids(),
+            self.list_api_key_policies(),
+        )?;
         for item in &mut items {
             item.provider_groups = groups_by_key.get(&item.id).cloned().unwrap_or_default();
-            item.allowed_provider_ids = self.allowed_provider_ids(item.id).await?;
+            item.allowed_provider_ids = allowed_by_key.get(&item.id).cloned().unwrap_or_default();
             item.policy_limits = policies_by_key.get(&item.id).copied().unwrap_or_default();
         }
         Ok(items)
@@ -474,9 +504,14 @@ LIMIT 1
             }
         };
         if let Some(value) = item.as_mut() {
-            value.provider_groups = self.list_api_key_provider_groups(value.id).await?;
-            value.allowed_provider_ids = self.allowed_provider_ids(value.id).await?;
-            value.policy_limits = self.get_api_key_policy(value.id).await?;
+            let (groups, allowed, policy) = tokio::try_join!(
+                self.list_api_key_provider_groups(value.id),
+                self.allowed_provider_ids(value.id),
+                self.get_api_key_policy(value.id),
+            )?;
+            value.provider_groups = groups;
+            value.allowed_provider_ids = allowed;
+            value.policy_limits = policy;
         }
         Ok(item)
     }
@@ -508,7 +543,6 @@ WHERE id = ?
                 .bind(id)
                 .execute(pool)
                 .await?;
-                Ok(())
             }
             Database::Postgres(pool) => {
                 sqlx::query(
@@ -529,9 +563,10 @@ WHERE id = $8
                 .bind(id)
                 .execute(pool)
                 .await?;
-                Ok(())
             }
         }
+        bump_stats_generation();
+        Ok(())
     }
 
     pub async fn delete_api_key(&self, id: i64) -> Result<(), DbError> {
@@ -546,7 +581,6 @@ WHERE id = ?
                 .bind(id)
                 .execute(pool)
                 .await?;
-                Ok(())
             }
             Database::Postgres(pool) => {
                 sqlx::query(
@@ -558,9 +592,10 @@ WHERE id = $1
                 .bind(id)
                 .execute(pool)
                 .await?;
-                Ok(())
             }
         }
+        bump_stats_generation();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -625,6 +660,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 .bind(now_ms)
                 .execute(pool)
                 .await?;
+                bump_stats_generation();
                 Ok(res.last_insert_rowid())
             }
             Database::Postgres(pool) => {
@@ -660,6 +696,7 @@ RETURNING id
                 .bind(now_ms)
                 .fetch_one(pool)
                 .await?;
+                bump_stats_generation();
                 Ok(row.get::<i64, _>("id"))
             }
         }
@@ -703,6 +740,7 @@ WHERE id = ?
                 .bind(provider.id)
                 .execute(pool)
                 .await?;
+                bump_stats_generation();
                 Ok(())
             }
             Database::Postgres(pool) => {
@@ -733,6 +771,7 @@ WHERE id = $18
                 .bind(provider.id)
                 .execute(pool)
                 .await?;
+                bump_stats_generation();
                 Ok(())
             }
         }
@@ -1567,7 +1606,7 @@ WHERE id = $7
     ) -> Result<i64, DbError> {
         let normalized_json = normalize_model_price_data(price_data_json)?;
 
-        match self {
+        let id = match self {
             Database::Sqlite(pool) => {
                 insert_model_price_sqlite(pool, provider_id, model_name, &normalized_json, now_ms)
                     .await
@@ -1576,7 +1615,9 @@ WHERE id = $7
                 insert_model_price_postgres(pool, provider_id, model_name, &normalized_json, now_ms)
                     .await
             }
-        }
+        }?;
+        bump_stats_generation();
+        Ok(id)
     }
 
     pub async fn update_model_price(
@@ -1586,14 +1627,16 @@ WHERE id = $7
         now_ms: i64,
     ) -> Result<Option<i64>, DbError> {
         let normalized_json = normalize_model_price_data(price_data_json)?;
-        match self {
+        let res = match self {
             Database::Sqlite(pool) => {
                 update_model_price_sqlite(pool, price_id, &normalized_json, now_ms).await
             }
             Database::Postgres(pool) => {
                 update_model_price_postgres(pool, price_id, &normalized_json, now_ms).await
             }
-        }
+        }?;
+        bump_stats_generation();
+        Ok(res)
     }
 
     pub async fn deactivate_model_price(
@@ -1601,12 +1644,14 @@ WHERE id = $7
         price_id: i64,
         now_ms: i64,
     ) -> Result<Option<ModelPrice>, DbError> {
-        match self {
+        let res = match self {
             Database::Sqlite(pool) => deactivate_model_price_sqlite(pool, price_id, now_ms).await,
             Database::Postgres(pool) => {
                 deactivate_model_price_postgres(pool, price_id, now_ms).await
             }
-        }
+        }?;
+        bump_stats_generation();
+        Ok(res)
     }
 
     pub async fn list_stats_daily_by_date(
@@ -1620,10 +1665,14 @@ WHERE id = $7
     }
 
     pub async fn upsert_stats_daily(&self, rows: &[StatsDailyRow]) -> Result<(), DbError> {
-        match self {
+        let res = match self {
             Database::Sqlite(pool) => upsert_stats_daily_sqlite(pool, rows).await,
             Database::Postgres(pool) => upsert_stats_daily_postgres(pool, rows).await,
+        };
+        if res.is_ok() && !rows.is_empty() {
+            bump_stats_generation();
         }
+        res
     }
 
     pub async fn list_stats_daily_range(
@@ -1643,20 +1692,49 @@ WHERE id = $7
     }
 
     pub async fn insert_request_logs(&self, rows: &[RequestLogRow]) -> Result<(), DbError> {
-        match self {
+        let res = match self {
             Database::Sqlite(pool) => insert_request_logs_sqlite(pool, rows).await,
             Database::Postgres(pool) => insert_request_logs_postgres(pool, rows).await,
+        };
+        if res.is_ok() && !rows.is_empty() {
+            bump_stats_generation();
         }
+        res
     }
 
     pub async fn insert_stats_events(&self, rows: &[StatsEventRow]) -> Result<(), DbError> {
-        match self {
+        let res = match self {
             Database::Sqlite(pool) => insert_stats_events_sqlite(pool, rows).await,
             Database::Postgres(pool) => insert_stats_events_postgres(pool, rows).await,
+        };
+        if res.is_ok() && !rows.is_empty() {
+            bump_stats_generation();
+        }
+        res
+    }
+
+    /// Unified single-pass aggregation over `stats_events` for `/api/v1/stats/overview`.
+    /// Replaces 5 separate range scans and 85k-row LEFT JOINs with one atomic grouped scan.
+    pub async fn aggregate_stats_overview_cube(
+        &self,
+        time_from_ms: i64,
+        time_to_ms: i64,
+        interval_ms: i64,
+    ) -> Result<Vec<StatsOverviewCubeRow>, DbError> {
+        match self {
+            Database::Sqlite(pool) => {
+                aggregate_stats_overview_cube_sqlite(pool, time_from_ms, time_to_ms, interval_ms)
+                    .await
+            }
+            Database::Postgres(pool) => {
+                aggregate_stats_overview_cube_postgres(pool, time_from_ms, time_to_ms, interval_ms)
+                    .await
+            }
         }
     }
 
     /// Aggregate the whole window in one query, grouping by Beijing-aligned buckets.
+    #[cfg(test)]
     pub async fn aggregate_stats_series(
         &self,
         time_from_ms: i64,
@@ -1673,6 +1751,7 @@ WHERE id = $7
         }
     }
 
+    #[cfg(test)]
     pub async fn aggregate_stats_series_cost_groups(
         &self,
         time_from_ms: i64,
@@ -1701,6 +1780,7 @@ WHERE id = $7
         }
     }
 
+    #[cfg(test)]
     pub async fn aggregate_stats_api_key_breakdown(
         &self,
         time_from_ms: i64,
@@ -1732,6 +1812,7 @@ WHERE id = $7
         }
     }
 
+    #[cfg(test)]
     pub async fn aggregate_pricing_usage_groups(
         &self,
         time_from_ms: i64,
@@ -1798,17 +1879,103 @@ WHERE id = $7
         }
     }
 
+    pub async fn model_prices_table_stamp(&self) -> Result<(i64, i64), DbError> {
+        match self {
+            Database::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM model_prices",
+                )
+                .fetch_one(pool)
+                .await?;
+                Ok((row.get("cnt"), row.get("max_id")))
+            }
+            Database::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT COUNT(*)::BIGINT AS cnt, COALESCE(MAX(id), 0)::BIGINT AS max_id FROM model_prices",
+                )
+                .fetch_one(pool)
+                .await?;
+                Ok((row.get("cnt"), row.get("max_id")))
+            }
+        }
+    }
+
+    pub async fn list_incomplete_price_version_ids(&self) -> Result<Vec<i64>, DbError> {
+        const FILTER_SQL: &str = r#"
+SELECT id, price_data_json
+FROM model_prices
+WHERE price_data_json NOT LIKE '%"input_tokens"%'
+   OR price_data_json NOT LIKE '%"output_tokens"%'
+   OR price_data_json NOT LIKE '%"cache_read_input_tokens"%'
+   OR price_data_json NOT LIKE '%"cache_creation_input_tokens"%'
+   OR price_data_json LIKE '%"tiers":[%'
+ORDER BY id ASC
+"#;
+        let pairs: Vec<(i64, String)> = match self {
+            Database::Sqlite(pool) => sqlx::query(FILTER_SQL)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|r| (r.get("id"), r.get("price_data_json")))
+                .collect(),
+            Database::Postgres(pool) => sqlx::query(FILTER_SQL)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|r| (r.get("id"), r.get("price_data_json")))
+                .collect(),
+        };
+        let mut out = Vec::new();
+        for (id, raw) in pairs {
+            let is_complete = parse_model_price_data(&raw)
+                .ok()
+                .is_some_and(|card| card.validate_complete().is_ok());
+            if !is_complete {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
     pub async fn list_pricing_reconciliation_keys(
         &self,
         time_from_ms: i64,
         time_to_ms: i64,
     ) -> Result<Vec<PricingReconciliationKeyRow>, DbError> {
+        let incomplete_ids = self.list_incomplete_price_version_ids().await?;
+        self.list_pricing_reconciliation_keys_with_incomplete(
+            time_from_ms,
+            time_to_ms,
+            &incomplete_ids,
+        )
+        .await
+    }
+
+    pub async fn list_pricing_reconciliation_keys_with_incomplete(
+        &self,
+        time_from_ms: i64,
+        time_to_ms: i64,
+        incomplete_version_ids: &[i64],
+    ) -> Result<Vec<PricingReconciliationKeyRow>, DbError> {
         match self {
             Database::Sqlite(pool) => {
-                list_pricing_reconciliation_keys_sqlite(pool, time_from_ms, time_to_ms).await
+                list_pricing_reconciliation_keys_sqlite(
+                    pool,
+                    time_from_ms,
+                    time_to_ms,
+                    incomplete_version_ids,
+                )
+                .await
             }
             Database::Postgres(pool) => {
-                list_pricing_reconciliation_keys_postgres(pool, time_from_ms, time_to_ms).await
+                list_pricing_reconciliation_keys_postgres(
+                    pool,
+                    time_from_ms,
+                    time_to_ms,
+                    incomplete_version_ids,
+                )
+                .await
             }
         }
     }
@@ -1820,7 +1987,7 @@ WHERE id = $7
         time_from_ms: i64,
         time_to_ms: i64,
     ) -> Result<u64, DbError> {
-        match self {
+        let affected = match self {
             Database::Sqlite(pool) => {
                 rebind_pricing_usage_group_sqlite(pool, key, price, time_from_ms, time_to_ms).await
             }
@@ -1828,7 +1995,11 @@ WHERE id = $7
                 rebind_pricing_usage_group_postgres(pool, key, price, time_from_ms, time_to_ms)
                     .await
             }
+        }?;
+        if affected > 0 {
+            bump_stats_generation();
         }
+        Ok(affected)
     }
 
     pub async fn list_price_versions(&self, ids: &[i64]) -> Result<Vec<PriceVersion>, DbError> {
@@ -1843,14 +2014,18 @@ WHERE id = $7
         cutoff_time_ms: i64,
         limit: i64,
     ) -> Result<u64, DbError> {
-        match self {
+        let deleted = match self {
             Database::Sqlite(pool) => {
                 delete_request_logs_before_sqlite(pool, cutoff_time_ms, limit).await
             }
             Database::Postgres(pool) => {
                 delete_request_logs_before_postgres(pool, cutoff_time_ms, limit).await
             }
+        }?;
+        if deleted > 0 {
+            bump_stats_generation();
         }
+        Ok(deleted)
     }
 
     pub async fn delete_stats_events_before(
@@ -1858,14 +2033,18 @@ WHERE id = $7
         cutoff_time_ms: i64,
         limit: i64,
     ) -> Result<u64, DbError> {
-        match self {
+        let deleted = match self {
             Database::Sqlite(pool) => {
                 delete_stats_events_before_sqlite(pool, cutoff_time_ms, limit).await
             }
             Database::Postgres(pool) => {
                 delete_stats_events_before_postgres(pool, cutoff_time_ms, limit).await
             }
+        }?;
+        if deleted > 0 {
+            bump_stats_generation();
         }
+        Ok(deleted)
     }
 
     pub async fn list_request_logs_before(
@@ -2324,7 +2503,7 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
                     builder.push(
                         " ON CONFLICT(provider_id, upstream_model) DO UPDATE SET available = 1, updated_at_ms = excluded.updated_at_ms",
                     );
-                    builder.build().execute(&mut *tx).await?;
+                    builder.build().persistent(false).execute(&mut *tx).await?;
                 }
                 sqlx::query(
                     "UPDATE provider_models SET available = 1, updated_at_ms = ? \
@@ -2368,7 +2547,7 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
                     builder.push(
                         " ON CONFLICT (provider_id, upstream_model) DO UPDATE SET available = TRUE, updated_at_ms = excluded.updated_at_ms",
                     );
-                    builder.build().execute(&mut *tx).await?;
+                    builder.build().persistent(false).execute(&mut *tx).await?;
                 }
                 sqlx::query(
                     "UPDATE provider_models SET available = TRUE, updated_at_ms = $1 \
@@ -2418,7 +2597,7 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
                 builder.push(
                     " ON CONFLICT(provider_id, upstream_model) DO UPDATE SET available = 1, updated_at_ms = excluded.updated_at_ms",
                 );
-                builder.build().execute(pool).await?;
+                builder.build().persistent(false).execute(pool).await?;
                 Ok(())
             }
             Database::Postgres(pool) => {
@@ -2439,7 +2618,7 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
                 builder.push(
                     " ON CONFLICT (provider_id, upstream_model) DO UPDATE SET available = TRUE, updated_at_ms = excluded.updated_at_ms",
                 );
-                builder.build().execute(pool).await?;
+                builder.build().persistent(false).execute(pool).await?;
                 Ok(())
             }
         }
@@ -2689,7 +2868,7 @@ ORDER BY upstream_key_id ASC, model_name ASC, id ASC
                 builder.push(
                     " ON CONFLICT(upstream_key_id, model_name) DO UPDATE SET updated_at_ms = excluded.updated_at_ms",
                 );
-                builder.build().execute(pool).await?;
+                builder.build().persistent(false).execute(pool).await?;
                 Ok(())
             }
             Database::Postgres(pool) => {
@@ -2706,7 +2885,7 @@ ORDER BY upstream_key_id ASC, model_name ASC, id ASC
                 builder.push(
                     " ON CONFLICT (upstream_key_id, model_name) DO UPDATE SET updated_at_ms = excluded.updated_at_ms",
                 );
-                builder.build().execute(pool).await?;
+                builder.build().persistent(false).execute(pool).await?;
                 Ok(())
             }
         }
@@ -3149,10 +3328,14 @@ WHERE id = $7
     }
 
     pub async fn upsert_stats_hourly(&self, rows: &[StatsHourlyRow]) -> Result<(), DbError> {
-        match self {
+        let res = match self {
             Database::Sqlite(pool) => upsert_stats_hourly_sqlite(pool, rows).await,
             Database::Postgres(pool) => upsert_stats_hourly_postgres(pool, rows).await,
+        };
+        if res.is_ok() && !rows.is_empty() {
+            bump_stats_generation();
         }
+        res
     }
 
     pub async fn list_runtime_settings(&self) -> Result<Vec<RuntimeSettingRow>, DbError> {
@@ -4025,6 +4208,7 @@ WHERE time_ms >= $1 AND time_ms <= $2
     Ok(row_to_stats_overview_agg_postgres(row))
 }
 
+#[cfg(test)]
 async fn aggregate_pricing_usage_groups_sqlite(
     pool: &SqlitePool,
     time_from_ms: i64,
@@ -4071,6 +4255,7 @@ ORDER BY price_version_id, price_tier_index
         .collect())
 }
 
+#[cfg(test)]
 async fn aggregate_pricing_usage_groups_postgres(
     pool: &PgPool,
     time_from_ms: i64,
@@ -4123,43 +4308,49 @@ async fn aggregate_stats_usage_breakdown_sqlite(
     time_to_ms: i64,
     include_missing_usage: bool,
 ) -> Result<Vec<StatsUsageBreakdownRow>, DbError> {
-    // Read pricing from events rather than hourly aggregates: reconciliation
-    // repairs event/log price IDs, while hourly rows retain their original
-    // (possibly unpriced) price snapshot.
+    // Aggregate raw events by integer/model keys first, then LEFT JOIN upstream_providers
+    // on the ~dozens of aggregated rows instead of probing per raw event row.
     let rows = sqlx::query(
         r#"
 SELECT
-  event.usage_observed,
-  event.model,
-  event.provider_id,
+  agg.usage_observed,
+  agg.model,
+  agg.provider_id,
   COALESCE(provider.name, '') AS provider_name,
-  NULLIF(event.price_version_id, 0) AS price_version_id,
-  CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
-  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END) AS failed_requests,
-  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0) AS duration_ms_sum,
-  COUNT(*) AS request_count,
-  COALESCE(SUM(event.input_tokens), 0) AS input_tokens,
-  COALESCE(SUM(event.output_tokens), 0) AS output_tokens,
-  COALESCE(SUM(event.cache_read_input_tokens), 0) AS cache_read_input_tokens,
-  COALESCE(SUM(event.cache_creation_input_tokens), 0) AS cache_creation_input_tokens
-FROM stats_events event
-LEFT JOIN upstream_providers provider ON provider.id = event.provider_id
-WHERE event.time_ms >= ? AND event.time_ms <= ? AND (? OR event.usage_observed != 0)
-GROUP BY
-  event.usage_observed,
-  event.model,
-  event.provider_id,
-  provider.name,
-  event.price_version_id,
-  event.price_tier_index,
-  CASE WHEN event.input_tokens > 0 THEN 1 ELSE 0 END,
-  CASE WHEN event.output_tokens > 0 THEN 1 ELSE 0 END,
-  CASE WHEN event.cache_read_input_tokens > 0 THEN 1 ELSE 0 END,
-  CASE WHEN event.cache_creation_input_tokens > 0 THEN 1 ELSE 0 END
-ORDER BY (
-  COALESCE(SUM(event.input_tokens), 0) + COALESCE(SUM(event.output_tokens), 0) +
-  COALESCE(SUM(event.cache_read_input_tokens), 0) + COALESCE(SUM(event.cache_creation_input_tokens), 0)
-) DESC, event.model ASC, event.provider_id ASC
+  agg.price_version_id,
+  agg.price_tier_index,
+  agg.failed_requests,
+  agg.duration_ms_sum,
+  agg.request_count,
+  agg.input_tokens,
+  agg.output_tokens,
+  agg.cache_read_input_tokens,
+  agg.cache_creation_input_tokens
+FROM (
+  SELECT
+    usage_observed,
+    model,
+    provider_id,
+    NULLIF(price_version_id, 0) AS price_version_id,
+    CASE WHEN price_tier_index < 0 THEN NULL ELSE price_tier_index END AS price_tier_index,
+    ((CASE WHEN input_tokens > 0 THEN 1 ELSE 0 END)
+     | (CASE WHEN output_tokens > 0 THEN 2 ELSE 0 END)
+     | (CASE WHEN cache_read_input_tokens > 0 THEN 4 ELSE 0 END)
+     | (CASE WHEN cache_creation_input_tokens > 0 THEN 8 ELSE 0 END)) AS token_mask,
+    COUNT(CASE WHEN COALESCE(http_status, 500) >= 400 OR error_type IS NOT NULL THEN 1 END) AS failed_requests,
+    COALESCE(SUM(COALESCE(duration_ms, 0)), 0) AS duration_ms_sum,
+    COUNT(*) AS request_count,
+    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+    COALESCE(SUM(cache_read_input_tokens), 0) AS cache_read_input_tokens,
+    COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens
+  FROM stats_events
+  WHERE time_ms >= ? AND time_ms <= ? AND (? OR usage_observed != 0)
+  GROUP BY 1, 2, 3, 4, 5, 6
+) agg
+LEFT JOIN upstream_providers provider ON provider.id = agg.provider_id
+ORDER BY (agg.input_tokens + agg.output_tokens + agg.cache_read_input_tokens + agg.cache_creation_input_tokens) DESC,
+         agg.model ASC, agg.provider_id ASC
 "#,
     )
     .bind(time_from_ms)
@@ -4198,37 +4389,44 @@ async fn aggregate_stats_usage_breakdown_postgres(
     let rows = sqlx::query(
         r#"
 SELECT
-  event.usage_observed,
-  event.model,
-  event.provider_id,
+  agg.usage_observed,
+  agg.model,
+  agg.provider_id,
   COALESCE(provider.name, '') AS provider_name,
-  NULLIF(event.price_version_id, 0) AS price_version_id,
-  CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
-  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END)::BIGINT AS failed_requests,
-  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0)::BIGINT AS duration_ms_sum,
-  COUNT(*)::BIGINT AS request_count,
-  COALESCE(SUM(event.input_tokens), 0)::BIGINT AS input_tokens,
-  COALESCE(SUM(event.output_tokens), 0)::BIGINT AS output_tokens,
-  COALESCE(SUM(event.cache_read_input_tokens), 0)::BIGINT AS cache_read_input_tokens,
-  COALESCE(SUM(event.cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
-FROM stats_events event
-LEFT JOIN upstream_providers provider ON provider.id = event.provider_id
-WHERE event.time_ms >= $1 AND event.time_ms <= $2 AND ($3 OR event.usage_observed)
-GROUP BY
-  event.usage_observed,
-  event.model,
-  event.provider_id,
-  provider.name,
-  event.price_version_id,
-  event.price_tier_index,
-  event.input_tokens > 0,
-  event.output_tokens > 0,
-  event.cache_read_input_tokens > 0,
-  event.cache_creation_input_tokens > 0
-ORDER BY (
-  COALESCE(SUM(event.input_tokens), 0) + COALESCE(SUM(event.output_tokens), 0) +
-  COALESCE(SUM(event.cache_read_input_tokens), 0) + COALESCE(SUM(event.cache_creation_input_tokens), 0)
-) DESC, event.model ASC, event.provider_id ASC
+  agg.price_version_id,
+  agg.price_tier_index,
+  agg.failed_requests,
+  agg.duration_ms_sum,
+  agg.request_count,
+  agg.input_tokens,
+  agg.output_tokens,
+  agg.cache_read_input_tokens,
+  agg.cache_creation_input_tokens
+FROM (
+  SELECT
+    usage_observed,
+    model,
+    provider_id,
+    NULLIF(price_version_id, 0) AS price_version_id,
+    CASE WHEN price_tier_index < 0 THEN NULL ELSE price_tier_index END AS price_tier_index,
+    ((CASE WHEN input_tokens > 0 THEN 1 ELSE 0 END)
+     | (CASE WHEN output_tokens > 0 THEN 2 ELSE 0 END)
+     | (CASE WHEN cache_read_input_tokens > 0 THEN 4 ELSE 0 END)
+     | (CASE WHEN cache_creation_input_tokens > 0 THEN 8 ELSE 0 END))::INTEGER AS token_mask,
+    COUNT(CASE WHEN COALESCE(http_status, 500) >= 400 OR error_type IS NOT NULL THEN 1 END)::BIGINT AS failed_requests,
+    COALESCE(SUM(COALESCE(duration_ms, 0)), 0)::BIGINT AS duration_ms_sum,
+    COUNT(*)::BIGINT AS request_count,
+    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+    COALESCE(SUM(cache_read_input_tokens), 0)::BIGINT AS cache_read_input_tokens,
+    COALESCE(SUM(cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
+  FROM stats_events
+  WHERE time_ms >= $1 AND time_ms <= $2 AND ($3 OR usage_observed)
+  GROUP BY 1, 2, 3, 4, 5, 6
+) agg
+LEFT JOIN upstream_providers provider ON provider.id = agg.provider_id
+ORDER BY (agg.input_tokens + agg.output_tokens + agg.cache_read_input_tokens + agg.cache_creation_input_tokens) DESC,
+         agg.model ASC, agg.provider_id ASC
 "#,
     )
     .bind(time_from_ms)
@@ -4396,10 +4594,10 @@ async fn list_pricing_reconciliation_keys_sqlite(
     pool: &SqlitePool,
     time_from_ms: i64,
     time_to_ms: i64,
+    incomplete_version_ids: &[i64],
 ) -> Result<Vec<PricingReconciliationKeyRow>, DbError> {
-    let rows = sqlx::query(
-        r#"
-SELECT DISTINCT
+    const UNPRICED_ONLY_SQL: &str = r#"
+SELECT
   provider_id,
   model,
   price_version_id,
@@ -4415,7 +4613,9 @@ FROM (
   FROM stats_events
   WHERE time_ms >= ? AND time_ms <= ?
     AND usage_observed != 0
-    AND model IS NOT NULL AND TRIM(model) != ''
+    AND model IS NOT NULL
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0)
+    AND TRIM(model) != ''
   UNION ALL
   SELECT
     provider_id, model, price_version_id, price_tier_index,
@@ -4423,18 +4623,73 @@ FROM (
   FROM request_logs
   WHERE time_ms >= ? AND time_ms <= ?
     AND usage_observed != 0
-    AND model IS NOT NULL AND TRIM(model) != ''
+    AND model IS NOT NULL
     AND span_kind IN ('request', 'ws_turn')
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0)
+    AND TRIM(model) != ''
 )
-ORDER BY provider_id, model, price_version_id, price_tier_index
-"#,
-    )
-    .bind(time_from_ms)
-    .bind(time_to_ms)
-    .bind(time_from_ms)
-    .bind(time_to_ms)
-    .fetch_all(pool)
-    .await?;
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+ORDER BY 1, 2, 3, 4
+"#;
+
+    let rows = if incomplete_version_ids.is_empty() {
+        sqlx::query(UNPRICED_ONLY_SQL)
+            .bind(time_from_ms)
+            .bind(time_to_ms)
+            .bind(time_from_ms)
+            .bind(time_to_ms)
+            .fetch_all(pool)
+            .await?
+    } else {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            r#"
+SELECT
+  provider_id,
+  model,
+  price_version_id,
+  price_tier_index,
+  CASE WHEN input_tokens > 0 THEN 1 ELSE 0 END AS has_input_tokens,
+  CASE WHEN output_tokens > 0 THEN 1 ELSE 0 END AS has_output_tokens,
+  CASE WHEN cache_read_input_tokens > 0 THEN 1 ELSE 0 END AS has_cache_read_input_tokens,
+  CASE WHEN cache_creation_input_tokens > 0 THEN 1 ELSE 0 END AS has_cache_creation_input_tokens
+FROM (
+  SELECT provider_id, model, price_version_id, price_tier_index,
+         input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens
+  FROM stats_events
+  WHERE time_ms >= "#,
+        );
+        qb.push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed != 0 AND model IS NOT NULL AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0) AND TRIM(model) != '' UNION ALL SELECT provider_id, model, price_version_id, price_tier_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens FROM request_logs WHERE time_ms >= ")
+            .push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed != 0 AND model IS NOT NULL AND span_kind IN ('request', 'ws_turn') AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0) AND TRIM(model) != '' UNION ALL SELECT provider_id, model, price_version_id, price_tier_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens FROM stats_events WHERE time_ms >= ")
+            .push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed != 0 AND model IS NOT NULL AND price_version_id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for id in incomplete_version_ids {
+                sep.push_bind(*id);
+            }
+        }
+        qb.push(") AND TRIM(model) != '' UNION ALL SELECT provider_id, model, price_version_id, price_tier_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens FROM request_logs WHERE time_ms >= ")
+            .push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed != 0 AND model IS NOT NULL AND span_kind IN ('request', 'ws_turn') AND price_version_id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for id in incomplete_version_ids {
+                sep.push_bind(*id);
+            }
+        }
+        qb.push(") AND TRIM(model) != '') GROUP BY 1, 2, 3, 4, 5, 6, 7, 8 ORDER BY 1, 2, 3, 4");
+        qb.build().persistent(false).fetch_all(pool).await?
+    };
 
     Ok(rows
         .into_iter()
@@ -4456,10 +4711,10 @@ async fn list_pricing_reconciliation_keys_postgres(
     pool: &PgPool,
     time_from_ms: i64,
     time_to_ms: i64,
+    incomplete_version_ids: &[i64],
 ) -> Result<Vec<PricingReconciliationKeyRow>, DbError> {
-    let rows = sqlx::query(
-        r#"
-SELECT DISTINCT
+    const UNPRICED_ONLY_SQL: &str = r#"
+SELECT
   provider_id,
   model,
   price_version_id,
@@ -4475,7 +4730,9 @@ FROM (
   FROM stats_events
   WHERE time_ms >= $1 AND time_ms <= $2
     AND usage_observed
-    AND model IS NOT NULL AND BTRIM(model) != ''
+    AND model IS NOT NULL
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0)
+    AND BTRIM(model) != ''
   UNION ALL
   SELECT
     provider_id, model, price_version_id, price_tier_index,
@@ -4483,16 +4740,71 @@ FROM (
   FROM request_logs
   WHERE time_ms >= $1 AND time_ms <= $2
     AND usage_observed
-    AND model IS NOT NULL AND BTRIM(model) != ''
+    AND model IS NOT NULL
     AND span_kind IN ('request', 'ws_turn')
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0)
+    AND BTRIM(model) != ''
 ) AS pricing_rows
-ORDER BY provider_id, model, price_version_id, price_tier_index
-"#,
-    )
-    .bind(time_from_ms)
-    .bind(time_to_ms)
-    .fetch_all(pool)
-    .await?;
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+ORDER BY 1, 2, 3, 4
+"#;
+
+    let rows = if incomplete_version_ids.is_empty() {
+        sqlx::query(UNPRICED_ONLY_SQL)
+            .bind(time_from_ms)
+            .bind(time_to_ms)
+            .fetch_all(pool)
+            .await?
+    } else {
+        let mut qb = QueryBuilder::<Postgres>::new(
+            r#"
+SELECT
+  provider_id,
+  model,
+  price_version_id,
+  price_tier_index,
+  input_tokens > 0 AS has_input_tokens,
+  output_tokens > 0 AS has_output_tokens,
+  cache_read_input_tokens > 0 AS has_cache_read_input_tokens,
+  cache_creation_input_tokens > 0 AS has_cache_creation_input_tokens
+FROM (
+  SELECT provider_id, model, price_version_id, price_tier_index,
+         input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens
+  FROM stats_events
+  WHERE time_ms >= "#,
+        );
+        qb.push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed AND model IS NOT NULL AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0) AND BTRIM(model) != '' UNION ALL SELECT provider_id, model, price_version_id, price_tier_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens FROM request_logs WHERE time_ms >= ")
+            .push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed AND model IS NOT NULL AND span_kind IN ('request', 'ws_turn') AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0) AND BTRIM(model) != '' UNION ALL SELECT provider_id, model, price_version_id, price_tier_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens FROM stats_events WHERE time_ms >= ")
+            .push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed AND model IS NOT NULL AND price_version_id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for id in incomplete_version_ids {
+                sep.push_bind(*id);
+            }
+        }
+        qb.push(") AND BTRIM(model) != '' UNION ALL SELECT provider_id, model, price_version_id, price_tier_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens FROM request_logs WHERE time_ms >= ")
+            .push_bind(time_from_ms)
+            .push(" AND time_ms <= ")
+            .push_bind(time_to_ms)
+            .push(" AND usage_observed AND model IS NOT NULL AND span_kind IN ('request', 'ws_turn') AND price_version_id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for id in incomplete_version_ids {
+                sep.push_bind(*id);
+            }
+        }
+        qb.push(") AND BTRIM(model) != '') AS pricing_rows GROUP BY 1, 2, 3, 4, 5, 6, 7, 8 ORDER BY 1, 2, 3, 4");
+        qb.build().persistent(false).fetch_all(pool).await?
+    };
 
     Ok(rows
         .into_iter()
@@ -4641,7 +4953,7 @@ async fn rebind_pricing_usage_group_sqlite(
             .push(", price_tier_index = ");
         push_sqlite_price_tier_case(&mut query, price);
         push_sqlite_reconciliation_filters(&mut query, table, key, time_from_ms, time_to_ms);
-        let result = query.build().execute(&mut *tx).await?;
+        let result = query.build().persistent(false).execute(&mut *tx).await?;
         if table == "stats_events" {
             rebound_requests = result.rows_affected();
         }
@@ -4668,7 +4980,7 @@ async fn rebind_pricing_usage_group_postgres(
             .push(", price_tier_index = ");
         push_postgres_price_tier_case(&mut query, price);
         push_postgres_reconciliation_filters(&mut query, table, key, time_from_ms, time_to_ms);
-        let result = query.build().execute(&mut *tx).await?;
+        let result = query.build().persistent(false).execute(&mut *tx).await?;
         if table == "stats_events" {
             rebound_requests = result.rows_affected();
         }
@@ -5590,6 +5902,10 @@ async fn upsert_stats_hourly_sqlite(
     pool: &SqlitePool,
     rows: &[StatsHourlyRow],
 ) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
     for r in rows {
         sqlx::query(STATS_HOURLY_UPSERT_SQLITE)
             .bind(r.bucket_ms)
@@ -5617,9 +5933,10 @@ async fn upsert_stats_hourly_sqlite(
             .bind(r.latency_lt_15000ms)
             .bind(r.latency_gte_15000ms)
             .bind(r.updated_at_ms)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -5627,6 +5944,10 @@ async fn upsert_stats_hourly_postgres(
     pool: &PgPool,
     rows: &[StatsHourlyRow],
 ) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
     for r in rows {
         sqlx::query(STATS_HOURLY_UPSERT_POSTGRES)
             .bind(r.bucket_ms)
@@ -5654,9 +5975,10 @@ async fn upsert_stats_hourly_postgres(
             .bind(r.latency_lt_15000ms)
             .bind(r.latency_gte_15000ms)
             .bind(r.updated_at_ms)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -5786,7 +6108,6 @@ CREATE TABLE IF NOT EXISTS api_keys (
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash ON api_keys(key_hash);
 "#,
     )
     .execute(pool)
@@ -5912,7 +6233,6 @@ CREATE TABLE IF NOT EXISTS provider_models (
   FOREIGN KEY(provider_id) REFERENCES upstream_providers(id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_models_provider_model ON provider_models(provider_id, upstream_model);
-CREATE INDEX IF NOT EXISTS idx_provider_models_provider ON provider_models(provider_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_models_alias_unique
   ON provider_models(alias)
   WHERE alias IS NOT NULL AND alias <> '';
@@ -5933,7 +6253,6 @@ CREATE TABLE IF NOT EXISTS upstream_key_models (
   FOREIGN KEY(upstream_key_id) REFERENCES upstream_keys(id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upstream_key_models_key_model ON upstream_key_models(upstream_key_id, model_name);
-CREATE INDEX IF NOT EXISTS idx_upstream_key_models_key ON upstream_key_models(upstream_key_id);
 "#,
     )
     .execute(pool)
@@ -6223,6 +6542,7 @@ CREATE INDEX IF NOT EXISTS idx_stats_events_time ON stats_events(time_ms DESC);
             .execute(pool)
             .await?;
     }
+    ensure_sqlite_query_indexes(pool).await?;
 
     Ok(())
 }
@@ -6240,7 +6560,6 @@ CREATE TABLE IF NOT EXISTS api_keys (
   created_at_ms BIGINT NOT NULL,
   updated_at_ms BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash ON api_keys(key_hash);
 "#,
     )
     .execute(pool)
@@ -6359,7 +6678,6 @@ CREATE TABLE IF NOT EXISTS provider_models (
   updated_at_ms BIGINT NOT NULL,
   UNIQUE(provider_id, upstream_model)
 );
-CREATE INDEX IF NOT EXISTS idx_provider_models_provider ON provider_models(provider_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_models_alias_unique
   ON provider_models(alias)
   WHERE alias IS NOT NULL AND alias <> '';
@@ -6379,7 +6697,6 @@ CREATE TABLE IF NOT EXISTS upstream_key_models (
   updated_at_ms BIGINT NOT NULL,
   UNIQUE(upstream_key_id, model_name)
 );
-CREATE INDEX IF NOT EXISTS idx_upstream_key_models_key ON upstream_key_models(upstream_key_id);
 "#,
     )
     .execute(pool)
@@ -6654,7 +6971,100 @@ CREATE INDEX IF NOT EXISTS idx_stats_events_time ON stats_events(time_ms DESC);
     sqlx::query("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS service_tier TEXT")
         .execute(pool)
         .await?;
+    ensure_postgres_query_indexes(pool).await?;
 
+    Ok(())
+}
+
+async fn ensure_sqlite_query_indexes(pool: &SqlitePool) -> Result<(), DbError> {
+    sqlx::raw_sql(
+        r#"
+DROP INDEX IF EXISTS idx_api_keys_key_hash;
+DROP INDEX IF EXISTS idx_provider_models_provider;
+DROP INDEX IF EXISTS idx_upstream_key_models_key;
+DROP INDEX IF EXISTS idx_model_prices_active_scope;
+
+CREATE INDEX IF NOT EXISTS idx_model_prices_active_model_provider
+  ON model_prices(model_name, provider_id)
+  WHERE active != 0;
+
+CREATE INDEX IF NOT EXISTS idx_stats_events_unpriced_time
+  ON stats_events(time_ms)
+  WHERE usage_observed != 0
+    AND model IS NOT NULL
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_unpriced_time
+  ON request_logs(time_ms)
+  WHERE usage_observed != 0
+    AND model IS NOT NULL
+    AND span_kind IN ('request', 'ws_turn')
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0);
+
+CREATE INDEX IF NOT EXISTS idx_stats_events_price_version_time
+  ON stats_events(price_version_id, time_ms)
+  WHERE price_version_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_price_version_time
+  ON request_logs(price_version_id, time_ms)
+  WHERE price_version_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_provider_time
+  ON request_logs(provider_id, time_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_anomaly_time
+  ON request_logs(time_ms DESC)
+  WHERE http_status >= 400 OR (error_type IS NOT NULL AND TRIM(error_type) <> '');
+"#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn ensure_postgres_query_indexes(pool: &PgPool) -> Result<(), DbError> {
+    sqlx::raw_sql(
+        r#"
+DROP INDEX IF EXISTS idx_api_keys_key_hash;
+DROP INDEX IF EXISTS idx_provider_models_provider;
+DROP INDEX IF EXISTS idx_upstream_key_models_key;
+DROP INDEX IF EXISTS idx_model_prices_active_scope;
+
+CREATE INDEX IF NOT EXISTS idx_model_prices_active_model_provider
+  ON model_prices(model_name, provider_id)
+  WHERE active;
+
+CREATE INDEX IF NOT EXISTS idx_stats_events_unpriced_time
+  ON stats_events(time_ms)
+  WHERE usage_observed
+    AND model IS NOT NULL
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_unpriced_time
+  ON request_logs(time_ms)
+  WHERE usage_observed
+    AND model IS NOT NULL
+    AND span_kind IN ('request', 'ws_turn')
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0);
+
+CREATE INDEX IF NOT EXISTS idx_stats_events_price_version_time
+  ON stats_events(price_version_id, time_ms)
+  WHERE price_version_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_price_version_time
+  ON request_logs(price_version_id, time_ms)
+  WHERE price_version_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_provider_time
+  ON request_logs(provider_id, time_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_anomaly_time
+  ON request_logs(time_ms DESC)
+  WHERE http_status >= 400 OR (error_type IS NOT NULL AND BTRIM(error_type) <> '');
+"#,
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -6738,11 +7148,6 @@ WHERE id IN (
         .execute(pool)
         .await?;
     }
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_model_prices_active_scope ON model_prices(active, provider_id, model_name)",
-    )
-    .execute(pool)
-    .await?;
     sqlx::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_model_prices_one_active_scope ON model_prices(COALESCE(provider_id, -1), model_name) WHERE active != 0",
     )
@@ -7075,11 +7480,6 @@ WHERE id IN (SELECT id FROM latest)
         .execute(pool)
         .await?;
     }
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_model_prices_active_scope ON model_prices(active, provider_id, model_name)",
-    )
-    .execute(pool)
-    .await?;
     sqlx::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_model_prices_one_active_scope ON model_prices(COALESCE(provider_id, -1), model_name) WHERE active",
     )
@@ -9720,6 +10120,551 @@ SELECT
 
         assert_eq!(counts, [0, 0, 0, 0, 0, 0, 0, 1, 1]);
     }
+
+    async fn explain_sqlite_plan(pool: &SqlitePool, sql: &str) -> String {
+        let query = format!("EXPLAIN QUERY PLAN {sql}");
+        let rows = sqlx::query(&query)
+            .persistent(false)
+            .fetch_all(pool)
+            .await
+            .expect("explain query plan");
+        rows.into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    #[tokio::test]
+    async fn explain_query_plan_hits_partial_and_composite_indexes_without_redundant_duplicates() {
+        let db = sqlite_memory_db().await;
+        let Database::Sqlite(pool) = &db else {
+            panic!("expected sqlite db");
+        };
+
+        // 1. Verify redundant/misordered duplicate indexes are dropped
+        let index_names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("list indexes");
+        for dropped in [
+            "idx_api_keys_key_hash",
+            "idx_provider_models_provider",
+            "idx_upstream_key_models_key",
+            "idx_model_prices_active_scope",
+            "idx_codex_oauth_accounts_provider",
+        ] {
+            assert!(
+                !index_names.iter().any(|name| name == dropped),
+                "redundant index {dropped} should not exist"
+            );
+        }
+
+        // 2. Reconciliation query (when all price cards are complete) hits both partial unpriced indexes
+        let recon_plan = explain_sqlite_plan(
+            pool,
+            r#"
+SELECT
+  provider_id, model, price_version_id, price_tier_index,
+  CASE WHEN input_tokens > 0 THEN 1 ELSE 0 END,
+  CASE WHEN output_tokens > 0 THEN 1 ELSE 0 END,
+  CASE WHEN cache_read_input_tokens > 0 THEN 1 ELSE 0 END,
+  CASE WHEN cache_creation_input_tokens > 0 THEN 1 ELSE 0 END
+FROM (
+  SELECT provider_id, model, price_version_id, price_tier_index,
+         input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens
+  FROM stats_events
+  WHERE time_ms >= 0 AND time_ms <= 9999999999999
+    AND usage_observed != 0 AND model IS NOT NULL AND TRIM(model) != ''
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0)
+  UNION ALL
+  SELECT provider_id, model, price_version_id, price_tier_index,
+         input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens
+  FROM request_logs
+  WHERE time_ms >= 0 AND time_ms <= 9999999999999
+    AND usage_observed != 0 AND model IS NOT NULL AND TRIM(model) != ''
+    AND span_kind IN ('request', 'ws_turn')
+    AND (price_version_id IS NULL OR price_version_id <= 0 OR price_tier_index IS NULL OR price_tier_index < 0)
+)
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+ORDER BY 1, 2, 3, 4
+"#,
+        )
+        .await;
+        assert!(
+            recon_plan.contains("idx_stats_events_unpriced_time"),
+            "expected idx_stats_events_unpriced_time in plan: {recon_plan}"
+        );
+        assert!(
+            recon_plan.contains("idx_request_logs_unpriced_time"),
+            "expected idx_request_logs_unpriced_time in plan: {recon_plan}"
+        );
+
+        // 3. Incomplete price version branch hits price_version_time indexes
+        let incomplete_plan = explain_sqlite_plan(
+            pool,
+            r#"
+SELECT provider_id, model FROM stats_events
+WHERE time_ms >= 0 AND time_ms <= 9999999999999
+  AND price_version_id IS NOT NULL AND price_version_id IN (7, 9)
+UNION ALL
+SELECT provider_id, model FROM request_logs
+WHERE time_ms >= 0 AND time_ms <= 9999999999999
+  AND price_version_id IS NOT NULL AND price_version_id IN (7, 9)
+"#,
+        )
+        .await;
+        assert!(
+            incomplete_plan.contains("idx_stats_events_price_version_time"),
+            "expected idx_stats_events_price_version_time in plan: {incomplete_plan}"
+        );
+        assert!(
+            incomplete_plan.contains("idx_request_logs_price_version_time"),
+            "expected idx_request_logs_price_version_time in plan: {incomplete_plan}"
+        );
+
+        // 4. list_latest_model_prices walks idx_model_prices_one_active_scope with no TEMP B-TREE FOR ORDER BY
+        let latest_prices_plan = explain_sqlite_plan(
+            pool,
+            r#"
+SELECT id, provider_id, model_name, price_data_json, created_at_ms, updated_at_ms
+FROM model_prices
+WHERE active != 0
+ORDER BY COALESCE(provider_id, -1) ASC, model_name ASC
+"#,
+        )
+        .await;
+        assert!(
+            latest_prices_plan.contains("idx_model_prices_one_active_scope"),
+            "expected idx_model_prices_one_active_scope in plan: {latest_prices_plan}"
+        );
+        assert!(
+            !latest_prices_plan.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in list_latest_model_prices plan: {latest_prices_plan}"
+        );
+
+        // 5. Missing-price lookup uses idx_model_prices_active_model_provider
+        let missing_prices_plan = explain_sqlite_plan(
+            pool,
+            r#"
+SELECT 1 FROM provider_models pm
+WHERE pm.enabled != 0 AND NOT EXISTS (
+  SELECT 1 FROM model_prices mp
+  WHERE mp.active != 0
+    AND mp.model_name = pm.upstream_model
+    AND (mp.provider_id IS NULL OR mp.provider_id = pm.provider_id)
+) LIMIT 1
+"#,
+        )
+        .await;
+        assert!(
+            missing_prices_plan.contains("idx_model_prices_active_model_provider"),
+            "expected idx_model_prices_active_model_provider in plan: {missing_prices_plan}"
+        );
+
+        // 6. Request logs filtered by provider_id or anomaly_only hit dedicated indexes
+        let provider_logs_plan = explain_sqlite_plan(
+            pool,
+            "SELECT id FROM request_logs WHERE provider_id = 1 AND time_ms >= 100 ORDER BY time_ms DESC LIMIT 50",
+        )
+        .await;
+        assert!(
+            provider_logs_plan.contains("idx_request_logs_provider_time"),
+            "expected idx_request_logs_provider_time in plan: {provider_logs_plan}"
+        );
+
+        let anomaly_logs_plan = explain_sqlite_plan(
+            pool,
+            "SELECT id FROM request_logs WHERE (http_status >= 400 OR (error_type IS NOT NULL AND TRIM(error_type) <> '')) ORDER BY time_ms DESC LIMIT 50",
+        )
+        .await;
+        assert!(
+            anomaly_logs_plan.contains("idx_request_logs_anomaly_time"),
+            "expected idx_request_logs_anomaly_time in plan: {anomaly_logs_plan}"
+        );
+
+        // 7. Global API key spend window query hits idx_api_key_spend_events_time
+        let spend_plan = explain_sqlite_plan(
+            pool,
+            "SELECT api_key_id, time_ms, cost_usd FROM api_key_spend_events WHERE time_ms >= 1000 ORDER BY time_ms DESC",
+        )
+        .await;
+        assert!(
+            spend_plan.contains("idx_api_key_spend_events_time"),
+            "expected idx_api_key_spend_events_time in plan: {spend_plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overview_cube_fold_matches_legacy_five_query_aggregations() {
+        let db = sqlite_memory_db().await;
+        let p1 = db
+            .insert_upstream_provider(
+                "openai-main",
+                "openai",
+                true,
+                100,
+                1,
+                true,
+                false,
+                &[],
+                &RequestOverrides::default(),
+                "round_robin",
+                2,
+                None,
+                true,
+                3,
+                30_000,
+                2,
+                10,
+            )
+            .await
+            .expect("insert provider 1");
+        let p2 = db
+            .insert_upstream_provider(
+                "anthropic-sub",
+                "anthropic_messages",
+                true,
+                90,
+                1,
+                true,
+                false,
+                &[],
+                &RequestOverrides::default(),
+                "round_robin",
+                2,
+                None,
+                true,
+                3,
+                30_000,
+                2,
+                10,
+            )
+            .await
+            .expect("insert provider 2");
+        let k1 = db
+            .insert_api_key(
+                "hash-k1",
+                &ApiKeySettings {
+                    name: "agent-alpha",
+                    enabled: true,
+                    expires_at_ms: None,
+                    log_enabled: true,
+                    usage_limit: None,
+                },
+                10,
+            )
+            .await
+            .expect("insert key 1");
+        let k2 = db
+            .insert_api_key(
+                "hash-k2",
+                &ApiKeySettings {
+                    name: "agent-beta",
+                    enabled: true,
+                    expires_at_ms: None,
+                    log_enabled: true,
+                    usage_limit: None,
+                },
+                10,
+            )
+            .await
+            .expect("insert key 2");
+
+        let complete_price = db
+            .insert_model_price(
+                None,
+                "gpt-5.4",
+                r#"{"schema_version":2,"unit":"usd_per_million_tokens","base":{"input":"2.5","output":"10","cache_read":"0.25","cache_write":"2.5"},"tiers":[]}"#,
+                10,
+            )
+            .await
+            .expect("insert complete price");
+        let Database::Sqlite(pool) = &db else {
+            panic!("expected sqlite db");
+        };
+        let incomplete_price: i64 = sqlx::query_scalar(
+            r#"INSERT INTO model_prices (provider_id, model_name, price_data_json, active, created_at_ms, updated_at_ms)
+               VALUES (?, 'claude-sonnet-4-6', '{"input_cost_per_token":"0.000003","output_cost_per_token":"0.000015"}', 1, 10, 10)
+               RETURNING id"#,
+        )
+        .bind(p2)
+        .fetch_one(pool)
+        .await
+        .expect("insert legacy incomplete price");
+
+        let hour = 3_600_000_i64;
+        let base = 1_735_689_600_000_i64; // 2025-01-01T00:00:00Z (08:00 Beijing)
+        let events = vec![
+            StatsEventRow {
+                id: "01J00000000000000000000001".to_string(),
+                time_ms: base + 100,
+                api_key_id: k1,
+                provider_id: Some(p1),
+                endpoint_id: Some(1),
+                upstream_key_id: Some(1),
+                api_format: "openai_responses".to_string(),
+                model: Some("gpt-5.4".to_string()),
+                http_status: Some(200),
+                error_type: None,
+                input_tokens: 1_200,
+                output_tokens: 300,
+                cache_read_input_tokens: 8_000,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 100,
+                usage_observed: true,
+                price_version_id: Some(complete_price),
+                price_tier_index: Some(0),
+                duration_ms: Some(420),
+                created_at_ms: base + 100,
+            },
+            StatsEventRow {
+                id: "01J00000000000000000000002".to_string(),
+                time_ms: base + 900,
+                api_key_id: k1,
+                provider_id: Some(p1),
+                endpoint_id: Some(1),
+                upstream_key_id: Some(1),
+                api_format: "openai_responses".to_string(),
+                model: Some("gpt-5.4".to_string()),
+                http_status: Some(200),
+                error_type: Some("client_disconnected".to_string()),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 0,
+                usage_observed: false,
+                price_version_id: Some(0),
+                price_tier_index: Some(-1),
+                duration_ms: Some(1_500),
+                created_at_ms: base + 900,
+            },
+            StatsEventRow {
+                id: "01J00000000000000000000003".to_string(),
+                time_ms: base + hour + 250,
+                api_key_id: k2,
+                provider_id: Some(p2),
+                endpoint_id: Some(2),
+                upstream_key_id: Some(2),
+                api_format: "anthropic_messages".to_string(),
+                model: Some("claude-sonnet-4-6".to_string()),
+                http_status: Some(200),
+                error_type: None,
+                input_tokens: 2_000,
+                output_tokens: 500,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 0,
+                usage_observed: true,
+                price_version_id: Some(incomplete_price),
+                price_tier_index: Some(0),
+                duration_ms: Some(2_400),
+                created_at_ms: base + hour + 250,
+            },
+            StatsEventRow {
+                id: "01J00000000000000000000004".to_string(),
+                time_ms: base + hour + 750,
+                api_key_id: k2,
+                provider_id: Some(p2),
+                endpoint_id: Some(2),
+                upstream_key_id: Some(2),
+                api_format: "anthropic_messages".to_string(),
+                model: Some("claude-sonnet-4-6".to_string()),
+                http_status: Some(200),
+                error_type: None,
+                input_tokens: 1_500,
+                output_tokens: 400,
+                cache_read_input_tokens: 900,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 0,
+                usage_observed: true,
+                price_version_id: Some(incomplete_price),
+                price_tier_index: Some(0),
+                duration_ms: Some(6_200),
+                created_at_ms: base + hour + 750,
+            },
+            StatsEventRow {
+                id: "01J00000000000000000000005".to_string(),
+                time_ms: base + 2 * hour + 50,
+                api_key_id: k2,
+                provider_id: None,
+                endpoint_id: None,
+                upstream_key_id: None,
+                api_format: "openai_chat".to_string(),
+                model: Some("unpriced-local".to_string()),
+                http_status: Some(502),
+                error_type: Some("upstream_http_error".to_string()),
+                input_tokens: 100,
+                output_tokens: 0,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 0,
+                usage_observed: true,
+                price_version_id: None,
+                price_tier_index: None,
+                duration_ms: Some(18_000),
+                created_at_ms: base + 2 * hour + 50,
+            },
+        ];
+        db.insert_stats_events(&events)
+            .await
+            .expect("insert events");
+
+        let from_ms = base;
+        let to_ms = base + 3 * hour;
+        let cube = db
+            .aggregate_stats_overview_cube(from_ms, to_ms, hour)
+            .await
+            .expect("overview cube");
+        let folded = crate::cache::query_cache::fold_stats_overview_cube(&cube);
+
+        let expected_buckets = db
+            .aggregate_stats_series(from_ms, to_ms, hour)
+            .await
+            .expect("legacy series");
+        let expected_series_cost = db
+            .aggregate_stats_series_cost_groups(from_ms, to_ms, hour)
+            .await
+            .expect("legacy series cost");
+        let expected_pricing_groups = db
+            .aggregate_pricing_usage_groups(from_ms, to_ms)
+            .await
+            .expect("legacy pricing groups");
+        let expected_usage_breakdown = db
+            .aggregate_stats_usage_breakdown(from_ms, to_ms, true)
+            .await
+            .expect("legacy usage breakdown");
+        let mut expected_api_keys = db
+            .aggregate_stats_api_key_breakdown(from_ms, to_ms)
+            .await
+            .expect("legacy api key breakdown");
+        expected_api_keys.sort_by(|a, b| {
+            (
+                a.api_key_id,
+                a.provider_id,
+                a.usage_observed,
+                a.price_version_id,
+                a.price_tier_index,
+            )
+                .cmp(&(
+                    b.api_key_id,
+                    b.provider_id,
+                    b.usage_observed,
+                    b.price_version_id,
+                    b.price_tier_index,
+                ))
+        });
+
+        assert_eq!(folded.buckets, expected_buckets);
+        assert_eq!(folded.series_cost_groups, expected_series_cost);
+        assert_eq!(folded.pricing_groups, expected_pricing_groups);
+        assert_eq!(folded.usage_breakdown_all, expected_usage_breakdown);
+        assert_eq!(folded.api_key_breakdown_rows, expected_api_keys);
+    }
+
+    #[tokio::test]
+    async fn query_cache_hits_ram_and_invalidates_on_generation_bump() {
+        let db = sqlite_memory_db().await;
+        let cache = crate::cache::query_cache::QueryCache::new();
+        let complete_id = db
+            .insert_model_price(
+                None,
+                "gpt-5.4-mini",
+                r#"{"schema_version":2,"unit":"usd_per_million_tokens","base":{"input":"0.4","output":"1.6","cache_read":"0.04","cache_write":"0.4"},"tiers":[]}"#,
+                100,
+            )
+            .await
+            .expect("insert complete price");
+        assert!(
+            cache
+                .get_or_load_incomplete_price_version_ids(&db)
+                .await
+                .expect("incomplete ids")
+                .is_empty()
+        );
+
+        let Database::Sqlite(pool) = &db else {
+            panic!("expected sqlite db");
+        };
+        let incomplete_id: i64 = sqlx::query_scalar(
+            r#"INSERT INTO model_prices (provider_id, model_name, price_data_json, active, created_at_ms, updated_at_ms)
+               VALUES (NULL, 'partial-model', '{"input_cost_per_token":"0.000001","output_cost_per_token":"0.000002"}', 1, 101, 101)
+               RETURNING id"#,
+        )
+        .fetch_one(pool)
+        .await
+        .expect("insert legacy incomplete price");
+        assert_eq!(
+            &*cache
+                .get_or_load_incomplete_price_version_ids(&db)
+                .await
+                .expect("incomplete ids after insert"),
+            &[incomplete_id]
+        );
+
+        let versions_first = cache
+            .get_or_load_price_versions(&db, &[incomplete_id, complete_id, complete_id])
+            .await
+            .expect("load price versions");
+        assert_eq!(versions_first.len(), 2);
+        assert_eq!(versions_first[0].id, complete_id);
+        assert_eq!(versions_first[1].id, incomplete_id);
+
+        let cube_before = cache
+            .get_or_load_overview_cube(&db, 0, 10_000, 3_600_000, false)
+            .await
+            .expect("cube before");
+        assert!(cube_before.is_empty());
+
+        let key_id = db
+            .insert_api_key(
+                "hash-cache-key",
+                &ApiKeySettings {
+                    name: "cache-key",
+                    enabled: true,
+                    expires_at_ms: None,
+                    log_enabled: true,
+                    usage_limit: None,
+                },
+                102,
+            )
+            .await
+            .expect("insert api key");
+        db.insert_stats_events(&[StatsEventRow {
+            id: "01J00000000000000000009999".to_string(),
+            time_ms: 5_000,
+            api_key_id: key_id,
+            provider_id: None,
+            endpoint_id: None,
+            upstream_key_id: None,
+            api_format: "openai_responses".to_string(),
+            model: Some("gpt-5.4-mini".to_string()),
+            http_status: Some(200),
+            error_type: None,
+            input_tokens: 500,
+            output_tokens: 120,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            reasoning_output_tokens: 0,
+            usage_observed: true,
+            price_version_id: Some(complete_id),
+            price_tier_index: Some(0),
+            duration_ms: Some(210),
+            created_at_ms: 5_000,
+        }])
+        .await
+        .expect("insert event");
+
+        let cube_after = cache
+            .get_or_load_overview_cube(&db, 0, 10_000, 3_600_000, false)
+            .await
+            .expect("cube after");
+        assert_eq!(cube_after.len(), 1);
+        assert_eq!(cube_after[0].request_count, 1);
+        assert_eq!(cube_after[0].api_key_name.as_deref(), Some("cache-key"));
+    }
 }
 
 async fn list_model_routes_sqlite(pool: &SqlitePool) -> Result<Vec<ModelRoute>, DbError> {
@@ -10067,7 +11012,7 @@ async fn list_latest_model_prices_sqlite(pool: &SqlitePool) -> Result<Vec<ModelP
 SELECT id, provider_id, model_name, price_data_json, created_at_ms, updated_at_ms
 FROM model_prices
 WHERE active != 0
-ORDER BY (provider_id IS NOT NULL) ASC, provider_id ASC, model_name ASC, created_at_ms DESC, id DESC
+ORDER BY COALESCE(provider_id, -1) ASC, model_name ASC
 "#,
     )
     .fetch_all(pool)
@@ -10157,7 +11102,7 @@ async fn list_price_versions_sqlite(
         }
         separated.push_unseparated(") ORDER BY id ASC");
     }
-    let rows = qb.build().fetch_all(pool).await?;
+    let rows = qb.build().persistent(false).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
             let price_data_json = row.get::<String, _>("price_data_json");
@@ -10185,7 +11130,7 @@ async fn list_price_versions_postgres(
         }
         separated.push_unseparated(") ORDER BY id ASC");
     }
-    let rows = qb.build().fetch_all(pool).await?;
+    let rows = qb.build().persistent(false).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
             let price_data_json = row.get::<String, _>("price_data_json");
@@ -10203,6 +11148,7 @@ fn parse_model_price_data(json: &str) -> Result<PriceCard, DbError> {
     PriceCard::from_json(&v).map_err(DbError::new)
 }
 
+#[cfg(test)]
 async fn aggregate_stats_series_sqlite(
     pool: &SqlitePool,
     time_from_ms: i64,
@@ -10250,6 +11196,7 @@ ORDER BY bucket_start_ms
         .collect())
 }
 
+#[cfg(test)]
 async fn aggregate_stats_series_postgres(
     pool: &PgPool,
     time_from_ms: i64,
@@ -10297,6 +11244,7 @@ ORDER BY bucket_start_ms
         .collect())
 }
 
+#[cfg(test)]
 async fn aggregate_stats_series_cost_groups_sqlite(
     pool: &SqlitePool,
     time_from_ms: i64,
@@ -10317,12 +11265,8 @@ SELECT
   COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens
 FROM stats_events
 WHERE time_ms >= ?1 AND time_ms <= ?2 AND usage_observed != 0
-GROUP BY
-  bucket_start_ms,
-  provider_id,
-  price_version_id,
-  price_tier_index
-ORDER BY bucket_start_ms
+GROUP BY 1, 2, 3, 4
+ORDER BY 1, 2, 3, 4
 "#,
     )
     .bind(time_from_ms)
@@ -10346,6 +11290,7 @@ ORDER BY bucket_start_ms
         .collect())
 }
 
+#[cfg(test)]
 async fn aggregate_stats_series_cost_groups_postgres(
     pool: &PgPool,
     time_from_ms: i64,
@@ -10366,12 +11311,8 @@ SELECT
   COALESCE(SUM(cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
 FROM stats_events
 WHERE time_ms >= $1 AND time_ms <= $2 AND usage_observed
-GROUP BY
-  bucket_start_ms,
-  provider_id,
-  price_version_id,
-  price_tier_index
-ORDER BY bucket_start_ms
+GROUP BY 1, 2, 3, 4
+ORDER BY 1, 2, 3, 4
 "#,
     )
     .bind(time_from_ms)
@@ -10395,6 +11336,231 @@ ORDER BY bucket_start_ms
         .collect())
 }
 
+async fn aggregate_stats_overview_cube_sqlite(
+    pool: &SqlitePool,
+    time_from_ms: i64,
+    time_to_ms: i64,
+    interval_ms: i64,
+) -> Result<Vec<StatsOverviewCubeRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  agg.bucket_start_ms,
+  agg.api_key_id,
+  COALESCE(key.name, '') AS api_key_name,
+  agg.provider_id,
+  COALESCE(provider.name, '') AS provider_name,
+  agg.model,
+  agg.usage_observed,
+  agg.raw_price_version_id,
+  agg.raw_price_tier_index,
+  agg.token_mask,
+  agg.request_count,
+  agg.request_success,
+  agg.request_failed,
+  agg.input_tokens,
+  agg.output_tokens,
+  agg.cache_read_input_tokens,
+  agg.cache_creation_input_tokens,
+  agg.reasoning_output_tokens,
+  agg.usage_observed_requests,
+  agg.wait_time_ms,
+  agg.latency_lt_500ms,
+  agg.latency_lt_1000ms,
+  agg.latency_lt_2000ms,
+  agg.latency_lt_5000ms,
+  agg.latency_lt_15000ms,
+  agg.latency_gte_15000ms
+FROM (
+  SELECT
+    ((time_ms + 28800000) / ?3) * ?3 - 28800000 AS bucket_start_ms,
+    api_key_id,
+    provider_id,
+    model,
+    usage_observed,
+    price_version_id AS raw_price_version_id,
+    price_tier_index AS raw_price_tier_index,
+    ((CASE WHEN input_tokens > 0 THEN 1 ELSE 0 END)
+     | (CASE WHEN output_tokens > 0 THEN 2 ELSE 0 END)
+     | (CASE WHEN cache_read_input_tokens > 0 THEN 4 ELSE 0 END)
+     | (CASE WHEN cache_creation_input_tokens > 0 THEN 8 ELSE 0 END)) AS token_mask,
+    COUNT(*) AS request_count,
+    COALESCE(SUM(CASE WHEN COALESCE(http_status, 500) < 400 AND error_type IS NULL THEN 1 ELSE 0 END), 0) AS request_success,
+    COALESCE(SUM(CASE WHEN COALESCE(http_status, 500) >= 400 OR error_type IS NOT NULL THEN 1 ELSE 0 END), 0) AS request_failed,
+    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+    COALESCE(SUM(cache_read_input_tokens), 0) AS cache_read_input_tokens,
+    COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
+    COALESCE(SUM(reasoning_output_tokens), 0) AS reasoning_output_tokens,
+    COALESCE(SUM(CASE WHEN usage_observed != 0 THEN 1 ELSE 0 END), 0) AS usage_observed_requests,
+    COALESCE(SUM(COALESCE(duration_ms, 0)), 0) AS wait_time_ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) < 500 THEN 1 ELSE 0 END), 0) AS latency_lt_500ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 500 AND COALESCE(duration_ms, 0) < 1000 THEN 1 ELSE 0 END), 0) AS latency_lt_1000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 1000 AND COALESCE(duration_ms, 0) < 2000 THEN 1 ELSE 0 END), 0) AS latency_lt_2000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 2000 AND COALESCE(duration_ms, 0) < 5000 THEN 1 ELSE 0 END), 0) AS latency_lt_5000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 5000 AND COALESCE(duration_ms, 0) < 15000 THEN 1 ELSE 0 END), 0) AS latency_lt_15000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 15000 THEN 1 ELSE 0 END), 0) AS latency_gte_15000ms
+  FROM stats_events
+  WHERE time_ms >= ?1 AND time_ms <= ?2
+  GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+) agg
+LEFT JOIN api_keys key ON key.id = agg.api_key_id
+LEFT JOIN upstream_providers provider ON provider.id = agg.provider_id
+"#,
+    )
+    .bind(time_from_ms)
+    .bind(time_to_ms)
+    .bind(interval_ms)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let bucket_start_ms = row.get("bucket_start_ms");
+            let api_key_id = row.get("api_key_id");
+            let api_key_name = Some(row.get::<String, _>("api_key_name")).filter(|s| !s.is_empty());
+            let provider_id = row.get("provider_id");
+            let provider_name =
+                Some(row.get::<String, _>("provider_name")).filter(|s| !s.is_empty());
+            let model = row.get("model");
+            let usage_observed = row.get::<i64, _>("usage_observed") != 0;
+            let raw_price_version_id = row.get("raw_price_version_id");
+            let raw_price_tier_index = row.get("raw_price_tier_index");
+            let token_mask = row.get("token_mask");
+            let request_count = row.get("request_count");
+            let agg = row_to_stats_overview_agg_sqlite(row);
+            StatsOverviewCubeRow {
+                bucket_start_ms,
+                api_key_id,
+                api_key_name,
+                provider_id,
+                provider_name,
+                model,
+                usage_observed,
+                raw_price_version_id,
+                raw_price_tier_index,
+                token_mask,
+                request_count,
+                agg,
+            }
+        })
+        .collect())
+}
+
+async fn aggregate_stats_overview_cube_postgres(
+    pool: &PgPool,
+    time_from_ms: i64,
+    time_to_ms: i64,
+    interval_ms: i64,
+) -> Result<Vec<StatsOverviewCubeRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+SELECT
+  agg.bucket_start_ms,
+  agg.api_key_id,
+  COALESCE(key.name, '') AS api_key_name,
+  agg.provider_id,
+  COALESCE(provider.name, '') AS provider_name,
+  agg.model,
+  agg.usage_observed,
+  agg.raw_price_version_id,
+  agg.raw_price_tier_index,
+  agg.token_mask,
+  agg.request_count,
+  agg.request_success,
+  agg.request_failed,
+  agg.input_tokens,
+  agg.output_tokens,
+  agg.cache_read_input_tokens,
+  agg.cache_creation_input_tokens,
+  agg.reasoning_output_tokens,
+  agg.usage_observed_requests,
+  agg.wait_time_ms,
+  agg.latency_lt_500ms,
+  agg.latency_lt_1000ms,
+  agg.latency_lt_2000ms,
+  agg.latency_lt_5000ms,
+  agg.latency_lt_15000ms,
+  agg.latency_gte_15000ms
+FROM (
+  SELECT
+    ((time_ms + 28800000) / $3) * $3 - 28800000 AS bucket_start_ms,
+    api_key_id,
+    provider_id,
+    model,
+    usage_observed,
+    price_version_id AS raw_price_version_id,
+    price_tier_index AS raw_price_tier_index,
+    ((CASE WHEN input_tokens > 0 THEN 1 ELSE 0 END)
+     | (CASE WHEN output_tokens > 0 THEN 2 ELSE 0 END)
+     | (CASE WHEN cache_read_input_tokens > 0 THEN 4 ELSE 0 END)
+     | (CASE WHEN cache_creation_input_tokens > 0 THEN 8 ELSE 0 END))::INTEGER AS token_mask,
+    COUNT(*)::BIGINT AS request_count,
+    COALESCE(SUM(CASE WHEN COALESCE(http_status, 500) < 400 AND error_type IS NULL THEN 1 ELSE 0 END), 0)::BIGINT AS request_success,
+    COALESCE(SUM(CASE WHEN COALESCE(http_status, 500) >= 400 OR error_type IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT AS request_failed,
+    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+    COALESCE(SUM(cache_read_input_tokens), 0)::BIGINT AS cache_read_input_tokens,
+    COALESCE(SUM(cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens,
+    COALESCE(SUM(reasoning_output_tokens), 0)::BIGINT AS reasoning_output_tokens,
+    COALESCE(SUM(CASE WHEN usage_observed THEN 1 ELSE 0 END), 0)::BIGINT AS usage_observed_requests,
+    COALESCE(SUM(COALESCE(duration_ms, 0)), 0)::BIGINT AS wait_time_ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) < 500 THEN 1 ELSE 0 END), 0)::BIGINT AS latency_lt_500ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 500 AND COALESCE(duration_ms, 0) < 1000 THEN 1 ELSE 0 END), 0)::BIGINT AS latency_lt_1000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 1000 AND COALESCE(duration_ms, 0) < 2000 THEN 1 ELSE 0 END), 0)::BIGINT AS latency_lt_2000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 2000 AND COALESCE(duration_ms, 0) < 5000 THEN 1 ELSE 0 END), 0)::BIGINT AS latency_lt_5000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 5000 AND COALESCE(duration_ms, 0) < 15000 THEN 1 ELSE 0 END), 0)::BIGINT AS latency_lt_15000ms,
+    COALESCE(SUM(CASE WHEN COALESCE(duration_ms, 0) >= 15000 THEN 1 ELSE 0 END), 0)::BIGINT AS latency_gte_15000ms
+  FROM stats_events
+  WHERE time_ms >= $1 AND time_ms <= $2
+  GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+) agg
+LEFT JOIN api_keys key ON key.id = agg.api_key_id
+LEFT JOIN upstream_providers provider ON provider.id = agg.provider_id
+"#,
+    )
+    .bind(time_from_ms)
+    .bind(time_to_ms)
+    .bind(interval_ms)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let bucket_start_ms = row.get("bucket_start_ms");
+            let api_key_id = row.get("api_key_id");
+            let api_key_name = Some(row.get::<String, _>("api_key_name")).filter(|s| !s.is_empty());
+            let provider_id = row.get("provider_id");
+            let provider_name =
+                Some(row.get::<String, _>("provider_name")).filter(|s| !s.is_empty());
+            let model = row.get("model");
+            let usage_observed = row.get::<bool, _>("usage_observed");
+            let raw_price_version_id = row.get("raw_price_version_id");
+            let raw_price_tier_index = row.get("raw_price_tier_index");
+            let token_mask = row.get("token_mask");
+            let request_count = row.get("request_count");
+            let agg = row_to_stats_overview_agg_postgres(row);
+            StatsOverviewCubeRow {
+                bucket_start_ms,
+                api_key_id,
+                api_key_name,
+                provider_id,
+                provider_name,
+                model,
+                usage_observed,
+                raw_price_version_id,
+                raw_price_tier_index,
+                token_mask,
+                request_count,
+                agg,
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
 async fn aggregate_stats_api_key_breakdown_sqlite(
     pool: &SqlitePool,
     time_from_ms: i64,
@@ -10403,29 +11569,38 @@ async fn aggregate_stats_api_key_breakdown_sqlite(
     let rows = sqlx::query(
         r#"
 SELECT
-  event.api_key_id,
+  agg.api_key_id,
   COALESCE(key.name, '') AS api_key_name,
-  event.provider_id,
-  event.usage_observed,
-  NULLIF(event.price_version_id, 0) AS price_version_id,
-  CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
-  COUNT(*) AS request_count,
-  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END) AS failed_requests,
-  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0) AS duration_ms_sum,
-  COALESCE(SUM(event.input_tokens), 0) AS input_tokens,
-  COALESCE(SUM(event.output_tokens), 0) AS output_tokens,
-  COALESCE(SUM(event.cache_read_input_tokens), 0) AS cache_read_input_tokens,
-  COALESCE(SUM(event.cache_creation_input_tokens), 0) AS cache_creation_input_tokens
-FROM stats_events event
-LEFT JOIN api_keys key ON key.id = event.api_key_id
-WHERE event.time_ms >= ?1 AND event.time_ms <= ?2
-GROUP BY
-  event.api_key_id,
-  key.name,
-  event.provider_id,
-  event.usage_observed,
-  event.price_version_id,
-  event.price_tier_index
+  agg.provider_id,
+  agg.usage_observed,
+  agg.price_version_id,
+  agg.price_tier_index,
+  agg.request_count,
+  agg.failed_requests,
+  agg.duration_ms_sum,
+  agg.input_tokens,
+  agg.output_tokens,
+  agg.cache_read_input_tokens,
+  agg.cache_creation_input_tokens
+FROM (
+  SELECT
+    api_key_id,
+    provider_id,
+    usage_observed,
+    NULLIF(price_version_id, 0) AS price_version_id,
+    CASE WHEN price_tier_index < 0 THEN NULL ELSE price_tier_index END AS price_tier_index,
+    COUNT(*) AS request_count,
+    COUNT(CASE WHEN COALESCE(http_status, 500) >= 400 OR error_type IS NOT NULL THEN 1 END) AS failed_requests,
+    COALESCE(SUM(COALESCE(duration_ms, 0)), 0) AS duration_ms_sum,
+    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+    COALESCE(SUM(cache_read_input_tokens), 0) AS cache_read_input_tokens,
+    COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens
+  FROM stats_events
+  WHERE time_ms >= ?1 AND time_ms <= ?2
+  GROUP BY 1, 2, 3, 4, 5
+) agg
+LEFT JOIN api_keys key ON key.id = agg.api_key_id
 "#,
     )
     .bind(time_from_ms)
@@ -10452,6 +11627,7 @@ GROUP BY
         .collect())
 }
 
+#[cfg(test)]
 async fn aggregate_stats_api_key_breakdown_postgres(
     pool: &PgPool,
     time_from_ms: i64,
@@ -10460,29 +11636,38 @@ async fn aggregate_stats_api_key_breakdown_postgres(
     let rows = sqlx::query(
         r#"
 SELECT
-  event.api_key_id,
+  agg.api_key_id,
   COALESCE(key.name, '') AS api_key_name,
-  event.provider_id,
-  event.usage_observed,
-  NULLIF(event.price_version_id, 0) AS price_version_id,
-  CASE WHEN event.price_tier_index < 0 THEN NULL ELSE event.price_tier_index END AS price_tier_index,
-  COUNT(*)::BIGINT AS request_count,
-  COUNT(CASE WHEN COALESCE(event.http_status, 500) >= 400 OR event.error_type IS NOT NULL THEN 1 END)::BIGINT AS failed_requests,
-  COALESCE(SUM(COALESCE(event.duration_ms, 0)), 0)::BIGINT AS duration_ms_sum,
-  COALESCE(SUM(event.input_tokens), 0)::BIGINT AS input_tokens,
-  COALESCE(SUM(event.output_tokens), 0)::BIGINT AS output_tokens,
-  COALESCE(SUM(event.cache_read_input_tokens), 0)::BIGINT AS cache_read_input_tokens,
-  COALESCE(SUM(event.cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
-FROM stats_events event
-LEFT JOIN api_keys key ON key.id = event.api_key_id
-WHERE event.time_ms >= $1 AND event.time_ms <= $2
-GROUP BY
-  event.api_key_id,
-  key.name,
-  event.provider_id,
-  event.usage_observed,
-  event.price_version_id,
-  event.price_tier_index
+  agg.provider_id,
+  agg.usage_observed,
+  agg.price_version_id,
+  agg.price_tier_index,
+  agg.request_count,
+  agg.failed_requests,
+  agg.duration_ms_sum,
+  agg.input_tokens,
+  agg.output_tokens,
+  agg.cache_read_input_tokens,
+  agg.cache_creation_input_tokens
+FROM (
+  SELECT
+    api_key_id,
+    provider_id,
+    usage_observed,
+    NULLIF(price_version_id, 0) AS price_version_id,
+    CASE WHEN price_tier_index < 0 THEN NULL ELSE price_tier_index END AS price_tier_index,
+    COUNT(*)::BIGINT AS request_count,
+    COUNT(CASE WHEN COALESCE(http_status, 500) >= 400 OR error_type IS NOT NULL THEN 1 END)::BIGINT AS failed_requests,
+    COALESCE(SUM(COALESCE(duration_ms, 0)), 0)::BIGINT AS duration_ms_sum,
+    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+    COALESCE(SUM(cache_read_input_tokens), 0)::BIGINT AS cache_read_input_tokens,
+    COALESCE(SUM(cache_creation_input_tokens), 0)::BIGINT AS cache_creation_input_tokens
+  FROM stats_events
+  WHERE time_ms >= $1 AND time_ms <= $2
+  GROUP BY 1, 2, 3, 4, 5
+) agg
+LEFT JOIN api_keys key ON key.id = agg.api_key_id
 "#,
     )
     .bind(time_from_ms)

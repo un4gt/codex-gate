@@ -269,13 +269,23 @@ pub async fn build_payload(
         .collect::<Vec<_>>();
     price_ids.sort_unstable();
     price_ids.dedup();
-    let prices = state.db.list_price_versions(&price_ids).await?;
+    let prices = state
+        .caches
+        .query
+        .get_or_load_price_versions(&state.db, &price_ids)
+        .await?;
     let prices = prices
         .into_iter()
         .map(|price| (price.id, price))
         .collect::<HashMap<_, _>>();
-    let providers = state.db.list_upstream_providers().await?;
-    let provider_names = providers
+    let snapshot = state
+        .caches
+        .upstream
+        .get(&state.db, &state.config.master_key)
+        .await
+        .map_err(crate::db::DbError::new)?;
+    let provider_names = snapshot
+        .providers
         .iter()
         .map(|provider| (provider.id, provider.name.clone()))
         .collect::<HashMap<_, _>>();
@@ -285,13 +295,7 @@ pub async fn build_payload(
         .map(|key| (key.id, key.name))
         .collect::<HashMap<_, _>>();
 
-    let provider_multipliers = state
-        .caches
-        .upstream
-        .get(&state.db, &state.config.master_key)
-        .await
-        .map_err(crate::db::DbError::new)?
-        .cost_multipliers();
+    let provider_multipliers = snapshot.cost_multipliers();
     let mut totals = MutableAggregate::default();
     let mut by_provider = HashMap::<i64, MutableAggregate>::new();
     let mut by_client_key = HashMap::<i64, MutableAggregate>::new();
@@ -433,7 +437,11 @@ pub async fn build_payload(
             memory_total_bytes: server_status.memory_total_bytes,
             memory_usage_percent: server_status.memory_usage_percent,
             memory_limited: server_status.memory_limited,
-            providers_enabled: providers.iter().filter(|provider| provider.enabled).count(),
+            providers_enabled: snapshot
+                .providers
+                .iter()
+                .filter(|provider| provider.enabled)
+                .count(),
             healthy,
             warning,
             error,
