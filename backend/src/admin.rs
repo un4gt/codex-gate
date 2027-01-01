@@ -275,6 +275,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
 
         (Method::GET, "/api/v1/providers") => return list_providers(req, state).await,
         (Method::POST, "/api/v1/providers") => return create_provider(req, state).await,
+        (Method::POST, "/api/v1/providers/models/preview") => {
+            return preview_draft_upstream_models(req, state).await;
+        }
         (Method::GET, "/api/v1/provider-models") => {
             return list_all_provider_models(req, state).await;
         }
@@ -371,6 +374,9 @@ pub async fn handle(mut req: Request<Incoming>, state: SharedState) -> HttpRespo
         }
         if req.method() == Method::GET && path.ends_with("/models") {
             return list_provider_models(req, state).await;
+        }
+        if req.method() == Method::POST && path.ends_with("/models/preview") {
+            return preview_existing_provider_models(req, state).await;
         }
         if req.method() == Method::POST && path.ends_with("/models/sync") {
             return sync_provider_models(req, state).await;
@@ -935,47 +941,161 @@ where
     Response::from_parts(parts, http::boxed(body))
 }
 
-async fn sync_provider_models(req: Request<Incoming>, state: SharedState) -> HttpResponse {
-    let id = parse_provider_id_with_suffix(req.uri().path(), "/models/sync");
-    let started_at_ms = util::now_ms();
-    let response = sync_provider_models_inner(req, state.clone()).await;
-    if let Some(id) = id
-        && response.status() != StatusCode::NOT_FOUND
-        && let Err(e) = state
-            .db
-            .record_model_sync(id, started_at_ms, response.status().as_u16())
-            .await
-    {
-        return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    response
+#[derive(Debug, Default, Deserialize)]
+struct SyncProviderModelsReq {
+    #[serde(default, alias = "selectedModels")]
+    selected_models: Option<Vec<String>>,
+    #[serde(default, alias = "remoteModels")]
+    remote_models: Option<Vec<String>>,
 }
-async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) -> HttpResponse {
-    let path = req.uri().path();
-    let Some(provider_id) = parse_provider_id_with_suffix(path, "/models/sync") else {
-        return http::json_error(StatusCode::BAD_REQUEST, "invalid provider id");
+
+#[derive(Debug, Deserialize)]
+struct PreviewUpstreamModelsReq {
+    #[serde(alias = "providerType")]
+    provider_type: String,
+    #[serde(default)]
+    endpoints: Vec<String>,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default, alias = "proxyUrl")]
+    proxy_url: Option<String>,
+    #[serde(default, alias = "requestOverrides")]
+    request_overrides: RequestOverrides,
+}
+
+fn normalize_model_id_list(items: Vec<String>) -> Vec<String> {
+    let mut models = items
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    models.sort();
+    models.dedup();
+    models
+}
+
+async fn preview_draft_upstream_models(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let (_, body, _raw) = match http::read_json_limited::<PreviewUpstreamModelsReq>(
+        req,
+        state.config.max_request_bytes,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let provider_type = body.provider_type.trim();
+    if provider_type.is_empty() || !is_valid_provider_type(provider_type) {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid provider_type");
+    }
+    if provider_type == crate::codex_oauth::PROVIDER_TYPE {
+        return http::json_error(
+            StatusCode::BAD_REQUEST,
+            "Codex OAuth models require logging in after creating the upstream",
+        );
+    }
+    if let Err(message) = body.request_overrides.validate() {
+        return http::json_error(StatusCode::BAD_REQUEST, message);
+    }
+    let proxy_url = match body.proxy_url {
+        Some(raw) => match crate::upstream::validate_proxy_url(&raw) {
+            Ok(value) => value,
+            Err(message) => return http::json_error(StatusCode::BAD_REQUEST, message),
+        },
+        None => None,
+    };
+    let mut normalized_endpoints = Vec::new();
+    for raw_url in body.endpoints {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match upstream_url::normalize_base_url(trimmed) {
+            Ok(url) => normalized_endpoints.push(url),
+            Err(message) => return http::json_error(StatusCode::BAD_REQUEST, message),
+        }
+    }
+    if normalized_endpoints.is_empty() {
+        return http::json_error(StatusCode::BAD_REQUEST, "at least one endpoint is required");
+    }
+    let keys = body
+        .keys
+        .into_iter()
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty())
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return http::json_error(StatusCode::BAD_REQUEST, "at least one API key is required");
+    }
+
+    let draft_provider = crate::types::UpstreamProvider {
+        id: 0,
+        name: "preview".into(),
+        provider_type: provider_type.into(),
+        enabled: true,
+        priority: 100,
+        weight: 1,
+        supports_include_usage: true,
+        websocket_enabled: false,
+        beta_features: Vec::new(),
+        request_overrides: body.request_overrides,
+        key_selection_strategy: "round_robin".into(),
+        max_attempts: 1,
+        max_concurrency: None,
+        circuit_breaker_enabled: false,
+        circuit_breaker_failure_threshold: 3,
+        circuit_breaker_open_ms: 30_000,
+        circuit_breaker_half_open_success_threshold: 2,
+        request_timeout_ms: None,
+        endpoint_failover: true,
+        proxy_url,
+        cost_multiplier: None,
     };
 
-    let snap = match state
+    let mut last_error: Option<Box<HttpResponse>> = None;
+    let mut tries = 0usize;
+    'probe: for base_url in &normalized_endpoints {
+        for secret in &keys {
+            tries += 1;
+            match fetch_upstream_model_ids(&state, base_url, secret, &draft_provider).await {
+                Ok(models) => {
+                    return http::json(StatusCode::OK, &serde_json::json!({ "models": models }));
+                }
+                Err(err_resp) => {
+                    last_error = Some(err_resp);
+                    if tries >= 4 {
+                        break 'probe;
+                    }
+                }
+            }
+        }
+    }
+
+    match last_error {
+        Some(resp) => *resp,
+        None => http::json_error(StatusCode::BAD_GATEWAY, "failed to fetch upstream models"),
+    }
+}
+
+async fn fetch_existing_provider_remote_models(
+    provider_id: i64,
+    state: &SharedState,
+) -> Result<Vec<String>, Box<HttpResponse>> {
+    let snap = state
         .caches
         .upstream
         .get(&state.db, &state.config.master_key)
         .await
-    {
-        Ok(items) => items,
-        Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
+        .map_err(|e| Box::new(http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e)))?;
 
-    let Some(provider) = snap
-        .providers
-        .iter()
-        .find(|provider| provider.id == provider_id)
-    else {
-        return http::json_error(StatusCode::NOT_FOUND, "provider not found");
+    let Some(provider) = snap.providers.iter().find(|p| p.id == provider_id) else {
+        return Err(Box::new(http::json_error(
+            StatusCode::NOT_FOUND,
+            "provider not found",
+        )));
     };
 
     let now_ms = util::now_ms();
-
     let keys = snap
         .keys_by_provider
         .get(&provider_id)
@@ -994,7 +1114,7 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
             }) {
                 continue;
             }
-            match state.codex_oauth.fetch_models(&state, key.id).await {
+            match state.codex_oauth.fetch_models(state, key.id).await {
                 Ok(models) => {
                     succeeded = true;
                     merged_models.extend(models);
@@ -1003,7 +1123,7 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
             }
         }
         if !succeeded {
-            return last_error.map_or_else(
+            return Err(Box::new(last_error.map_or_else(
                 || {
                     http::json_error(
                         StatusCode::CONFLICT,
@@ -1011,26 +1131,16 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
                     )
                 },
                 codex_oauth_error_response,
-            );
+            )));
         }
-        let models = merged_models.into_iter().collect::<Vec<_>>();
-        if let Err(error) = state
-            .db
-            .upsert_provider_models(provider_id, &models, util::now_ms())
-            .await
-        {
-            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-        }
-        state.caches.upstream.invalidate();
-        crate::price_sync::reconcile_inventory_prices(&state).await;
-        return match state.db.list_provider_models_by_provider(provider_id).await {
-            Ok(items) => http::json(StatusCode::OK, &items),
-            Err(error) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
-        };
+        return Ok(merged_models.into_iter().collect());
     }
 
     let Some(key) = ranked_keys.first() else {
-        return http::json_error(StatusCode::CONFLICT, "no available upstream keys");
+        return Err(Box::new(http::json_error(
+            StatusCode::CONFLICT,
+            "no available upstream keys",
+        )));
     };
 
     let endpoints = snap
@@ -1045,14 +1155,116 @@ async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) 
         now_ms,
     );
     let Some(endpoint) = ranked_endpoints.first() else {
-        return http::json_error(StatusCode::CONFLICT, "no available upstream endpoints");
+        return Err(Box::new(http::json_error(
+            StatusCode::CONFLICT,
+            "no available upstream endpoints",
+        )));
     };
 
-    let models =
-        match fetch_upstream_model_ids(&state, &endpoint.base_url, &key.secret, provider).await {
-            Ok(models) => models,
-            Err(response) => return *response,
+    fetch_upstream_model_ids(state, &endpoint.base_url, &key.secret, provider).await
+}
+
+async fn preview_existing_provider_models(
+    req: Request<Incoming>,
+    state: SharedState,
+) -> HttpResponse {
+    let Some(provider_id) = parse_provider_id_with_suffix(req.uri().path(), "/models/preview")
+    else {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid provider id");
+    };
+    let remote_models = match fetch_existing_provider_remote_models(provider_id, &state).await {
+        Ok(models) => models,
+        Err(resp) => return *resp,
+    };
+    let existing_models = match state.db.list_provider_models_by_provider(provider_id).await {
+        Ok(items) => items,
+        Err(error) => {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    http::json(
+        StatusCode::OK,
+        &serde_json::json!({
+            "remote_models": remote_models,
+            "existing_models": existing_models,
+        }),
+    )
+}
+
+async fn sync_provider_models(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let id = parse_provider_id_with_suffix(req.uri().path(), "/models/sync");
+    let started_at_ms = util::now_ms();
+    let response = sync_provider_models_inner(req, state.clone()).await;
+    if let Some(id) = id
+        && response.status() != StatusCode::NOT_FOUND
+        && let Err(e) = state
+            .db
+            .record_model_sync(id, started_at_ms, response.status().as_u16())
+            .await
+    {
+        return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    response
+}
+
+async fn sync_provider_models_inner(req: Request<Incoming>, state: SharedState) -> HttpResponse {
+    let Some(provider_id) = parse_provider_id_with_suffix(req.uri().path(), "/models/sync") else {
+        return http::json_error(StatusCode::BAD_REQUEST, "invalid provider id");
+    };
+    let raw_bytes = match Limited::new(req.into_body(), state.config.max_request_bytes)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            return http::json_error(StatusCode::BAD_REQUEST, format!("invalid body: {err}"));
+        }
+    };
+    let sync_req: SyncProviderModelsReq = if raw_bytes.iter().all(u8::is_ascii_whitespace) {
+        SyncProviderModelsReq::default()
+    } else {
+        match serde_json::from_slice(&raw_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return http::json_error(StatusCode::BAD_REQUEST, format!("invalid json: {err}"));
+            }
+        }
+    };
+
+    if let Some(selected_raw) = sync_req.selected_models {
+        let providers = match state.db.list_upstream_providers().await {
+            Ok(items) => items,
+            Err(e) => return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
+        if !providers.iter().any(|p| p.id == provider_id) {
+            return http::json_error(StatusCode::NOT_FOUND, "provider not found");
+        }
+        let selected = normalize_model_id_list(selected_raw);
+        let remote = sync_req.remote_models.map(normalize_model_id_list);
+        if let Err(e) = state
+            .db
+            .apply_selected_provider_models(
+                provider_id,
+                &selected,
+                remote.as_deref(),
+                util::now_ms(),
+            )
+            .await
+        {
+            return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        state.caches.upstream.invalidate();
+        crate::price_sync::reconcile_inventory_prices(&state).await;
+        return match state.db.list_provider_models_by_provider(provider_id).await {
+            Ok(items) => http::json(StatusCode::OK, &items),
+            Err(e) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+
+    let models = match fetch_existing_provider_remote_models(provider_id, &state).await {
+        Ok(models) => models,
+        Err(response) => return *response,
+    };
 
     if let Err(e) = state
         .db
@@ -2545,6 +2757,8 @@ struct CreateProviderReq {
     endpoints: Vec<CreateEndpointReq>,
     #[serde(default)]
     keys: Vec<CreateKeyReq>,
+    #[serde(default)]
+    models: Option<Vec<String>>,
     name: String,
     #[serde(alias = "providerType")]
     provider_type: String,
@@ -3016,14 +3230,30 @@ async fn create_provider(req: Request<Incoming>, state: SharedState) -> HttpResp
         endpoints: &endpoints,
         keys: &keys,
     };
+    let initial_models = body.models.map(normalize_model_id_list);
+    let now_ms = util::now_ms();
     match state
         .db
-        .insert_provider_bundle(bundle, &state.config.master_key, util::now_ms())
+        .insert_provider_bundle(bundle, &state.config.master_key, now_ms)
         .await
     {
         Ok(created) => {
-            state.caches.api_keys.invalidate_all();
-            state.caches.upstream.invalidate();
+            if let Some(selected_models) = initial_models.filter(|items| !items.is_empty()) {
+                if let Err(error) = state
+                    .db
+                    .add_provider_models(created.id, &selected_models, now_ms)
+                    .await
+                {
+                    return http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+                }
+                let _ = state.db.record_model_sync(created.id, now_ms, 200).await;
+                state.caches.api_keys.invalidate_all();
+                state.caches.upstream.invalidate();
+                crate::price_sync::reconcile_inventory_prices(&state).await;
+            } else {
+                state.caches.api_keys.invalidate_all();
+                state.caches.upstream.invalidate();
+            }
             http::json(StatusCode::OK, &created)
         }
         Err(error) => http::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
@@ -7188,5 +7418,47 @@ mod tests {
             parse_request_log_status_filter(Some("unknown")),
             Err("invalid status_filter")
         );
+    }
+
+    #[test]
+    fn normalize_model_id_list_trims_sorts_and_deduplicates() {
+        assert_eq!(
+            normalize_model_id_list(vec![
+                " gpt-5.4 ".to_string(),
+                "".to_string(),
+                "claude-sonnet-4-5".to_string(),
+                "gpt-5.4".to_string(),
+                "   ".to_string(),
+            ]),
+            vec!["claude-sonnet-4-5".to_string(), "gpt-5.4".to_string()]
+        );
+    }
+
+    #[test]
+    fn sync_and_preview_model_requests_accept_snake_and_camel_case() {
+        let legacy: SyncProviderModelsReq = serde_json::from_str("{}").expect("empty sync body");
+        assert!(legacy.selected_models.is_none());
+        assert!(legacy.remote_models.is_none());
+
+        let selective: SyncProviderModelsReq = serde_json::from_value(serde_json::json!({
+            "selectedModels": ["gpt-5.4"],
+            "remoteModels": ["gpt-5.4", "gpt-5.4-mini"]
+        }))
+        .expect("selective sync body");
+        assert_eq!(selective.selected_models, Some(vec!["gpt-5.4".to_string()]));
+        assert_eq!(
+            selective.remote_models,
+            Some(vec!["gpt-5.4".to_string(), "gpt-5.4-mini".to_string()])
+        );
+
+        let preview: PreviewUpstreamModelsReq = serde_json::from_value(serde_json::json!({
+            "providerType": "openai_compatible",
+            "endpoints": ["https://api.example.com/v1"],
+            "keys": ["sk-test"]
+        }))
+        .expect("preview draft body");
+        assert_eq!(preview.provider_type, "openai_compatible");
+        assert_eq!(preview.endpoints, vec!["https://api.example.com/v1"]);
+        assert_eq!(preview.keys, vec!["sk-test"]);
     }
 }

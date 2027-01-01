@@ -989,7 +989,8 @@ describe("admin console smoke test", () => {
     expect(writes).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("button", { name: "创建上游" }));
-    await waitFor(() => expect(writes).toHaveLength(2));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0].path).toBe("/api/v1/upstreams");
     expect(writes[0].body).toMatchObject({
       name: "New upstream",
       endpoints: [
@@ -1003,7 +1004,7 @@ describe("admin console smoke test", () => {
     });
     expect(writes[0].body).not.toHaveProperty("priority");
     expect(writes[0].body).not.toHaveProperty("groups");
-    expect(writes[1].path).toBe("/api/v1/upstreams/7/models/sync");
+    expect(writes[0].body).not.toHaveProperty("models");
   });
 
   it("rejects invalid service addresses before creating an upstream", () => {
@@ -1672,39 +1673,100 @@ describe("admin console smoke test", () => {
     expect(consoleError).not.toHaveBeenCalled();
   });
 
-  it("retries synchronization without recreating an upstream", async () => {
+  it("fetches and selects upstream models before creating an upstream", async () => {
     const data = upstreamFixture();
-    let creates = 0;
-    let syncs = 0;
+    const writes: Array<{ path: string; body: any }> = [];
     fetchRequest.mockImplementation(async (input, init) => {
       const path = new URL(String(input)).pathname;
-      if (init?.method === "POST" && path === "/api/v1/upstreams") {
-        creates++;
-        return jsonResponse({ id: 7, endpoint_ids: [], key_ids: [] });
-      }
-      if (init?.method === "POST" && path.endsWith("/sync")) {
-        syncs++;
-        return syncs === 1
-          ? new Response("sync failed", { status: 502 })
-          : jsonResponse([]);
+      if (init?.method === "POST") {
+        writes.push({
+          path,
+          body: JSON.parse(String(init.body)),
+        });
+        if (path === "/api/v1/upstreams/models/preview") {
+          return jsonResponse({
+            models: ["gpt-5.4", "gpt-5.4-mini", "deepseek-v3.2"],
+          });
+        }
+        if (path === "/api/v1/upstreams") {
+          return jsonResponse({ id: 7, endpoint_ids: [71], key_ids: [72] });
+        }
       }
       return jsonResponse(path.endsWith("/config") ? {} : data);
     });
     renderUpstream(data);
     fireEvent.click(screen.getByRole("button", { name: "新增上游" }));
     fireEvent.change(screen.getByLabelText(/^名称/), {
-      target: { value: "Retry" },
+      target: { value: "Selective Upstream" },
     });
     fireEvent.change(screen.getByRole("textbox", { name: "服务地址" }), {
-      target: { value: "https://example.test" },
+      target: { value: "https://example.test/v1" },
     });
     fireEvent.change(screen.getByLabelText("API Key", { selector: "input" }), {
-      target: { value: "synthetic" },
+      target: { value: "synthetic-key" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "创建上游" }));
-    fireEvent.click(await screen.findByRole("button", { name: "重试同步" }));
-    await waitFor(() => expect(syncs).toBe(2));
-    expect(creates).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    expect(await screen.findByText("已选 0 / 共 3 个模型")).toBeTruthy();
+    expect(writes).toEqual([
+      {
+        path: "/api/v1/upstreams/models/preview",
+        body: {
+          provider_type: "openai_compatible",
+          endpoints: ["https://example.test/v1"],
+          keys: ["synthetic-key"],
+        },
+      },
+    ]);
+
+    const gptCheckbox = screen.getByRole("checkbox", { name: /gpt-5\.4$/ }) as HTMLInputElement;
+    expect(gptCheckbox.checked).toBe(false);
+    fireEvent.click(gptCheckbox);
+    expect(await screen.findByText("已选 1 / 共 3 个模型")).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "创建上游（保留 1 个模型）" }),
+    );
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1].path).toBe("/api/v1/upstreams");
+    expect(writes[1].body).toMatchObject({
+      name: "Selective Upstream",
+      models: ["gpt-5.4"],
+    });
+  });
+
+  it("keeps connection drafts without creating an upstream when model preview fails", async () => {
+    const data = upstreamFixture();
+    let creates = 0;
+    fetchRequest.mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (init?.method === "POST" && path === "/api/v1/upstreams") {
+        creates++;
+        return jsonResponse({ id: 7, endpoint_ids: [], key_ids: [] });
+      }
+      if (init?.method === "POST" && path === "/api/v1/upstreams/models/preview") {
+        return new Response("invalid upstream key", {
+          status: 401,
+          headers: { "x-faro-upstream-error": "1" },
+        });
+      }
+      return jsonResponse(path.endsWith("/config") ? {} : data);
+    });
+    renderUpstream(data);
+    fireEvent.click(screen.getByRole("button", { name: "新增上游" }));
+    fireEvent.change(screen.getByLabelText(/^名称/), {
+      target: { value: "Preview Fail" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "服务地址" }), {
+      target: { value: "https://example.test/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("API Key", { selector: "input" }), {
+      target: { value: "bad-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    expect(await screen.findByText(/invalid upstream key/)).toBeTruthy();
+    expect(creates).toBe(0);
+    expect(screen.getByText("•••• cret")).toBeTruthy();
   });
 
   it("preserves connection drafts after a failed atomic creation", async () => {
@@ -1797,17 +1859,56 @@ describe("admin console smoke test", () => {
 
   it("synchronizes models from the connection summary", async () => {
     const data = upstreamFixture();
+    let syncBody: any = null;
+    fetchRequest.mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (init?.method === "POST" && path.endsWith("/upstreams/7/models/preview")) {
+        return jsonResponse({
+          remote_models: ["gpt-5.4", "gpt-5.4-mini", "o4-mini"],
+          existing_models: [
+            {
+              id: 1,
+              provider_id: 7,
+              upstream_model: "gpt-5.4",
+              alias: null,
+              enabled: true,
+              available: true,
+              responses_via_chat_enabled: false,
+              messages_via_chat_enabled: false,
+            },
+          ],
+        });
+      }
+      if (init?.method === "POST" && path.endsWith("/upstreams/7/models/sync")) {
+        syncBody = JSON.parse(String(init.body));
+        return jsonResponse([]);
+      }
+      return jsonResponse(path.endsWith("/config") ? {} : data);
+    });
     renderUpstream(data);
     fireEvent.click(screen.getByRole("button", { name: "管理" }));
     fireEvent.click(await screen.findByRole("button", { name: "同步模型" }));
+    const dialog = await screen.findByRole("dialog", { name: /^同步模型/ });
+    expect(await within(dialog).findByText("已选 1 / 共 3 个模型")).toBeTruthy();
+
+    const savedCheckbox = within(dialog).getByRole("checkbox", {
+      name: /gpt-5\.4(?!-)/,
+    }) as HTMLInputElement;
+    const newCheckbox = within(dialog).getByRole("checkbox", {
+      name: /gpt-5\.4-mini/,
+    }) as HTMLInputElement;
+    expect(savedCheckbox.checked).toBe(true);
+    expect(newCheckbox.checked).toBe(false);
+
+    fireEvent.click(newCheckbox);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "保存所选模型 (2)" }),
+    );
     await waitFor(() =>
-      expect(
-        fetchRequest.mock.calls.some(
-          ([u, i]) =>
-            String(u).endsWith("/upstreams/7/models/sync") &&
-            i?.method === "POST",
-        ),
-      ).toBe(true),
+      expect(syncBody).toEqual({
+        selected_models: ["gpt-5.4", "gpt-5.4-mini"],
+        remote_models: ["gpt-5.4", "gpt-5.4-mini", "o4-mini"],
+      }),
     );
   });
 

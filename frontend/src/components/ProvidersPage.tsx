@@ -93,6 +93,10 @@ import {
   UpstreamEntryField,
 } from "./UpstreamEntryField";
 import { UpstreamKeyModels } from "./UpstreamKeyModels";
+import {
+  SyncUpstreamModelsDialog,
+  UpstreamModelPicker,
+} from "./UpstreamModelPicker";
 
 const RulesEditor = lazy(() =>
   import("./console/RequestOverridesEditor").then((m) => ({
@@ -769,8 +773,15 @@ function CreateUpstream(
   const src = props.cloneSource ?? null;
   const [type, setType] = useState(src?.provider.provider_type ?? "openai_compatible");
   const [busy, setBusy] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [modelsFetched, setModelsFetched] = useState(false);
+  const [manualModelsOpen, setManualModelsOpen] = useState(false);
+  const [remoteModels, setRemoteModels] = useState<string[]>([]);
+  const [customModels, setCustomModels] = useState<string[]>([]);
+  const [selectedModels, setSelectedModels] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [error, setError] = useState("");
-  const [created, setCreated] = useState<number | null>(null);
   const [name, setName] = useState(src ? `${src.provider.name} (${t("副本")})` : "");
   const [urls, setUrls] = useState(() =>
     src && src.endpoints.length > 0
@@ -793,33 +804,71 @@ function CreateUpstream(
     src?.provider.cost_multiplier ?? "",
   );
   const oauth = type === "openai_codex_oauth";
-  const sync = async (id: number) => {
-    await api.syncProviderModels(props.settings, id);
-    await props.onRefresh();
-    props.onCreated(id);
+  const formLocked = busy || fetchingModels;
+  const resetModelPreview = () => {
+    setModelsFetched(false);
+    setManualModelsOpen(false);
+    setRemoteModels([]);
+    setCustomModels([]);
+    setSelectedModels(new Set());
+  };
+  const fetchRemoteModels = async () => {
+    if (formLocked || oauth) return;
+    setError("");
+    const nextUrls = commitUpstreamEntryDraft("address", urls, {
+      required: true,
+    });
+    const nextSecrets = commitUpstreamEntryDraft("key", secrets, {
+      required: true,
+    });
+    setUrls(nextUrls);
+    setSecrets(nextSecrets);
+    if (nextUrls.error || nextSecrets.error) return;
+    setFetchingModels(true);
+    try {
+      const preview = await api.previewDraftUpstreamModels(props.settings, {
+        provider_type: type,
+        endpoints: nextUrls.entries.map((entry) => entry.value),
+        keys: nextSecrets.entries.map((entry) => entry.value),
+        ...(proxyUrl.trim() ? { proxy_url: proxyUrl.trim() } : {}),
+        ...(src?.provider.request_overrides
+          ? { request_overrides: src.provider.request_overrides }
+          : {}),
+      });
+      const remoteSet = new Set(preview.models);
+      const customSet = new Set(customModels);
+      setRemoteModels(preview.models);
+      setSelectedModels(
+        (current) =>
+          new Set(
+            [...current].filter(
+              (item) => remoteSet.has(item) || customSet.has(item),
+            ),
+          ),
+      );
+      setModelsFetched(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setFetchingModels(false);
+    }
   };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (formLocked) return;
     setError("");
-    const creating = created === null;
-    const nextUrls = creating
-      ? commitUpstreamEntryDraft("address", urls, { required: true })
-      : urls;
-    const nextSecrets = creating && !oauth
+    const nextUrls = commitUpstreamEntryDraft("address", urls, {
+      required: true,
+    });
+    const nextSecrets = !oauth
       ? commitUpstreamEntryDraft("key", secrets, { required: true })
       : secrets;
-    if (creating) {
-      setUrls(nextUrls);
-      if (!oauth) setSecrets(nextSecrets);
-      if (nextUrls.error || (!oauth && nextSecrets.error)) return;
-    }
+    setUrls(nextUrls);
+    if (!oauth) setSecrets(nextSecrets);
+    if (nextUrls.error || (!oauth && nextSecrets.error)) return;
     setBusy(true);
     try {
-      if (created) {
-        await sync(created);
-        return;
-      }
+      const chosenModels = !oauth ? [...selectedModels] : [];
       const result = await api.createProvider(props.settings, {
         name: name.trim(),
         provider_type: type,
@@ -831,6 +880,7 @@ function CreateUpstream(
         ...(src?.provider.request_overrides
           ? { request_overrides: src.provider.request_overrides }
           : {}),
+        ...(chosenModels.length > 0 ? { models: chosenModels } : {}),
         endpoints: nextUrls.entries.map(({ value: base_url }, i) => ({
           name: i ? "备用地址" : "主地址",
           base_url,
@@ -848,11 +898,8 @@ function CreateUpstream(
               weight: 1,
             })),
       });
-      setCreated(result.id);
-      setSecrets(createUpstreamEntryDraft());
       await props.onRefresh();
-      if (oauth) props.onCreated(result.id);
-      else await sync(result.id);
+      props.onCreated(result.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -864,7 +911,7 @@ function CreateUpstream(
       anchor="right"
       open={true}
       onClose={() => {
-        if (!busy) props.onClose();
+        if (!formLocked) props.onClose();
       }}
       slotProps={{
         paper: {
@@ -894,13 +941,14 @@ function CreateUpstream(
             {t("新增上游")}
           </Typography>
           <Typography color="text.secondary" sx={{ mt: 1 }}>
-            {t("填写连接信息，创建后同步模型。")}
+            {t("填写连接信息，获取并筛选要保留的模型后创建上游。")}
           </Typography>
         </Box>
         <IconButton
           aria-label={t("关闭")}
+          disabled={formLocked}
           onClick={() => {
-            if (!busy) props.onClose();
+            if (!formLocked) props.onClose();
           }}
         >
           <CloseOutlined />
@@ -910,15 +958,8 @@ function CreateUpstream(
         sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: { xs: 2, sm: 3 } }}
       >
         <Stack component="form" spacing={2} onSubmit={submit}>
-          {error ? (
-            <Alert severity="error">
-              {created
-                ? t("上游已创建，同步失败，可重试或稍后处理。") + " "
-                : ""}
-              {error}
-            </Alert>
-          ) : null}
-          {!src && !created ? (
+          {error ? <Alert severity="error">{error}</Alert> : null}
+          {!src ? (
             <Stack spacing={0.75}>
               <Typography variant="caption" color="text.secondary">
                 {t("常用厂商预设（点击快速填充）")}
@@ -930,11 +971,12 @@ function CreateUpstream(
                     size="small"
                     variant="outlined"
                     label={t(preset.label)}
-                    disabled={busy}
+                    disabled={formLocked}
                     onClick={() => {
                       setName((current) => current.trim() || preset.name);
                       setType(preset.provider_type);
                       setUrls(createUpstreamEntryDraft([preset.base_url]));
+                      resetModelPreview();
                     }}
                   />
                 ))}
@@ -952,16 +994,17 @@ function CreateUpstream(
             label={t("名称")}
             required
             value={name}
-            disabled={busy || !!created}
+            disabled={formLocked}
             onChange={(e) => setName(e.target.value)}
           />
           <TextField
             select
             label={t("类型")}
             value={type}
-            disabled={busy || !!created}
+            disabled={formLocked}
             onChange={(e) => {
               setType(e.target.value);
+              resetModelPreview();
               if (e.target.value === "openai_codex_oauth")
                 setUrls(createUpstreamEntryDraft([
                   "https://chatgpt.com/backend-api/codex",
@@ -998,7 +1041,7 @@ function CreateUpstream(
           <UpstreamEntryField
             kind="address"
             draft={urls}
-            disabled={busy || !!created}
+            disabled={formLocked}
             onChange={setUrls}
           />
           {!oauth ? (
@@ -1006,7 +1049,7 @@ function CreateUpstream(
               <UpstreamEntryField
                 kind="key"
                 draft={secrets}
-                disabled={busy || !!created}
+                disabled={formLocked}
                 onChange={setSecrets}
               />
               <TextField
@@ -1014,7 +1057,7 @@ function CreateUpstream(
                 size="small"
                 label={t("Key 使用方式")}
                 value={keyStrategy}
-                disabled={busy || !!created}
+                disabled={formLocked}
                 helperText={t(keyStrategyHelperText(keyStrategy))}
                 onChange={(e) =>
                   setKeyStrategy(e.target.value as KeySelectionStrategy)
@@ -1034,7 +1077,7 @@ function CreateUpstream(
               label={t("出站代理（可选）")}
               placeholder="http://127.0.0.1:7890 / socks5h://... / direct"
               value={proxyUrl}
-              disabled={busy || !!created}
+              disabled={formLocked}
               helperText={t("留空继承全局代理，填 direct 跳过全局代理")}
               onChange={(e) => setProxyUrl(e.target.value)}
             />
@@ -1043,28 +1086,96 @@ function CreateUpstream(
               label={t("计费倍率（可选）")}
               placeholder="1"
               value={costMultiplier}
-              disabled={busy || !!created}
+              disabled={formLocked}
               helperText={t("中转折扣或加价倍率，例如 0.5 / 1.2")}
               onChange={(e) => setCostMultiplier(e.target.value)}
             />
           </Box>
+          {!oauth ? (
+            <Stack
+              component="section"
+              spacing={1.25}
+              sx={{ pt: 1.5, borderTop: 1, borderColor: "divider" }}
+            >
+              <Box
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 1,
+                  flexWrap: "wrap",
+                }}
+              >
+                <Typography component="h3" variant="subtitle2">
+                  {t("模型选择")}
+                </Typography>
+                <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap" }}>
+                  {!modelsFetched && !manualModelsOpen ? (
+                    <Button
+                      size="small"
+                      variant="text"
+                      disabled={formLocked}
+                      onClick={() => setManualModelsOpen(true)}
+                    >
+                      {t("手动输入模型")}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    loading={fetchingModels}
+                    disabled={formLocked}
+                    startIcon={<RefreshCw fontSize="small" />}
+                    onClick={() => void fetchRemoteModels()}
+                  >
+                    {t(modelsFetched ? "重新获取模型" : "获取模型")}
+                  </Button>
+                </Stack>
+              </Box>
+              {modelsFetched || manualModelsOpen ? (
+                <UpstreamModelPicker
+                  key={type}
+                  remoteModels={remoteModels}
+                  customModels={customModels}
+                  selectedModels={selectedModels}
+                  disabled={formLocked}
+                  onChangeSelected={setSelectedModels}
+                  onAddCustomModels={(names) =>
+                    setCustomModels((current) => [
+                      ...new Set([...current, ...names]),
+                    ])
+                  }
+                />
+              ) : (
+                <Typography variant="body2" color="text.secondary">
+                  {t(
+                    "点击「获取模型」拉取上游可用模型并勾选需要保留的项；也可直接创建上游后稍后配置。",
+                  )}
+                </Typography>
+              )}
+              {modelsFetched &&
+              remoteModels.length > 0 &&
+              selectedModels.size === 0 ? (
+                <Typography variant="caption" color="text.secondary">
+                  {t("当前未勾选任何模型，创建后将暂不导入模型。")}
+                </Typography>
+              ) : null}
+            </Stack>
+          ) : null}
           <Button
             loading={Boolean(busy)}
             type="submit"
             variant="contained"
-            disabled={busy}
+            disabled={formLocked}
           >
-            {t(busy ? "处理中…" : created ? "重试同步" : "创建上游")}
+            {busy
+              ? t("处理中…")
+              : !oauth && selectedModels.size > 0
+                ? t("创建上游（保留 {{count}} 个模型）", {
+                    count: selectedModels.size,
+                  })
+                : t("创建上游")}
           </Button>
-          {created ? (
-            <Button
-              variant="text"
-              onClick={() => props.onCreated(created)}
-              disabled={busy}
-            >
-              {t("稍后同步，打开详情")}
-            </Button>
-          ) : null}
         </Stack>
       </Box>
     </Drawer>
@@ -1428,6 +1539,7 @@ function ConnectionEditor({
   const [testingKeyIds, setTestingKeyIds] = useState<Record<number, boolean>>({});
   const [togglingKeyIds, setTogglingKeyIds] = useState<Record<number, boolean>>({});
   const [batchImportOpen, setBatchImportOpen] = useState(false);
+  const [syncModelsOpen, setSyncModelsOpen] = useState(false);
   const [batchTesting, setBatchTesting] = useState<{ done: number; total: number } | null>(null);
   const [removal, setRemoval] = useState<{
     label: string;
@@ -2174,9 +2286,7 @@ function ConnectionEditor({
               <Button
                 variant="text"
                 disabled={busy}
-                onClick={() =>
-                  action(() => api.syncProviderModels(settings, p.id))
-                }
+                onClick={() => setSyncModelsOpen(true)}
               >
                 {t("同步模型")}
               </Button>
@@ -2208,6 +2318,17 @@ function ConnectionEditor({
         }
       </Box>
       <UpstreamModelProbePanel config={config} settings={settings} />
+      <SyncUpstreamModelsDialog
+        open={syncModelsOpen}
+        providerId={p.id}
+        providerName={p.name}
+        settings={settings}
+        onClose={() => setSyncModelsOpen(false)}
+        onSynced={async () => {
+          await run(async () => {});
+          onMessage(t("模型列表已更新。"));
+        }}
+      />
       <Dialog
         open={pending !== undefined}
         onClose={busy ? undefined : () => setPending(undefined)}

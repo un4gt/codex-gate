@@ -40,6 +40,7 @@ import type {
   ProviderWorkspace,
   RequestLogRow,
   RequestLogSearchParams,
+  RequestOverrides,
   RuntimeEnvPreviewResponse,
   RuntimeSettingsResponse,
   StatsPeriod,
@@ -856,9 +857,57 @@ export async function loadProviderModelInventory(settings: ConnectionSettings) {
   return fetchJson<ProviderModelInventory[]>(apiBase, '/api/v1/provider-models', adminToken);
 }
 
-export async function syncProviderModels(settings: ConnectionSettings, providerId: number) {
+export interface PreviewDraftUpstreamModelsInput {
+  provider_type: string;
+  endpoints: string[];
+  keys: string[];
+  proxy_url?: string;
+  request_overrides?: RequestOverrides;
+}
+
+export interface ExistingProviderModelsPreview {
+  remote_models: string[];
+  existing_models: ProviderModel[];
+}
+
+export async function previewDraftUpstreamModels(
+  settings: ConnectionSettings,
+  payload: PreviewDraftUpstreamModelsInput,
+) {
   const { apiBase, adminToken } = requireConnection(settings);
-  return postJson<ProviderModel[]>(apiBase, `/api/v1/upstreams/${providerId}/models/sync`, adminToken, {});
+  return postJson<{ models: string[] }>(
+    apiBase,
+    '/api/v1/upstreams/models/preview',
+    adminToken,
+    payload,
+  );
+}
+
+export async function previewExistingProviderModels(
+  settings: ConnectionSettings,
+  providerId: number,
+) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<ExistingProviderModelsPreview>(
+    apiBase,
+    `/api/v1/upstreams/${providerId}/models/preview`,
+    adminToken,
+    {},
+  );
+}
+
+export async function syncProviderModels(
+  settings: ConnectionSettings,
+  providerId: number,
+  payload: { selected_models?: string[]; remote_models?: string[] } = {},
+) {
+  const { apiBase, adminToken } = requireConnection(settings);
+  return postJson<ProviderModel[]>(
+    apiBase,
+    `/api/v1/upstreams/${providerId}/models/sync`,
+    adminToken,
+    payload,
+  );
 }
 
 export async function addProviderModels(settings: ConnectionSettings, providerId: number, models: string[]) {

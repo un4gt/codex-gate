@@ -2569,6 +2569,173 @@ ORDER BY provider_id ASC, upstream_model ASC, id ASC
         }
     }
 
+    pub async fn apply_selected_provider_models(
+        &self,
+        provider_id: i64,
+        selected_models: &[String],
+        remote_models: Option<&[String]>,
+        now_ms: i64,
+    ) -> Result<(), DbError> {
+        let is_available = |model: &String| -> bool {
+            remote_models
+                .is_none_or(|remote| remote.binary_search(model).is_ok() || remote.contains(model))
+        };
+        match self {
+            Database::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                if selected_models.is_empty() {
+                    sqlx::query(
+                        "DELETE FROM provider_models \
+                         WHERE provider_id = ? \
+                           AND upstream_model NOT IN ( \
+                             SELECT DISTINCT ukm.model_name \
+                             FROM upstream_key_models ukm \
+                             JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                             WHERE uk.provider_id = ? AND ukm.enabled = 1 \
+                           )",
+                    )
+                    .bind(provider_id)
+                    .bind(provider_id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    let mut del_qb: QueryBuilder<Sqlite> =
+                        QueryBuilder::new("DELETE FROM provider_models WHERE provider_id = ");
+                    del_qb.push_bind(provider_id);
+                    del_qb.push(" AND upstream_model NOT IN (");
+                    {
+                        let mut sep = del_qb.separated(", ");
+                        for model in selected_models {
+                            sep.push_bind(model);
+                        }
+                    }
+                    del_qb.push(
+                        ") AND upstream_model NOT IN ( \
+                           SELECT DISTINCT ukm.model_name \
+                           FROM upstream_key_models ukm \
+                           JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                           WHERE uk.provider_id = ",
+                    );
+                    del_qb.push_bind(provider_id);
+                    del_qb.push(" AND ukm.enabled = 1)");
+                    del_qb.build().persistent(false).execute(&mut *tx).await?;
+
+                    let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(
+                        "INSERT INTO provider_models (provider_id, upstream_model, alias, enabled, available, responses_via_chat_enabled, messages_via_chat_enabled, created_at_ms, updated_at_ms) ",
+                    );
+                    builder.push_values(selected_models, |mut row, model| {
+                        row.push_bind(provider_id);
+                        row.push_bind(model);
+                        row.push_bind(Option::<String>::None);
+                        row.push_bind(1_i64);
+                        row.push_bind(i64::from(is_available(model)));
+                        row.push_bind(0_i64);
+                        row.push_bind(0_i64);
+                        row.push_bind(now_ms);
+                        row.push_bind(now_ms);
+                    });
+                    builder.push(
+                        " ON CONFLICT(provider_id, upstream_model) DO UPDATE SET available = excluded.available, updated_at_ms = excluded.updated_at_ms",
+                    );
+                    builder.build().persistent(false).execute(&mut *tx).await?;
+                }
+                sqlx::query(
+                    "UPDATE provider_models SET available = 1, updated_at_ms = ? \
+                     WHERE provider_id = ? AND upstream_model IN ( \
+                       SELECT DISTINCT ukm.model_name \
+                       FROM upstream_key_models ukm \
+                       JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                       WHERE uk.provider_id = ? AND ukm.enabled = 1 \
+                     )",
+                )
+                .bind(now_ms)
+                .bind(provider_id)
+                .bind(provider_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                bump_stats_generation();
+                Ok(())
+            }
+            Database::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                if selected_models.is_empty() {
+                    sqlx::query(
+                        "DELETE FROM provider_models \
+                         WHERE provider_id = $1 \
+                           AND upstream_model NOT IN ( \
+                             SELECT DISTINCT ukm.model_name \
+                             FROM upstream_key_models ukm \
+                             JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                             WHERE uk.provider_id = $2 AND ukm.enabled = TRUE \
+                           )",
+                    )
+                    .bind(provider_id)
+                    .bind(provider_id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    let mut del_qb: QueryBuilder<Postgres> =
+                        QueryBuilder::new("DELETE FROM provider_models WHERE provider_id = ");
+                    del_qb.push_bind(provider_id);
+                    del_qb.push(" AND upstream_model NOT IN (");
+                    {
+                        let mut sep = del_qb.separated(", ");
+                        for model in selected_models {
+                            sep.push_bind(model);
+                        }
+                    }
+                    del_qb.push(
+                        ") AND upstream_model NOT IN ( \
+                           SELECT DISTINCT ukm.model_name \
+                           FROM upstream_key_models ukm \
+                           JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                           WHERE uk.provider_id = ",
+                    );
+                    del_qb.push_bind(provider_id);
+                    del_qb.push(" AND ukm.enabled = TRUE)");
+                    del_qb.build().persistent(false).execute(&mut *tx).await?;
+
+                    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(
+                        "INSERT INTO provider_models (provider_id, upstream_model, alias, enabled, available, responses_via_chat_enabled, messages_via_chat_enabled, created_at_ms, updated_at_ms) ",
+                    );
+                    builder.push_values(selected_models, |mut row, model| {
+                        row.push_bind(provider_id);
+                        row.push_bind(model);
+                        row.push_bind(Option::<String>::None);
+                        row.push_bind(true);
+                        row.push_bind(is_available(model));
+                        row.push_bind(false);
+                        row.push_bind(false);
+                        row.push_bind(now_ms);
+                        row.push_bind(now_ms);
+                    });
+                    builder.push(
+                        " ON CONFLICT (provider_id, upstream_model) DO UPDATE SET available = EXCLUDED.available, updated_at_ms = EXCLUDED.updated_at_ms",
+                    );
+                    builder.build().persistent(false).execute(&mut *tx).await?;
+                }
+                sqlx::query(
+                    "UPDATE provider_models SET available = TRUE, updated_at_ms = $1 \
+                     WHERE provider_id = $2 AND upstream_model IN ( \
+                       SELECT DISTINCT ukm.model_name \
+                       FROM upstream_key_models ukm \
+                       JOIN upstream_keys uk ON uk.id = ukm.upstream_key_id \
+                       WHERE uk.provider_id = $3 AND ukm.enabled = TRUE \
+                     )",
+                )
+                .bind(now_ms)
+                .bind(provider_id)
+                .bind(provider_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                bump_stats_generation();
+                Ok(())
+            }
+        }
+    }
+
     pub async fn add_provider_models(
         &self,
         provider_id: i64,
@@ -10664,6 +10831,146 @@ WHERE pm.enabled != 0 AND NOT EXISTS (
         assert_eq!(cube_after.len(), 1);
         assert_eq!(cube_after[0].request_count, 1);
         assert_eq!(cube_after[0].api_key_name.as_deref(), Some("cache-key"));
+    }
+
+    #[tokio::test]
+    async fn apply_selected_provider_models_retains_metadata_and_respects_key_allowlists() {
+        let db = sqlite_memory_db().await;
+        let provider_id = db
+            .insert_upstream_provider(
+                "selective-provider",
+                "openai_compatible",
+                true,
+                100,
+                1,
+                true,
+                false,
+                &[],
+                &RequestOverrides::default(),
+                "round_robin",
+                2,
+                None,
+                true,
+                3,
+                30_000,
+                2,
+                100,
+            )
+            .await
+            .expect("insert provider");
+
+        db.add_provider_models(
+            provider_id,
+            &[
+                "gpt-5.4".to_string(),
+                "gpt-5.4-mini".to_string(),
+                "locked-by-key".to_string(),
+                "manual-keep".to_string(),
+            ],
+            100,
+        )
+        .await
+        .expect("seed initial models");
+
+        let seeded = db
+            .list_provider_models_by_provider(provider_id)
+            .await
+            .expect("list seeded models");
+        let gpt54_id = seeded
+            .iter()
+            .find(|m| m.upstream_model == "gpt-5.4")
+            .expect("gpt-5.4 row")
+            .id;
+        db.update_provider_model(
+            gpt54_id,
+            ProviderModelPatch {
+                alias: Some(Some("primary-gpt".to_string())),
+                enabled: Some(false),
+                responses_via_chat_enabled: Some(true),
+                messages_via_chat_enabled: Some(true),
+                messages_via_responses_enabled: Some(true),
+            },
+            150,
+        )
+        .await
+        .expect("customize gpt-5.4 metadata");
+
+        let Database::Sqlite(pool) = &db else {
+            panic!("expected sqlite db");
+        };
+        let key_id: i64 = sqlx::query_scalar(
+            "INSERT INTO upstream_keys (provider_id, name, secret_enc, enabled, priority, weight, created_at_ms, updated_at_ms) VALUES (?, 'key-a', 'enc', 1, 100, 1, 100, 100) RETURNING id",
+        )
+        .bind(provider_id)
+        .fetch_one(pool)
+        .await
+        .expect("insert key");
+        sqlx::query(
+            "INSERT INTO upstream_key_models (upstream_key_id, model_name, enabled, created_at_ms, updated_at_ms) VALUES (?, 'locked-by-key', 1, 100, 100)",
+        )
+        .bind(key_id)
+        .execute(pool)
+        .await
+        .expect("insert key allowlist model");
+
+        db.apply_selected_provider_models(
+            provider_id,
+            &[
+                "gpt-5.4".to_string(),
+                "manual-keep".to_string(),
+                "o4-mini".to_string(),
+            ],
+            Some(&[
+                "gpt-5.4".to_string(),
+                "gpt-5.4-mini".to_string(),
+                "o4-mini".to_string(),
+            ]),
+            200,
+        )
+        .await
+        .expect("apply selected models");
+
+        let updated = db
+            .list_provider_models_by_provider(provider_id)
+            .await
+            .expect("list updated models");
+        let names = updated
+            .iter()
+            .map(|m| m.upstream_model.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["gpt-5.4", "locked-by-key", "manual-keep", "o4-mini"]
+        );
+
+        let retained = updated
+            .iter()
+            .find(|m| m.upstream_model == "gpt-5.4")
+            .expect("retained gpt-5.4");
+        assert_eq!(retained.alias.as_deref(), Some("primary-gpt"));
+        assert!(!retained.enabled);
+        assert!(retained.available);
+        assert!(retained.responses_via_chat_enabled);
+        assert!(retained.messages_via_chat_enabled);
+
+        let manual = updated
+            .iter()
+            .find(|m| m.upstream_model == "manual-keep")
+            .expect("manual-keep");
+        assert!(!manual.available);
+
+        let locked = updated
+            .iter()
+            .find(|m| m.upstream_model == "locked-by-key")
+            .expect("locked-by-key");
+        assert!(locked.available);
+
+        let added = updated
+            .iter()
+            .find(|m| m.upstream_model == "o4-mini")
+            .expect("newly added o4-mini");
+        assert!(added.enabled);
+        assert!(added.available);
     }
 }
 

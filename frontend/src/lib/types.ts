@@ -851,6 +851,7 @@ export interface CreateProviderInput {
   cost_multiplier?: string | number | null;
   endpoints?: CreateEndpointInput[];
   keys?: CreateProviderKeyInput[];
+  models?: string[];
   name: string;
   provider_type: string;
   enabled: boolean;
