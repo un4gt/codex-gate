@@ -1301,16 +1301,6 @@ async fn proxy_request(
                 }
             }
         }
-        if should_inject_include_usage(
-            resolved.protocol.upstream_api_format,
-            &info,
-            resolved.provider.supports_include_usage,
-            plan.runtime.inject_include_usage,
-        ) && let Some(body) = ensure_include_usage(&out_body)
-        {
-            out_body = body;
-        }
-
         out_body = match resolved.provider.request_overrides.apply_body(
             out_body,
             resolved.protocol.upstream_api_format,
@@ -1337,6 +1327,18 @@ async fn proxy_request(
                 return proxy_error(api_format, StatusCode::INTERNAL_SERVER_ERROR, message);
             }
         };
+
+        let mut pre_include_usage_body: Option<Bytes> = None;
+        if should_inject_include_usage(
+            resolved.protocol.upstream_api_format,
+            &info,
+            resolved.provider.supports_include_usage,
+            plan.runtime.inject_include_usage,
+        ) && let Some(body) = ensure_include_usage(&out_body)
+        {
+            pre_include_usage_body = Some(out_body);
+            out_body = body;
+        }
 
         if !resolved.protocol.is_responses_via_chat() {
             out_body = encrypted_recovery.filter_known(&state.encrypted_content, out_body);
@@ -1753,7 +1755,7 @@ async fn proxy_request(
                         request_version,
                         &headers,
                         &cleaned,
-                        upstream_uri,
+                        upstream_uri.clone(),
                         budget
                             .remaining()
                             .min(provider_timeout(&resolved.provider, &state)),
@@ -1761,6 +1763,58 @@ async fn proxy_request(
                     )
                     .await;
                 }
+            }
+        }
+
+        if let Some(without_include_usage) = pre_include_usage_body.take()
+            && let Ok(response) = &mut upstream_response
+            && response.status() == StatusCode::BAD_REQUEST
+            && budget.available()
+            && budget.target_available(
+                resolved.provider.id,
+                &resolved.upstream_model,
+                resolved.provider.max_attempts,
+                plan.model_fallback,
+            )
+            && reservation.is_current()
+        {
+            let err_preview = peek_replay_body_bytes(
+                response.body_mut(),
+                16 * 1024,
+                budget
+                    .remaining()
+                    .min(provider_timeout(&resolved.provider, &state)),
+            )
+            .await;
+            if error_rejects_injected_include_usage(&err_preview) && budget.begin().await {
+                trace_attempt(
+                    &routing_trace,
+                    resolved,
+                    Some(400),
+                    Some("include_usage_fallback"),
+                    attempt_start.elapsed().as_millis() as i64,
+                );
+                headers.insert(
+                    CONTENT_LENGTH,
+                    HeaderValue::from(without_include_usage.len()),
+                );
+                budget.note_send_for_target(resolved.provider.id, &resolved.upstream_model);
+                routing_trace.lock().attempts_sent += 1;
+                state.metrics.record_upstream_attempt();
+                attempt_start = Instant::now();
+                upstream_response = dispatch_upstream_request_with_timeout(
+                    &state,
+                    &request_method,
+                    request_version,
+                    &headers,
+                    &without_include_usage,
+                    upstream_uri,
+                    budget
+                        .remaining()
+                        .min(provider_timeout(&resolved.provider, &state)),
+                    resolved.provider.proxy_url.as_deref(),
+                )
+                .await;
             }
         }
 
@@ -1884,6 +1938,33 @@ async fn proxy_request(
                 .await;
             state.caches.upstream.invalidate();
         }
+        let has_alternate_model_candidate = status_i32 == 400
+            && budget.available()
+            && plan.attempts[index + 1..].iter().any(|candidate| {
+                (candidate.provider.id != resolved.provider.id
+                    || candidate.upstream_model != resolved.upstream_model)
+                    && !exclusions.should_skip(candidate)
+                    && budget.target_available(
+                        candidate.provider.id,
+                        &candidate.upstream_model,
+                        candidate.provider.max_attempts,
+                        plan.model_fallback,
+                    )
+            });
+        let model_scoped_400 = if has_alternate_model_candidate {
+            let preview = peek_replay_body_bytes(
+                upstream_resp.body_mut(),
+                16 * 1024,
+                budget
+                    .remaining()
+                    .min(provider_timeout(&resolved.provider, &state)),
+            )
+            .await;
+            upstream_error_is_model_scoped(&preview)
+        } else {
+            false
+        };
+        let retry_candidate = should_retry_response_status(status_i32) || model_scoped_400;
         let response_has_usage = if should_retry_response_status(status_i32) {
             let is_sse = upstream_resp
                 .headers()
@@ -1903,20 +1984,23 @@ async fn proxy_request(
         } else {
             false
         };
-        if should_retry_response_status(status_i32) && !response_has_usage {
+        if retry_candidate && !response_has_usage {
             exclusions.note_attempt(resolved);
-            let failure_scope = if upstream_error_is_model_scoped(
-                &upstream_resp
-                    .body()
-                    .buffered
-                    .iter()
-                    .filter_map(Frame::data_ref)
-                    .flat_map(|bytes| bytes.iter().copied())
-                    .collect::<Vec<_>>(),
-            ) {
+            let buffered_error_bytes = upstream_resp
+                .body()
+                .buffered
+                .iter()
+                .filter_map(Frame::data_ref)
+                .flat_map(|bytes| bytes.iter().copied())
+                .collect::<Vec<_>>();
+            let failure_scope = if model_scoped_400 {
                 FailureScope::Model
             } else {
-                classify_failure_scope(Some(status_i32), OutcomeOrigin::UpstreamResponse)
+                classify_response_scope_with_bytes(
+                    Some(status_i32),
+                    OutcomeOrigin::UpstreamResponse,
+                    &buffered_error_bytes,
+                )
             };
             let failover_kind = match failure_scope {
                 FailureScope::Model => {
@@ -3862,6 +3946,34 @@ pub(crate) fn apply_affinity_to_plan(
 const MAX_PROVIDER_SWITCHES: usize = crate::resilience::MAX_ATTEMPTS - 1;
 pub(crate) const MAX_DISTINCT_PROVIDERS: usize = MAX_PROVIDER_SWITCHES + 1;
 
+fn finalize_avoided_schedulable_providers(
+    schedulable: &mut Vec<SchedulableProvider>,
+    avoided_schedulable: Vec<(SchedulableProvider, RouteCandidateTrace)>,
+    diagnostics: &mut RouteDiagnostics,
+) {
+    if avoided_schedulable.is_empty() {
+        return;
+    }
+    if schedulable.is_empty() {
+        // Last-resort guard: never self-sabotage into HTTP 503 when the avoided
+        // provider is the sole healthy target capable of serving this model.
+        for (provider, trace) in avoided_schedulable {
+            diagnostics.candidates.push(trace);
+            schedulable.push(provider);
+        }
+    } else {
+        for (provider, _) in avoided_schedulable {
+            diagnostics.reject(
+                Some(provider.route.provider.id),
+                &provider.route.upstream_model,
+                "runtime",
+                "affinity_provider_avoided",
+                "provider is temporarily avoided for this affinity identity",
+            );
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ProviderRoute {
     provider: UpstreamProvider,
@@ -3989,6 +4101,7 @@ pub(crate) async fn build_upstream_plan(
     };
     let affinity_provider_id = existing_affinity.map(|binding| binding.provider_id);
     let mut schedulable = Vec::new();
+    let mut avoided_schedulable: Vec<(SchedulableProvider, RouteCandidateTrace)> = Vec::new();
     let mut transient_spill_provider_ids = HashSet::new();
     let mut key_ready_providers = 0usize;
     let mut static_ready_providers = 0usize;
@@ -4066,20 +4179,11 @@ pub(crate) async fn build_upstream_plan(
             }
         }
 
-        if affinity.is_some_and(|identity| {
+        let affinity_avoided = affinity.is_some_and(|identity| {
             state
                 .affinity
                 .is_provider_avoided(identity, provider.id, now_ms)
-        }) {
-            diagnostics.reject(
-                Some(provider.id),
-                &route.upstream_model,
-                "runtime",
-                "affinity_provider_avoided",
-                "provider is temporarily avoided for this affinity identity",
-            );
-            continue;
-        }
+        });
         if !count_tokens
             && let provider_runtime = state.provider_runtime.snapshot(provider, now_ms)
             && !provider_runtime.available
@@ -4203,7 +4307,7 @@ pub(crate) async fn build_upstream_plan(
         let effective_weight = route.route_weight;
         let price =
             snap.find_price_for_request(provider.id, requested_model, &route.upstream_model);
-        diagnostics.candidates.push(RouteCandidateTrace {
+        let candidate_trace = RouteCandidateTrace {
             provider_id: provider.id,
             upstream_model: route.upstream_model.clone(),
             priority: effective_priority,
@@ -4211,16 +4315,24 @@ pub(crate) async fn build_upstream_plan(
             attempt_budget: provider.max_attempts,
             upstream_api_format: api_format_name(route.protocol.upstream_api_format),
             conversion_mode: route.protocol.conversion_name(),
-        });
-        schedulable.push(SchedulableProvider {
+        };
+        let candidate_provider = SchedulableProvider {
             route,
             effective_priority,
             effective_weight,
             keys: ranked_keys,
             endpoints: ranked_endpoints.into_iter().cloned().collect(),
             price,
-        });
+        };
+        if affinity_avoided {
+            avoided_schedulable.push((candidate_provider, candidate_trace));
+        } else {
+            diagnostics.candidates.push(candidate_trace);
+            schedulable.push(candidate_provider);
+        }
     }
+
+    finalize_avoided_schedulable_providers(&mut schedulable, avoided_schedulable, &mut diagnostics);
 
     let use_local_count = count_tokens && static_ready_providers > 0 && schedulable.is_empty();
     if schedulable.is_empty() && !use_local_count {
@@ -5091,7 +5203,7 @@ impl UpstreamAttemptReservation {
         self.finish_with_scope(outcome, scope, metrics);
     }
 
-    fn finish_with_scope(
+    pub(crate) fn finish_with_scope(
         &mut self,
         outcome: AttemptOutcome<'_>,
         scope: FailureScope,
@@ -5250,11 +5362,23 @@ fn reserve_attempt_inner(
     }
     let key = state
         .upstream_key_health
-        .try_begin_attempt(resolved.key.id, now_ms)
+        .try_begin_attempt_with_policy(
+            resolved.key.id,
+            now_ms,
+            resolved.provider.circuit_breaker_enabled,
+            resolved.provider.circuit_breaker_failure_threshold.max(1) as u32,
+            resolved.provider.circuit_breaker_open_ms,
+        )
         .ok_or(AttemptReservationError::Key)?;
     let endpoint = state
         .endpoint_health
-        .try_begin_attempt(resolved.endpoint.id, now_ms)
+        .try_begin_attempt_with_policy(
+            resolved.endpoint.id,
+            now_ms,
+            resolved.provider.circuit_breaker_enabled,
+            resolved.provider.circuit_breaker_failure_threshold.max(1) as u32,
+            resolved.provider.circuit_breaker_open_ms,
+        )
         .ok_or(AttemptReservationError::Endpoint)?;
     if reserve_quota && !state.quota.reserve_request(resolved.key.id, now_ms) {
         return Err(AttemptReservationError::Quota);
@@ -6390,7 +6514,19 @@ async fn finalize_tap(
         .error_message
         .clone()
         .or_else(|| captured_error.and_then(|details| details.1));
-    let scope = classify_failure_scope_with_body(cfg.http_status, origin, inputs.capture);
+    let scope = {
+        let body_scope = classify_failure_scope_with_body(cfg.http_status, origin, inputs.capture);
+        if body_scope == FailureScope::Provider {
+            classify_failure_scope_with_details(
+                cfg.http_status,
+                origin,
+                error_type.as_deref(),
+                error_message.as_deref(),
+            )
+        } else {
+            body_scope
+        }
+    };
     let observed_latency_ms = inputs
         .first_byte_ms
         .or(inputs.first_token_ms)
@@ -6604,30 +6740,134 @@ impl UsageCaptureBuffer {
     }
 }
 
+async fn peek_replay_body_bytes(
+    body: &mut ReplayIncomingBody,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Vec<u8> {
+    let mut collected = body
+        .buffered
+        .iter()
+        .filter_map(Frame::data_ref)
+        .flat_map(|bytes| bytes.iter().copied())
+        .collect::<Vec<_>>();
+    if collected.len() >= max_bytes || body.buffered_error.is_some() {
+        return collected;
+    }
+    let _ = time::timeout(timeout, async {
+        while collected.len() < max_bytes {
+            match body.inner.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        let remaining = max_bytes.saturating_sub(collected.len());
+                        collected.extend_from_slice(&data[..data.len().min(remaining)]);
+                    }
+                    body.buffered.push_back(frame);
+                }
+                Some(Err(err)) => {
+                    body.buffered_error = Some(err);
+                    break;
+                }
+                None => break,
+            }
+        }
+    })
+    .await;
+    collected
+}
+
+fn error_rejects_injected_include_usage(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    (text.contains("include_usage") || text.contains("stream_options"))
+        && (text.contains("unknown")
+            || text.contains("unsupported")
+            || text.contains("unrecognized")
+            || text.contains("extra_forbidden")
+            || text.contains("not permitted")
+            || text.contains("invalid"))
+}
+
+pub(crate) fn classify_failure_scope_with_details(
+    status: Option<i32>,
+    origin: OutcomeOrigin,
+    error_type: Option<&str>,
+    error_message: Option<&str>,
+) -> FailureScope {
+    let base = classify_failure_scope(status, origin);
+    if origin == OutcomeOrigin::LocalTransport {
+        return base;
+    }
+    if matches!(base, FailureScope::Provider | FailureScope::Client)
+        && let Some(inferred) =
+            crate::response_events::classify_error_code_and_message(error_type, None, error_message)
+    {
+        let refined = classify_failure_scope(Some(inferred.as_u16() as i32), origin);
+        if base == FailureScope::Client {
+            if refined == FailureScope::Model {
+                return FailureScope::Model;
+            }
+        } else if refined != FailureScope::Provider {
+            return refined;
+        }
+    }
+    base
+}
+
+fn classify_response_scope_with_bytes(
+    status: Option<i32>,
+    origin: OutcomeOrigin,
+    body: &[u8],
+) -> FailureScope {
+    let scope = classify_failure_scope(status, origin);
+    if origin == OutcomeOrigin::LocalTransport || body.is_empty() {
+        return scope;
+    }
+    if upstream_error_is_model_scoped(body) {
+        return FailureScope::Model;
+    }
+    if scope == FailureScope::Provider
+        && let Some((kind, message)) = upstream_error_details(body)
+    {
+        let refined = classify_failure_scope_with_details(
+            status,
+            origin,
+            Some(kind.as_str()),
+            message.as_deref(),
+        );
+        if refined != FailureScope::Provider {
+            return refined;
+        }
+    }
+    scope
+}
+
 fn classify_failure_scope_with_body(
     status: Option<i32>,
     origin: OutcomeOrigin,
     capture: &UsageCaptureBuffer,
 ) -> FailureScope {
     let scope = classify_failure_scope(status, origin);
-    if scope != FailureScope::Provider
-        || origin != OutcomeOrigin::UpstreamResponse
+    if !matches!(scope, FailureScope::Provider | FailureScope::Client)
+        || origin == OutcomeOrigin::LocalTransport
         || capture.is_truncated()
     {
         return scope;
     }
 
     let body = capture.to_vec();
-    if upstream_error_is_model_scoped(&body) {
-        FailureScope::Model
-    } else {
-        scope
+    if scope == FailureScope::Client {
+        if upstream_error_is_model_scoped(&body) {
+            return FailureScope::Model;
+        }
+        return scope;
     }
+    classify_response_scope_with_bytes(status, origin, &body)
 }
 
 fn upstream_error_is_model_scoped(body: &[u8]) -> bool {
     upstream_error_details(body).is_some_and(|(kind, message)| {
         let lower_kind = kind.trim().to_ascii_lowercase();
+        let lower_msg = message.as_deref().unwrap_or_default().to_ascii_lowercase();
         matches!(
             lower_kind.as_str(),
             "model_not_found"
@@ -6636,10 +6876,11 @@ fn upstream_error_is_model_scoped(body: &[u8]) -> bool {
                 | "model_not_supported"
                 | "not_found_error"
         ) || (lower_kind == "not_found"
-            && message.as_deref().is_some_and(|msg| {
-                let lower_msg = msg.to_ascii_lowercase();
-                lower_msg.contains("models/") || lower_msg.contains("model")
-            }))
+            && (lower_msg.contains("models/") || lower_msg.contains("model")))
+            || lower_msg.contains("model is not supported")
+            || lower_msg.contains("does not support model")
+            || (lower_msg.contains("model")
+                && lower_msg.contains("does not exist or you do not have access"))
     })
 }
 
@@ -8838,5 +9079,93 @@ mod tests {
         openai_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer cg_test"));
         openai_headers.insert(USER_AGENT, HeaderValue::from_static("openai-python/1.0"));
         assert!(!super::is_anthropic_models_client(&openai_headers));
+    }
+
+    #[test]
+    fn wrapped_502_rate_limit_and_400_model_capability_classify_without_provider_penalty() {
+        let mut quota_capture = UsageCaptureBuffer::new(4096, 1024);
+        quota_capture.push(&Bytes::from_static(
+            br#"{"error":{"type":"api_error","message":"Upstream HTTP 429: {\"error\":{\"message\":\"Resource exhausted\"}}"}}"#,
+        ));
+        assert_eq!(
+            classify_failure_scope_with_body(
+                Some(StatusCode::BAD_GATEWAY.as_u16() as i32),
+                OutcomeOrigin::UpstreamResponse,
+                &quota_capture,
+            ),
+            FailureScope::Quota,
+        );
+
+        let mut model_capture = UsageCaptureBuffer::new(4096, 1024);
+        model_capture.push(&Bytes::from_static(
+            br#"{"error":{"type":"invalid_request_error","message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#,
+        ));
+        assert_eq!(
+            classify_failure_scope_with_body(
+                Some(StatusCode::BAD_REQUEST.as_u16() as i32),
+                OutcomeOrigin::UpstreamResponse,
+                &model_capture,
+            ),
+            FailureScope::Model,
+        );
+
+        let mut client_capture = UsageCaptureBuffer::new(4096, 1024);
+        client_capture.push(&Bytes::from_static(
+            br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window."}}"#,
+        ));
+        assert_eq!(
+            classify_failure_scope_with_body(
+                Some(StatusCode::BAD_REQUEST.as_u16() as i32),
+                OutcomeOrigin::UpstreamResponse,
+                &client_capture,
+            ),
+            FailureScope::Client,
+        );
+
+        assert!(super::error_rejects_injected_include_usage(
+            br#"{"error":{"message":"Extra inputs are not permitted: stream_options.include_usage","code":"extra_forbidden"}}"#
+        ));
+        assert!(!super::error_rejects_injected_include_usage(
+            br#"{"error":{"message":"Your input exceeds the context window"}}"#
+        ));
+    }
+
+    #[test]
+    fn sole_avoided_affinity_provider_is_promoted_as_last_resort_while_multi_provider_avoids_it() {
+        let trace_for = |id: i64| super::RouteCandidateTrace {
+            provider_id: id,
+            upstream_model: "gpt-6.3-astra".to_string(),
+            priority: 100,
+            weight: 1,
+            attempt_budget: 2,
+            upstream_api_format: "responses",
+            conversion_mode: None,
+        };
+
+        // 1. Sole healthy provider is affinity-avoided -> promoted instead of self-sabotaging to 503.
+        let mut sole_schedulable = Vec::new();
+        let mut sole_diag = super::RouteDiagnostics::default();
+        super::finalize_avoided_schedulable_providers(
+            &mut sole_schedulable,
+            vec![(schedulable_provider(2, 100), trace_for(2))],
+            &mut sole_diag,
+        );
+        assert_eq!(sole_schedulable.len(), 1);
+        assert_eq!(sole_schedulable[0].route.provider.id, 2);
+        assert!(sole_diag.rejections.is_empty());
+        assert_eq!(sole_diag.candidates.len(), 1);
+
+        // 2. Healthy backup provider exists -> avoided provider stays avoided so traffic fails over.
+        let mut multi_schedulable = vec![schedulable_provider(9, 100)];
+        let mut multi_diag = super::RouteDiagnostics::default();
+        super::finalize_avoided_schedulable_providers(
+            &mut multi_schedulable,
+            vec![(schedulable_provider(2, 100), trace_for(2))],
+            &mut multi_diag,
+        );
+        assert_eq!(multi_schedulable.len(), 1);
+        assert_eq!(multi_schedulable[0].route.provider.id, 9);
+        assert_eq!(multi_diag.rejections.len(), 1);
+        assert_eq!(multi_diag.rejections[0].code, "affinity_provider_avoided");
     }
 }

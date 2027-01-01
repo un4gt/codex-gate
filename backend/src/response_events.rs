@@ -1509,7 +1509,7 @@ pub(crate) fn terminal_status(value: &Value) -> (StatusCode, Option<String>, Opt
         return (StatusCode::OK, None, None);
     }
     if value.get("type").and_then(Value::as_str) == Some("error")
-        && let Some(status) = anthropic_error_status(value)
+        && let Some(status) = stream_error_status(value, value.get("error"))
     {
         let (code, message) = error_fields(value.get("error"), "api_error", "upstream error");
         return (status, Some(code), Some(message));
@@ -1541,19 +1541,15 @@ pub(crate) fn terminal_status(value: &Value) -> (StatusCode, Option<String>, Opt
     }
 
     let error = value.get("error");
+    let (code, message) = error_fields(
+        error.or(Some(value)),
+        "upstream_error",
+        "upstream websocket returned an error",
+    );
     let status = status_from_value(Some(value))
         .or_else(|| status_from_value(error))
+        .or_else(|| stream_error_status(value, error))
         .unwrap_or(StatusCode::BAD_GATEWAY);
-    let code = error
-        .and_then(|error| error.get("code").or_else(|| error.get("type")))
-        .and_then(Value::as_str)
-        .unwrap_or("upstream_error")
-        .to_string();
-    let message = error
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or("upstream websocket returned an error")
-        .to_string();
     (status, Some(code), Some(message))
 }
 
@@ -1566,11 +1562,12 @@ fn response_failure_status(
     let error = response
         .and_then(|response| response.get("error"))
         .or_else(|| value.get("error"));
+    let (code, message) = error_fields(error, fallback_code, fallback_message);
     let status = status_from_value(response)
         .or_else(|| status_from_value(error))
         .or_else(|| status_from_value(Some(value)))
+        .or_else(|| stream_error_status(value, error))
         .unwrap_or(StatusCode::BAD_GATEWAY);
-    let (code, message) = error_fields(error, fallback_code, fallback_message);
     (status, Some(code), Some(message))
 }
 
@@ -1624,23 +1621,166 @@ fn response_cancelled_status(value: &Value) -> (StatusCode, Option<String>, Opti
     )
 }
 
-fn anthropic_error_status(value: &Value) -> Option<StatusCode> {
-    let kind = value
-        .get("error")
-        .and_then(|error| error.get("type"))
-        .and_then(Value::as_str)?;
-    Some(match kind {
-        "invalid_request_error" => StatusCode::BAD_REQUEST,
-        "authentication_error" => StatusCode::UNAUTHORIZED,
-        "permission_error" => StatusCode::FORBIDDEN,
-        "not_found_error" => StatusCode::NOT_FOUND,
-        "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "rate_limit_error" => StatusCode::TOO_MANY_REQUESTS,
-        "timeout_error" => StatusCode::GATEWAY_TIMEOUT,
-        "overloaded_error" => StatusCode::SERVICE_UNAVAILABLE,
-        "api_error" => StatusCode::BAD_GATEWAY,
-        _ => return None,
-    })
+fn stream_error_status(root: &Value, error: Option<&Value>) -> Option<StatusCode> {
+    if let Some(status) = status_from_value(error).or_else(|| status_from_value(Some(root))) {
+        return Some(status);
+    }
+    let primary_code = error
+        .and_then(|err| err.get("code"))
+        .or_else(|| root.get("code"))
+        .and_then(Value::as_str);
+    let error_type = error
+        .and_then(|err| err.get("type").or_else(|| err.get("status")))
+        .and_then(Value::as_str);
+    let message = error
+        .and_then(|err| err.get("message"))
+        .or_else(|| root.get("message"))
+        .and_then(Value::as_str);
+    classify_error_code_and_message(primary_code, error_type, message)
+}
+
+pub(crate) fn classify_error_code_and_message(
+    code: Option<&str>,
+    error_type: Option<&str>,
+    message: Option<&str>,
+) -> Option<StatusCode> {
+    // Check explicit message-wrapped upstream status first (e.g. "Upstream HTTP 429: ...")
+    // before falling back to generic wrapper types like "api_error".
+    if let Some(msg) = message {
+        let lower_msg = msg.to_ascii_lowercase();
+        if lower_msg.contains("upstream http 429")
+            || lower_msg.contains("resource exhausted")
+            || lower_msg.contains("rate limit exceeded")
+            || lower_msg.contains("quota exceeded")
+            || lower_msg.contains("insufficient_quota")
+        {
+            return Some(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if lower_msg.contains("upstream http 400") || lower_msg.contains("upstream http 422") {
+            return Some(StatusCode::BAD_REQUEST);
+        }
+    }
+
+    for candidate in [code, error_type].into_iter().flatten() {
+        let normalized = candidate.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        let mapped = match normalized.as_str() {
+            "request_too_large" | "payload_too_large" | "attachment_too_large" => {
+                Some(StatusCode::PAYLOAD_TOO_LARGE)
+            }
+            "authentication_error"
+            | "invalid_api_key"
+            | "unauthorized"
+            | "unauthenticated"
+            | "token_expired"
+            | "invalid_token" => Some(StatusCode::UNAUTHORIZED),
+            "permission_error"
+            | "permission_denied"
+            | "forbidden"
+            | "insufficient_permissions"
+            | "account_deactivated"
+            | "unsupported_country_region_territory" => Some(StatusCode::FORBIDDEN),
+            "not_found_error"
+            | "model_not_found"
+            | "invalid_model"
+            | "unsupported_model"
+            | "model_not_supported" => Some(StatusCode::NOT_FOUND),
+            "rate_limit_error"
+            | "rate_limit_exceeded"
+            | "insufficient_quota"
+            | "quota_exceeded"
+            | "billing_hard_limit_reached"
+            | "tokens_exceeded"
+            | "requests_exceeded"
+            | "resource_exhausted"
+            | "too_many_requests" => Some(StatusCode::TOO_MANY_REQUESTS),
+            "timeout_error" | "deadline_exceeded" | "gateway_timeout" => {
+                Some(StatusCode::GATEWAY_TIMEOUT)
+            }
+            "overloaded_error"
+            | "server_is_overloaded"
+            | "service_unavailable"
+            | "engine_overloaded"
+            | "slow_down" => Some(StatusCode::SERVICE_UNAVAILABLE),
+            "invalid_request_error"
+            | "invalid_request"
+            | "bad_request"
+            | "invalid_argument"
+            | "failed_precondition"
+            | "context_length_exceeded"
+            | "context_window_exceeded"
+            | "max_tokens_exceeded"
+            | "string_above_max_length"
+            | "string_below_min_length"
+            | "array_above_max_length"
+            | "invalid_prompt"
+            | "invalid_value"
+            | "invalid_type"
+            | "invalid_parameter"
+            | "unknown_parameter"
+            | "unrecognized_request_argument"
+            | "unsupported_parameter"
+            | "missing_required_parameter"
+            | "extra_forbidden"
+            | "invalid_tool_call"
+            | "invalid_function_parameters"
+            | "invalid_json_schema"
+            | "invalid_schema"
+            | "invalid_image"
+            | "invalid_image_url"
+            | "invalid_image_format"
+            | "invalid_base64"
+            | "invalid_file"
+            | "unsupported_file"
+            | "content_policy_violation"
+            | "content_filter"
+            | "moderation_blocked"
+            | "safety_blocked"
+            | "previous_response_not_found"
+            | "invalid_previous_response_id"
+            | "invalid_encrypted_content" => Some(StatusCode::BAD_REQUEST),
+            "server_error" | "internal_error" | "api_error" | "bad_gateway" | "upstream_error" => {
+                Some(StatusCode::BAD_GATEWAY)
+            }
+            _ if normalized.starts_with("invalid_")
+                || normalized.starts_with("unsupported_")
+                || normalized.starts_with("missing_")
+                || normalized.ends_with("_too_long")
+                || normalized.ends_with("_too_large") =>
+            {
+                Some(StatusCode::BAD_REQUEST)
+            }
+            _ => None,
+        };
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
+
+    if let Some(msg) = message {
+        let lower_msg = msg.to_ascii_lowercase();
+        if lower_msg.contains("context window")
+            || lower_msg.contains("maximum context length")
+            || lower_msg.contains("prompt is too long")
+            || lower_msg.contains("no tool call found for function call output")
+            || lower_msg.contains("missing required parameter")
+            || lower_msg.contains("unknown parameter")
+            || lower_msg.contains("unsupported parameter")
+            || lower_msg.contains("unrecognized request argument")
+            || lower_msg.contains("content policy")
+        {
+            return Some(StatusCode::BAD_REQUEST);
+        }
+        if lower_msg.contains("model is not supported")
+            || lower_msg.contains("does not support model")
+        {
+            return Some(StatusCode::NOT_FOUND);
+        }
+    }
+
+    None
 }
 
 fn status_from_value(value: Option<&Value>) -> Option<StatusCode> {
@@ -2011,5 +2151,98 @@ mod tests {
         assert_eq!(obs.service_tier.as_deref(), Some("priority"));
         assert_eq!(obs.usage.unwrap().input_tokens, 1200);
         assert!(obs.terminal);
+    }
+
+    #[test]
+    fn responses_failed_client_and_quota_codes_do_not_default_to_502() {
+        for (event, expected_status) in [
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "context_length_exceeded", "message": "Input exceeds context window"}
+                    }
+                }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "invalid_prompt", "message": "No tool call found for function call output"}
+                    }
+                }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "previous_response_not_found", "message": "Previous response not found"}
+                    }
+                }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "error": {"code": "invalid_value", "message": "Invalid parameter"}
+                }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "model_not_found", "message": "Model does not exist"}
+                    }
+                }),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "rate_limit_exceeded", "message": "Too many requests"}
+                    }
+                }),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                json!({
+                    "type": "error",
+                    "error": {"type": "api_error", "message": "Upstream HTTP 429: Resource exhausted"}
+                }),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "server_is_overloaded", "message": "Our servers are currently overloaded"}
+                    }
+                }),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {"code": "server_error", "message": "Internal failure"}
+                    }
+                }),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let (status, _, _) = terminal_status(&event);
+            assert_eq!(status, expected_status, "unexpected status for {event}");
+        }
     }
 }

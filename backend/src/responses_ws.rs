@@ -2784,13 +2784,18 @@ fn record_turn(
         .or(outcome.t_stream_ms);
 
     let now_ms = util::now_ms();
-    let scope = proxy::classify_failure_scope(Some(status_i32), outcome.origin);
+    let scope = proxy::classify_failure_scope_with_details(
+        Some(status_i32),
+        outcome.origin,
+        error_type,
+        error_message,
+    );
     let attempted_upstream = reservation.is_some();
-    if let Some(reservation) = reservation {
+    if let Some(mut reservation) = reservation {
         if disconnected.is_some() {
             reservation.neutral();
         } else {
-            reservation.finish(
+            reservation.finish_with_scope(
                 proxy::AttemptOutcome {
                     status: Some(status_i32),
                     origin: outcome.origin,
@@ -2798,6 +2803,7 @@ fn record_turn(
                     error_message,
                     observed_latency_ms,
                 },
+                scope,
                 &ctx.state.metrics,
             );
         }

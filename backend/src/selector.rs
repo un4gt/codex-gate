@@ -34,6 +34,7 @@ pub fn rank_key_refs_with_health<'a>(
             key.weight,
             snapshot.state,
             snapshot.available,
+            snapshot.consecutive_failures,
         )
     })
 }
@@ -47,18 +48,24 @@ pub fn rank_endpoint_refs_with_health<'a>(
     let mut endpoints = items
         .iter()
         .copied()
-        .filter(|e| e.enabled && health.snapshot(e.id, now_ms).available)
+        .filter_map(|e| {
+            if !e.enabled {
+                return None;
+            }
+            let snap = health.snapshot(e.id, now_ms);
+            snap.available.then_some((e, snap.consecutive_failures))
+        })
         .collect::<Vec<_>>();
-    endpoints.sort_by_key(|e| (e.priority, e.id));
-    endpoints
+    endpoints.sort_by_key(|(e, failures)| (e.priority, *failures, e.id));
+    endpoints.into_iter().map(|(e, _)| e).collect()
 }
 
 fn rank_by_priority_and_health<'a, T, F>(items: &'a [&'a T], describe: F) -> Vec<&'a T>
 where
-    F: Fn(&T) -> (bool, i32, i32, CircuitState, bool),
+    F: Fn(&T) -> (bool, i32, i32, CircuitState, bool, u32),
 {
     let prioritized = order_by_priority_weight_refs(items, |item| {
-        let (enabled, priority, weight, _, _) = describe(item);
+        let (enabled, priority, weight, _, _, _) = describe(item);
         (enabled, priority, weight)
     });
     if prioritized.is_empty() {
@@ -68,31 +75,36 @@ where
     let mut out = Vec::new();
     let mut start = 0usize;
     while start < prioritized.len() {
-        let (_, priority, _, _, _) = describe(prioritized[start]);
+        let (_, priority, _, _, _, _) = describe(prioritized[start]);
         let mut end = start + 1;
         while end < prioritized.len() {
-            let (_, next_priority, _, _, _) = describe(prioritized[end]);
+            let (_, next_priority, _, _, _, _) = describe(prioritized[end]);
             if next_priority != priority {
                 break;
             }
             end += 1;
         }
 
-        let mut closed = Vec::new();
+        let mut clean_closed = Vec::new();
+        let mut degraded_closed = Vec::new();
         let mut half_open = Vec::new();
         for item in &prioritized[start..end] {
-            let (_, _, weight, state, available) = describe(item);
+            let (_, _, weight, state, available, consecutive_failures) = describe(item);
             if !available {
                 continue;
             }
             match state {
-                CircuitState::Closed => closed.push((*item, weight)),
+                CircuitState::Closed if consecutive_failures == 0 => {
+                    clean_closed.push((*item, weight))
+                }
+                CircuitState::Closed => degraded_closed.push((*item, weight)),
                 CircuitState::HalfOpen => half_open.push((*item, weight)),
                 CircuitState::Open => {}
             }
         }
 
-        out.extend(weighted_order_pairs(closed));
+        out.extend(weighted_order_pairs(clean_closed));
+        out.extend(weighted_order_pairs(degraded_closed));
         out.extend(weighted_order_pairs(half_open));
         start = end;
     }

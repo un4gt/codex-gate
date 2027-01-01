@@ -228,6 +228,24 @@ impl ProviderRuntimeBook {
             });
         }
         if !attempt_token_matches(state, token) {
+            // If another concurrent in-flight request completes with a live 2xx/3xx
+            // response while the breaker is in error-based Open (before any half-open
+            // probe lease starts), recover immediately.
+            let is_live_2xx = status.is_some_and(|code| (200..400).contains(&code));
+            let after_failure = state
+                .last_failure_at_ms
+                .is_none_or(|failed_at| now_ms >= failed_at);
+            if is_live_2xx
+                && after_failure
+                && circuit_state(provider, state, now_ms) == CircuitState::Open
+            {
+                state.last_status = status;
+                state.last_error_type = None;
+                state.last_error_message = None;
+                state.last_success_at_ms = Some(now_ms);
+                advance_generation(state);
+                clear_breaker_state(state);
+            }
             return;
         }
 
@@ -1123,5 +1141,29 @@ mod tests {
             .map(|handle| usize::from(handle.join().expect("reservation thread")))
             .sum();
         assert_eq!(reserved, 1);
+    }
+
+    #[test]
+    fn live_2xx_from_concurrent_agent_heals_speculative_open_breaker() {
+        let book = Arc::new(ProviderRuntimeBook::new());
+        let mut provider = provider();
+        provider.circuit_breaker_failure_threshold = 2;
+
+        let agent_b = book
+            .try_begin_attempt(&provider, 1_000)
+            .expect("agent B in-flight");
+        for t in [1_100_i64, 1_200] {
+            book.try_begin_attempt(&provider, t)
+                .expect("agent A attempt")
+                .failure(Some(502), "server_error", "transient", t);
+        }
+        assert_eq!(book.snapshot(&provider, 1_201).state, CircuitState::Open);
+
+        // Agent B finishes with HTTP 200 after the breaker opened (before HalfOpen).
+        agent_b.success(Some(200), Some(250), 1_250);
+        let healed = book.snapshot(&provider, 1_251);
+        assert_eq!(healed.state, CircuitState::Closed);
+        assert!(healed.available);
+        assert_eq!(healed.consecutive_failures, 0);
     }
 }

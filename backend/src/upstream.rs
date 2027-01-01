@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::future::Future;
 use std::io;
@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use http_body_util::Full;
@@ -25,6 +25,8 @@ use tower_service::Service;
 use url::Url;
 
 const MAX_CACHED_PROXY_CLIENTS: usize = 64;
+const MAX_WARM_AUTHORITIES: usize = 128;
+const POOLED_SEND_REPLAY_MAX_ELAPSED: Duration = Duration::from_millis(1_000);
 const MAX_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
 
 type DirectRawClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -39,6 +41,7 @@ pub struct UpstreamClient {
     pool_idle_timeout: Duration,
     pool_max_idle_per_host: usize,
     proxied: ProxiedClientCache,
+    warm_authorities: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,10 +186,70 @@ pub fn new_upstream_client(
         pool_idle_timeout,
         pool_max_idle_per_host,
         proxied: Arc::new(Mutex::new(HashMap::new())),
+        warm_authorities: Arc::new(Mutex::new(HashSet::new())),
     })
 }
 
+fn clone_full_bytes_request(
+    method: &hyper::Method,
+    uri: &Uri,
+    version: hyper::Version,
+    headers: &hyper::HeaderMap,
+    body: &Bytes,
+) -> Request<Full<Bytes>> {
+    let mut req = Request::new(Full::new(body.clone()));
+    *req.method_mut() = method.clone();
+    *req.uri_mut() = uri.clone();
+    *req.version_mut() = version;
+    *req.headers_mut() = headers.clone();
+    req
+}
+
+fn should_replay_pooled_send_error(
+    err: &hyper_util::client::legacy::Error,
+    authority_was_warm: bool,
+    elapsed: Duration,
+) -> bool {
+    if err.is_connect() {
+        return false;
+    }
+    if let Some(hyper_err) = err
+        .source()
+        .and_then(|source| source.downcast_ref::<hyper::Error>())
+        && (hyper_err.is_canceled() || hyper_err.is_closed())
+    {
+        return true;
+    }
+    authority_was_warm && err.connect_info().is_some() && elapsed < POOLED_SEND_REPLAY_MAX_ELAPSED
+}
+
 impl UpstreamClient {
+    fn pool_authority_key(uri: &Uri, proxy_url: Option<&str>) -> Option<String> {
+        let authority = uri.authority()?.as_str();
+        let scheme = uri.scheme_str().unwrap_or("http");
+        Some(match proxy_url {
+            Some(proxy) => format!("{proxy}|{scheme}://{authority}"),
+            None => format!("{scheme}://{authority}"),
+        })
+    }
+
+    fn is_warm_authority(&self, key: Option<&str>) -> bool {
+        key.is_some_and(|k| self.warm_authorities.lock().contains(k))
+    }
+
+    fn mark_warm_authority(&self, key: Option<String>) {
+        let Some(key) = key else {
+            return;
+        };
+        let mut guard = self.warm_authorities.lock();
+        if !guard.contains(&key) {
+            if guard.len() >= MAX_WARM_AUTHORITIES {
+                guard.clear();
+            }
+            guard.insert(key);
+        }
+    }
+
     pub async fn request(
         &self,
         req: Request<Full<Bytes>>,
@@ -199,30 +262,79 @@ impl UpstreamClient {
         mut req: Request<Full<Bytes>>,
         proxy_url: Option<&str>,
     ) -> Result<Response<Incoming>, String> {
-        let Some(proxy_url) = proxy_url
+        let normalized_proxy = proxy_url
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"))
-        else {
-            return self
-                .direct
-                .request(req)
-                .await
-                .map_err(|err| err.to_string());
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"));
+        let proxied_entry = match normalized_proxy {
+            Some(url) => Some(self.get_or_build_proxied_client(url)?),
+            None => None,
         };
-
-        let (client, basic_auth_header) = self.get_or_build_proxied_client(proxy_url)?;
-        let is_plain_http_target = req
-            .uri()
-            .scheme_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("http"));
-        if is_plain_http_target
-            && let Some(auth_val) = basic_auth_header
-            && !req.headers().contains_key(PROXY_AUTHORIZATION)
-        {
-            req.headers_mut().insert(PROXY_AUTHORIZATION, auth_val);
+        if let Some((_, ref basic_auth_header)) = proxied_entry {
+            let is_plain_http_target = req
+                .uri()
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("http"));
+            if is_plain_http_target
+                && let Some(auth_val) = basic_auth_header
+                && !req.headers().contains_key(PROXY_AUTHORIZATION)
+            {
+                req.headers_mut()
+                    .insert(PROXY_AUTHORIZATION, auth_val.clone());
+            }
         }
 
-        client.request(req).await.map_err(|err| err.to_string())
+        let authority_key = Self::pool_authority_key(req.uri(), normalized_proxy);
+        let authority_was_warm = self.is_warm_authority(authority_key.as_deref());
+        let method = req.method().clone();
+        let uri = req.uri().clone();
+        let version = req.version();
+        let headers = req.headers().clone();
+        let (parts, full_body) = req.into_parts();
+        let body_bytes = http_body_util::BodyExt::collect(full_body)
+            .await
+            .map(|collected| collected.to_bytes())
+            .unwrap_or_default();
+        let first_req = Request::from_parts(parts, Full::new(body_bytes.clone()));
+
+        let started = Instant::now();
+        let first_result = match proxied_entry.as_ref() {
+            Some((client, _)) => client.request(first_req).await,
+            None => self.direct.request(first_req).await,
+        };
+
+        match first_result {
+            Ok(resp) => {
+                self.mark_warm_authority(authority_key);
+                Ok(resp)
+            }
+            Err(err) => {
+                let elapsed = started.elapsed();
+                if let Some(info) = err.connect_info() {
+                    info.poison();
+                }
+                if should_replay_pooled_send_error(&err, authority_was_warm, elapsed) {
+                    let retry_req =
+                        clone_full_bytes_request(&method, &uri, version, &headers, &body_bytes);
+                    let retry_res = match proxied_entry.as_ref() {
+                        Some((client, _)) => client.request(retry_req).await,
+                        None => self.direct.request(retry_req).await,
+                    };
+                    return match retry_res {
+                        Ok(resp) => {
+                            self.mark_warm_authority(authority_key);
+                            Ok(resp)
+                        }
+                        Err(retry_err) => {
+                            if let Some(info) = retry_err.connect_info() {
+                                info.poison();
+                            }
+                            Err(retry_err.to_string())
+                        }
+                    };
+                }
+                Err(err.to_string())
+            }
+        }
     }
 
     fn get_or_build_proxied_client(
@@ -882,5 +994,68 @@ mod tests {
 
         target_task.await.unwrap();
         socks_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replays_stale_pooled_keep_alive_connection_once_on_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Connection 1: serve first POST with keep-alive, then drop as soon as bytes of 2nd POST arrive.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock1.read(&mut buf).await.unwrap();
+            let body1 = r#"{"turn":1}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body1}",
+                body1.len()
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+            // Wait for 2nd POST to write onto the pooled socket, then abruptly close without responding.
+            let _ = sock1.read(&mut buf).await;
+            drop(sock1);
+
+            // Connection 2: fresh connection opened by transparent replay.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let n = sock2.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            assert!(req_text.contains(r#"{"prompt":"hello"}"#));
+            let body2 = r#"{"turn":2}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let client =
+            new_upstream_client(Duration::from_secs(5), Duration::from_secs(30), 4).unwrap();
+        let url = format!("http://127.0.0.1:{port}/v1/responses");
+
+        let req1 = Request::builder()
+            .method("POST")
+            .uri(&url)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"prompt":"warmup"}"#)))
+            .unwrap();
+        let resp1 = client.request_with_proxy(req1, None).await.unwrap();
+        assert_eq!(resp1.status(), 200);
+        let _ = resp1.into_body().collect().await.unwrap();
+
+        // Give hyper a brief moment to return conn1 to the idle pool.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let req2 = Request::builder()
+            .method("POST")
+            .uri(&url)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"prompt":"hello"}"#)))
+            .unwrap();
+        let resp2 = client.request_with_proxy(req2, None).await.unwrap();
+        assert_eq!(resp2.status(), 200);
+        let bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes2[..], br#"{"turn":2}"#);
+
+        server.await.unwrap();
     }
 }
