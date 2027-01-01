@@ -8,29 +8,91 @@
 //! Keep this normalization at the final native Responses boundary. Chat-based
 //! Responses conversion already uses `call_id` when building Chat tool calls.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use hyper::HeaderMap;
 use hyper::header::{CONTENT_LENGTH, HeaderValue};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 const MAX_ITEM_ID_LEN: usize = 64;
 const CALL_ITEM_ID_PREFIXES: [&str; 3] = ["ctc_", "fc_", "tsc_"];
+
+fn normalize_raw_single_item(item_raw: &RawValue) -> Option<Box<RawValue>> {
+    #[derive(serde::Deserialize)]
+    struct ItemIdProbe {
+        #[serde(default, rename = "type")]
+        kind: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
+    }
+
+    let probe: ItemIdProbe = serde_json::from_str(item_raw.get()).ok()?;
+    let target_prefix = probe.kind.as_deref().and_then(item_id_prefix)?;
+    let id = probe.id.as_deref()?;
+    let normalized = normalize_item_id(id, target_prefix);
+    if normalized == id {
+        return None;
+    }
+    let borrowed: BTreeMap<String, &RawValue> = serde_json::from_str(item_raw.get()).ok()?;
+    let mut item_map: BTreeMap<String, Cow<'_, RawValue>> = borrowed
+        .into_iter()
+        .map(|(k, v)| (k, Cow::Borrowed(v)))
+        .collect();
+    let new_id_raw = serde_json::value::to_raw_value(&normalized).ok()?;
+    item_map.insert("id".to_owned(), Cow::Owned(new_id_raw));
+    serde_json::value::to_raw_value(&item_map).ok()
+}
+
+pub fn normalize_raw_input_field(input_raw: &RawValue) -> Option<Box<RawValue>> {
+    let trimmed = input_raw.get().trim_start();
+    if trimmed.starts_with('[') {
+        let items: Vec<&RawValue> = serde_json::from_str(input_raw.get()).ok()?;
+        let mut changed = false;
+        let mut out_items: Vec<Cow<'_, RawValue>> = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(updated) = normalize_raw_single_item(item) {
+                changed = true;
+                out_items.push(Cow::Owned(updated));
+            } else {
+                out_items.push(Cow::Borrowed(item));
+            }
+        }
+        if !changed {
+            return None;
+        }
+        serde_json::value::to_raw_value(&out_items).ok()
+    } else if trimmed.starts_with('{') {
+        normalize_raw_single_item(input_raw)
+    } else {
+        None
+    }
+}
 
 /// Normalize a JSON Responses request body and update `Content-Length` when the
 /// body changes. Invalid JSON or a payload without `input` items is returned
 /// unchanged.
 pub fn normalize_http_body(headers: &mut HeaderMap, body: &Bytes) -> Bytes {
-    let mut value: Value = match serde_json::from_slice(body) {
-        Ok(value) => value,
-        Err(_) => return body.slice(..),
+    let Ok(borrowed) = serde_json::from_slice::<BTreeMap<String, &RawValue>>(body) else {
+        return body.slice(..);
     };
-    if normalize_request_value(&mut value) == 0 {
+    let Some(&input_raw) = borrowed.get("input") else {
+        return body.slice(..);
+    };
+    let Some(updated_input) = normalize_raw_input_field(input_raw) else {
+        return body.slice(..);
+    };
+    let mut root: BTreeMap<String, Cow<'_, RawValue>> = borrowed
+        .into_iter()
+        .map(|(k, v)| (k, Cow::Borrowed(v)))
+        .collect();
+    root.insert("input".to_owned(), Cow::Owned(updated_input));
+    let mut encoded = Vec::with_capacity(body.len() + 64);
+    if serde_json::to_writer(&mut encoded, &root).is_err() {
         return body.slice(..);
     }
-    let encoded = match serde_json::to_vec(&value) {
-        Ok(encoded) => encoded,
-        Err(_) => return body.slice(..),
-    };
     if let Ok(length) = HeaderValue::from_str(&encoded.len().to_string()) {
         headers.insert(CONTENT_LENGTH, length);
     }

@@ -1,8 +1,12 @@
 //! Enforce the Responses Lite wire contract after provider overrides.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use hyper::HeaderMap;
 use hyper::header::{CONTENT_LENGTH, HeaderValue};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 pub const HEADER: &str = "x-openai-internal-codex-responses-lite";
@@ -24,15 +28,21 @@ pub fn normalize_http_body(headers: &mut HeaderMap, body: &Bytes) -> Result<Byte
     if !enabled(headers) {
         return Ok(body.slice(..));
     }
-    let mut root: Map<String, Value> = serde_json::from_slice(body)
+    let borrowed: BTreeMap<String, &RawValue> = serde_json::from_slice(body)
         .map_err(|error| format!("invalid Responses Lite request: {error}"))?;
-    normalize_object(&mut root);
-    let body = serde_json::to_vec(&root).map_err(|error| error.to_string())?;
+    let mut root: BTreeMap<String, Cow<'_, RawValue>> = borrowed
+        .into_iter()
+        .map(|(k, v)| (k, Cow::Borrowed(v)))
+        .collect();
+    let false_raw = RawValue::from_string("false".to_owned()).map_err(|error| error.to_string())?;
+    root.insert("parallel_tool_calls".to_owned(), Cow::Owned(false_raw));
+    let mut encoded = Vec::with_capacity(body.len() + 32);
+    serde_json::to_writer(&mut encoded, &root).map_err(|error| error.to_string())?;
     headers.insert(
         CONTENT_LENGTH,
-        HeaderValue::from_str(&body.len().to_string()).map_err(|error| error.to_string())?,
+        HeaderValue::from_str(&encoded.len().to_string()).map_err(|error| error.to_string())?,
     );
-    Ok(Bytes::from(body))
+    Ok(Bytes::from(encoded))
 }
 
 #[cfg(test)]

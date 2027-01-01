@@ -841,14 +841,12 @@ async fn proxy_request(
             }
         };
 
-    request_efforts.lock().0 = serde_json::from_slice::<Value>(&body_bytes)
-        .ok()
-        .as_ref()
-        .and_then(crate::response_events::reasoning_effort);
-    request_tiers.lock().0 = serde_json::from_slice::<Value>(&body_bytes)
-        .ok()
-        .as_ref()
-        .and_then(crate::response_events::service_tier);
+    {
+        let (req_effort, req_tier) =
+            crate::response_events::extract_request_telemetry_fields(&body_bytes);
+        request_efforts.lock().0 = req_effort;
+        request_tiers.lock().0 = req_tier;
+    }
     let info = parse_request_info(&body_bytes);
     let Some(model_name) = path_model.or_else(|| info.model.clone()) else {
         submit_err(
@@ -1340,28 +1338,27 @@ async fn proxy_request(
             }
         };
 
-        if is_codex_oauth
-            && let Ok(mut value) = serde_json::from_slice::<Value>(&out_body)
-            && value.get("service_tier").and_then(Value::as_str) == Some("fast")
-        {
-            value["service_tier"] = Value::String("priority".into());
-            if let Ok(encoded) = serde_json::to_vec(&value) {
-                out_body = Bytes::from(encoded);
-            }
-        }
         if !resolved.protocol.is_responses_via_chat() {
             out_body = encrypted_recovery.filter_known(&state.encrypted_content, out_body);
             routing_trace.lock().encrypted_content_recovery = encrypted_recovery.trace.clone();
         }
-        let upstream_reasoning_effort = serde_json::from_slice::<Value>(&out_body)
-            .ok()
-            .as_ref()
-            .and_then(crate::response_events::reasoning_effort);
+        let (upstream_reasoning_effort, mut upstream_service_tier) =
+            crate::response_events::extract_request_telemetry_fields(&out_body);
+        if is_codex_oauth && upstream_service_tier.as_deref() == Some("fast") {
+            if let Some(rewritten) =
+                rewrite_root_string_field(&out_body, b"service_tier", "priority")
+            {
+                out_body = rewritten;
+                upstream_service_tier = Some("priority".to_string());
+            } else if let Ok(mut value) = serde_json::from_slice::<Value>(&out_body) {
+                value["service_tier"] = Value::String("priority".into());
+                if let Ok(encoded) = serde_json::to_vec(&value) {
+                    out_body = Bytes::from(encoded);
+                    upstream_service_tier = Some("priority".to_string());
+                }
+            }
+        }
         request_efforts.lock().1 = upstream_reasoning_effort.clone();
-        let upstream_service_tier = serde_json::from_slice::<Value>(&out_body)
-            .ok()
-            .as_ref()
-            .and_then(crate::response_events::service_tier);
         {
             let mut tiers = request_tiers.lock();
             tiers.1 = upstream_service_tier.clone();
@@ -2087,10 +2084,7 @@ async fn proxy_request(
             terminal_observed: false,
             requested_reasoning_effort: request_efforts.lock().0.clone(),
             upstream_reasoning_effort,
-            requested_service_tier: serde_json::from_slice::<Value>(&body_bytes)
-                .ok()
-                .as_ref()
-                .and_then(crate::response_events::service_tier),
+            requested_service_tier: request_tiers.lock().0.clone(),
             upstream_service_tier,
             service_tier: None,
             conversion_mode: resolved.protocol.conversion_name(),
@@ -2734,15 +2728,30 @@ fn should_inject_include_usage(
 }
 
 fn rewrite_model_name(body: &[u8], new_model: &str) -> Result<Bytes, String> {
-    let mut value: Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid json: {e}"))?;
-    let Some(root) = value.as_object_mut() else {
-        return Err("invalid json object".to_string());
-    };
-    root.insert("model".to_string(), Value::String(new_model.to_string()));
-    serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|e| format!("json encode failed: {e}"))
+    if let Some(rewritten) = rewrite_root_string_field(body, b"model", new_model) {
+        return Ok(rewritten);
+    }
+    let borrowed: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        serde_json::from_slice(body).map_err(|e| {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+                "invalid json object".to_string()
+            } else {
+                format!("invalid json: {e}")
+            }
+        })?;
+    let mut root: std::collections::BTreeMap<
+        String,
+        std::borrow::Cow<'_, serde_json::value::RawValue>,
+    > = borrowed
+        .into_iter()
+        .map(|(k, v)| (k, std::borrow::Cow::Borrowed(v)))
+        .collect();
+    let model_raw = serde_json::value::to_raw_value(new_model)
+        .map_err(|e| format!("json encode failed: {e}"))?;
+    root.insert("model".to_string(), std::borrow::Cow::Owned(model_raw));
+    let mut out = Vec::with_capacity(body.len() + new_model.len() + 16);
+    serde_json::to_writer(&mut out, &root).map_err(|e| format!("json encode failed: {e}"))?;
+    Ok(Bytes::from(out))
 }
 
 #[derive(Debug)]
@@ -6232,6 +6241,11 @@ impl ProxyTapBody {
                 },
             )
             .await;
+            drop(sse);
+            drop(capture);
+            drop(inner);
+            drop(cfg);
+            util::maybe_trim_allocator_memory(5_000);
         });
         Self { receiver }
     }

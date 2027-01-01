@@ -116,7 +116,7 @@ pub enum RequestOverrideScope {
 }
 
 impl RequestOverrideScope {
-    fn matches(self, target: RequestOverrideTarget) -> bool {
+    pub(crate) fn matches(self, target: RequestOverrideTarget) -> bool {
         match self {
             Self::All => true,
             Self::ChatCompletions => target == RequestOverrideTarget::ChatCompletions,

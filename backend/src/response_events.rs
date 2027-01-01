@@ -6,6 +6,48 @@ use serde_json::Value;
 pub(crate) const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Extract `(reasoning_effort, service_tier)` from a JSON request payload without
+/// materializing huge `input` / `messages` / `contents` / `tools` arrays into a `Value` DOM.
+pub(crate) fn extract_request_telemetry_fields(body: &[u8]) -> (Option<String>, Option<String>) {
+    struct TelemetryRootVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TelemetryRootVisitor {
+        type Value = serde_json::Map<String, Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("JSON request object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut selected = serde_json::Map::new();
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "reasoning" | "reasoning_effort" | "output_config" | "thinking"
+                    | "generationConfig" | "generation_config" | "response" | "service_tier"
+                    | "message" | "usage" => {
+                        let val = map.next_value::<Value>()?;
+                        selected.insert(key.into_owned(), val);
+                    }
+                    _ => {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(selected)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let Ok(selected) = serde::Deserializer::deserialize_map(&mut de, TelemetryRootVisitor) else {
+        return (None, None);
+    };
+    let root = Value::Object(selected);
+    (reasoning_effort(&root), service_tier(&root))
+}
+
 /// Explicit request setting only; an omitted effort does not imply a model default.
 pub(crate) fn reasoning_effort(value: &Value) -> Option<String> {
     value

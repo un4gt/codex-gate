@@ -43,11 +43,17 @@ pub struct ConvertedRequest {
 }
 
 pub fn has_previous_response_id(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
+    #[derive(serde::Deserialize)]
+    struct PreviousResponseProbe {
+        #[serde(default)]
+        previous_response_id: Option<String>,
+    }
+
+    serde_json::from_slice::<PreviousResponseProbe>(body)
         .ok()
         .and_then(|root| {
-            root.get("previous_response_id")
-                .and_then(Value::as_str)
+            root.previous_response_id
+                .as_deref()
                 .map(str::trim)
                 .map(|value| !value.is_empty())
         })

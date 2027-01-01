@@ -398,25 +398,41 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
 
         match message {
             Message::Text(text) => {
+                #[derive(serde::Deserialize)]
+                struct WsEventEnvelope {
+                    #[serde(default, rename = "type")]
+                    event_type: Option<String>,
+                    #[serde(default)]
+                    model: Option<String>,
+                }
+
                 let text = text.to_string();
-                let value = match serde_json::from_str::<Value>(&text) {
-                    Ok(value) => value,
+                let envelope = match serde_json::from_str::<WsEventEnvelope>(&text) {
+                    Ok(env) => Some(env),
                     Err(err) => {
-                        let _ = send_ws_error(
-                            &mut downstream,
-                            StatusCode::BAD_REQUEST,
-                            "invalid_json",
-                            &format!("invalid websocket JSON: {err}"),
-                        )
-                        .await;
-                        continue;
+                        // Distinguish non-object valid JSON (e.g. `[]` or `123`) from syntax errors:
+                        if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() {
+                            None
+                        } else {
+                            let _ = send_ws_error(
+                                &mut downstream,
+                                StatusCode::BAD_REQUEST,
+                                "invalid_json",
+                                &format!("invalid websocket JSON: {err}"),
+                            )
+                            .await;
+                            continue;
+                        }
                     }
                 };
 
                 let mut ctx = ctx.clone();
-                ctx.requested_reasoning_effort = crate::response_events::reasoning_effort(&value);
-                ctx.requested_service_tier = crate::response_events::service_tier(&value);
-                let Some(event_type) = value.get("type").and_then(Value::as_str) else {
+                let (req_effort, req_tier) =
+                    crate::response_events::extract_request_telemetry_fields(text.as_bytes());
+                ctx.requested_reasoning_effort = req_effort;
+                ctx.requested_service_tier = req_tier;
+                let Some(event_type) = envelope.as_ref().and_then(|env| env.event_type.as_deref())
+                else {
                     let _ = send_ws_error(
                         &mut downstream,
                         StatusCode::BAD_REQUEST,
@@ -431,9 +447,7 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
                     if let Some(active) = active.as_mut() {
                         match &mut active.transport {
                             ActiveTransport::NativeWs(ws) => {
-                                if let Ok(serialized) = serde_json::to_string(&value)
-                                    && ws.send(Message::Text(serialized.into())).await.is_err()
-                                {
+                                if ws.send(Message::Text(text.into())).await.is_err() {
                                     close_status = StatusCode::BAD_GATEWAY;
                                     close_error_type =
                                         Some("upstream_websocket_write_error".to_string());
@@ -548,10 +562,7 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
                         ctx.state.config.upstream_request_timeout,
                     ),
                 ));
-                let Some(requested_model) = value
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
+                let Some(requested_model) = envelope.as_ref().and_then(|env| env.model.clone())
                 else {
                     record_ws_setup_failed_turn(
                         &ctx,
@@ -631,14 +642,10 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
                     break;
                 }
 
-                let original_value = value;
+                let original_text = text;
                 let mut turn_complete = false;
                 let mut turn_ctx = ctx.clone();
-                turn_ctx.requested_reasoning_effort =
-                    crate::response_events::reasoning_effort(&original_value);
                 turn_ctx.upstream_reasoning_effort = None;
-                turn_ctx.requested_service_tier =
-                    crate::response_events::service_tier(&original_value);
                 turn_ctx.pending_turn_log = Default::default();
                 while active.is_some() {
                     if let Some(selected) = active.as_mut()
@@ -665,82 +672,129 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
                     let Some(selected) = active.as_ref() else {
                         break;
                     };
-                    let mut routed_value = original_value.clone();
-                    normalize_response_create(&mut routed_value, &selected.resolved.upstream_model);
-                    if selected.resolved.provider.provider_type == crate::codex_oauth::PROVIDER_TYPE
-                    {
-                        crate::codex_oauth::normalize_response_create_value(
-                            &mut routed_value,
-                            &selected.resolved.upstream_model,
-                        );
-                    }
-                    if let Err(error) = selected
+                    let is_codex_oauth = selected.resolved.provider.provider_type
+                        == crate::codex_oauth::PROVIDER_TYPE;
+                    let has_body_overrides = selected
                         .resolved
                         .provider
                         .request_overrides
-                        .apply_body_value(
-                            &mut routed_value,
-                            ApiFormat::Responses,
-                            &ctx.request_override_context,
-                        )
-                    {
-                        let message =
-                            format!("failed to apply provider request body overrides: {error}");
-                        turn_ctx.pending_turn_log.lock().take();
-                        record_ws_setup_failed_turn(
-                            &ctx,
-                            Some(&requested_model),
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "request_override_failed",
-                            &message,
-                            turn_start,
-                        );
-                        let _ = send_ws_error(
-                            &mut downstream,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "request_override_failed",
-                            &message,
-                        )
-                        .await;
-                        break;
-                    }
-                    if selected.resolved.provider.provider_type == crate::codex_oauth::PROVIDER_TYPE
-                        && routed_value.get("service_tier").and_then(Value::as_str) == Some("fast")
-                    {
-                        routed_value["service_tier"] = Value::String("priority".into());
-                    }
-                    if selected.responses_lite
-                        && let Some(root) = routed_value.as_object_mut()
-                    {
-                        crate::responses_lite::normalize_object(root);
-                    }
-                    crate::responses_ids::normalize_request_value(&mut routed_value);
-                    if let Some(installation_id) = selected.codex_installation_id.as_deref() {
-                        crate::codex_oauth::scope_response_create_installation_value(
-                            &mut routed_value,
-                            installation_id,
-                        );
-                    }
-                    let payload = match serde_json::to_string(&routed_value) {
-                        Ok(payload) => payload,
-                        Err(err) => {
-                            let message = format!("failed to encode websocket payload: {err}");
+                        .body
+                        .iter()
+                        .any(|rule| {
+                            rule.scope
+                                .matches(crate::request_overrides::RequestOverrideTarget::Responses)
+                        });
+
+                    let payload_result = if !has_body_overrides {
+                        match crate::codex_oauth::normalize_ws_response_create_raw(
+                            &original_text,
+                            &selected.resolved.upstream_model,
+                            is_codex_oauth,
+                            selected.responses_lite,
+                            selected.codex_installation_id.as_deref(),
+                        ) {
+                            Ok(payload) => {
+                                let (up_effort, up_tier) =
+                                    crate::response_events::extract_request_telemetry_fields(
+                                        payload.as_bytes(),
+                                    );
+                                Ok((payload, up_effort, up_tier))
+                            }
+                            Err(err) => Err((
+                                StatusCode::BAD_REQUEST,
+                                "invalid_payload",
+                                format!("failed to encode websocket payload: {err}"),
+                            )),
+                        }
+                    } else {
+                        match serde_json::from_str::<Value>(&original_text) {
+                            Ok(mut routed_value) => {
+                                normalize_response_create(
+                                    &mut routed_value,
+                                    &selected.resolved.upstream_model,
+                                );
+                                if is_codex_oauth {
+                                    crate::codex_oauth::normalize_response_create_value(
+                                        &mut routed_value,
+                                        &selected.resolved.upstream_model,
+                                    );
+                                }
+                                if let Err(error) = selected
+                                    .resolved
+                                    .provider
+                                    .request_overrides
+                                    .apply_body_value(
+                                        &mut routed_value,
+                                        ApiFormat::Responses,
+                                        &ctx.request_override_context,
+                                    )
+                                {
+                                    Err((
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "request_override_failed",
+                                        format!(
+                                            "failed to apply provider request body overrides: {error}"
+                                        ),
+                                    ))
+                                } else {
+                                    if is_codex_oauth
+                                        && routed_value.get("service_tier").and_then(Value::as_str)
+                                            == Some("fast")
+                                    {
+                                        routed_value["service_tier"] =
+                                            Value::String("priority".into());
+                                    }
+                                    if selected.responses_lite
+                                        && let Some(root) = routed_value.as_object_mut()
+                                    {
+                                        crate::responses_lite::normalize_object(root);
+                                    }
+                                    crate::responses_ids::normalize_request_value(
+                                        &mut routed_value,
+                                    );
+                                    if let Some(installation_id) =
+                                        selected.codex_installation_id.as_deref()
+                                    {
+                                        crate::codex_oauth::scope_response_create_installation_value(
+                                            &mut routed_value,
+                                            installation_id,
+                                        );
+                                    }
+                                    let up_effort =
+                                        crate::response_events::reasoning_effort(&routed_value);
+                                    let up_tier =
+                                        crate::response_events::service_tier(&routed_value);
+                                    match serde_json::to_string(&routed_value) {
+                                        Ok(payload) => Ok((payload, up_effort, up_tier)),
+                                        Err(err) => Err((
+                                            StatusCode::BAD_REQUEST,
+                                            "invalid_payload",
+                                            format!("failed to encode websocket payload: {err}"),
+                                        )),
+                                    }
+                                }
+                            }
+                            Err(err) => Err((
+                                StatusCode::BAD_REQUEST,
+                                "invalid_payload",
+                                format!("failed to encode websocket payload: {err}"),
+                            )),
+                        }
+                    };
+
+                    let (payload, up_effort, up_tier) = match payload_result {
+                        Ok(triple) => triple,
+                        Err((code, err_type, message)) => {
                             turn_ctx.pending_turn_log.lock().take();
                             record_ws_setup_failed_turn(
                                 &ctx,
                                 Some(&requested_model),
-                                StatusCode::BAD_REQUEST,
-                                "invalid_payload",
+                                code,
+                                err_type,
                                 &message,
                                 turn_start,
                             );
-                            let _ = send_ws_error(
-                                &mut downstream,
-                                StatusCode::BAD_REQUEST,
-                                "invalid_payload",
-                                &message,
-                            )
-                            .await;
+                            let _ = send_ws_error(&mut downstream, code, err_type, &message).await;
                             break;
                         }
                     };
@@ -748,10 +802,8 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
                     let Some(active_upstream) = active.as_mut() else {
                         break;
                     };
-                    turn_ctx.upstream_reasoning_effort =
-                        crate::response_events::reasoning_effort(&routed_value);
-                    turn_ctx.upstream_service_tier =
-                        crate::response_events::service_tier(&routed_value);
+                    turn_ctx.upstream_reasoning_effort = up_effort;
+                    turn_ctx.upstream_service_tier = up_tier;
                     turn_ctx.observation = Default::default();
                     let result = forward_response_create(
                         &turn_ctx,
@@ -848,6 +900,8 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
                         let _ = permit.send(pending.event);
                     }
                 }
+                drop(original_text);
+                util::maybe_trim_allocator_memory(5_000);
                 if !turn_complete {
                     close_status = StatusCode::BAD_GATEWAY;
                     close_error_type = Some("websocket_turn_failed".to_string());

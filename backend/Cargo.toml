@@ -42,7 +42,7 @@ pin-project-lite = { version = "0.2", default-features = false }
 rust_decimal = { version = "1", default-features = false, features = ["serde-with-str", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { version = "1", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "postgres"] }
 tokio = { version = "1", default-features = false, features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }

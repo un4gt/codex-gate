@@ -414,10 +414,26 @@ pub fn extract_affinity_identity(
         }
     }
 
-    let root = serde_json::from_slice::<Value>(body).ok()?;
+    #[derive(serde::Deserialize)]
+    struct AffinityMetadataProbe {
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        user_id: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AffinityBodyProbe {
+        #[serde(default)]
+        prompt_cache_key: Option<String>,
+        #[serde(default)]
+        metadata: Option<AffinityMetadataProbe>,
+    }
+
+    let root = serde_json::from_slice::<AffinityBodyProbe>(body).ok()?;
     if let Some(value) = root
-        .get("prompt_cache_key")
-        .and_then(Value::as_str)
+        .prompt_cache_key
+        .as_deref()
         .and_then(normalize_session_id)
     {
         return Some(build_identity(
@@ -426,10 +442,10 @@ pub fn extract_affinity_identity(
             AffinitySource::PromptCacheKey,
         ));
     }
-    let metadata = root.get("metadata")?.as_object()?;
+    let metadata = root.metadata?;
     if let Some(value) = metadata
-        .get("session_id")
-        .and_then(Value::as_str)
+        .session_id
+        .as_deref()
         .and_then(normalize_session_id)
     {
         return Some(build_identity(
@@ -438,7 +454,7 @@ pub fn extract_affinity_identity(
             AffinitySource::MetadataSessionId,
         ));
     }
-    let user_id = metadata.get("user_id")?.as_str()?;
+    let user_id = metadata.user_id.as_deref()?;
     let structured = serde_json::from_str::<Value>(user_id)
         .ok()
         .and_then(|value| {

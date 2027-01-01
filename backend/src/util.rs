@@ -1,7 +1,10 @@
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use time::format_description;
 use time::{Duration, OffsetDateTime};
+
+static LAST_ALLOCATOR_TRIM_MS: AtomicI64 = AtomicI64::new(0);
 
 pub fn now_ms() -> i64 {
     let dur = SystemTime::now()
@@ -42,6 +45,7 @@ pub fn new_ulid() -> String {
 /// Advise the system allocator to release unused free pages back to the OS
 /// after bursty background tasks (catalog sync, receipt PNG rasterization, migrations).
 pub fn trim_allocator_memory() {
+    LAST_ALLOCATOR_TRIM_MS.store(now_ms(), Ordering::Relaxed);
     #[cfg(all(
         target_os = "linux",
         target_env = "gnu",
@@ -55,5 +59,21 @@ pub fn trim_allocator_memory() {
         unsafe {
             let _ = malloc_trim(0);
         }
+    }
+}
+
+/// Rate-limited allocator trim for request/stream completion paths so high-QPS traffic
+/// pays only an atomic load while large-context turns still return free pages promptly.
+pub fn maybe_trim_allocator_memory(min_interval_ms: i64) {
+    let now = now_ms();
+    let prev = LAST_ALLOCATOR_TRIM_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < min_interval_ms.max(0) {
+        return;
+    }
+    if LAST_ALLOCATOR_TRIM_MS
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        trim_allocator_memory();
     }
 }

@@ -3224,19 +3224,360 @@ fn official_codex_identity(user_agent: &str) -> Option<(&'static str, String)> {
     None
 }
 
+fn normalize_raw_responses_input<'a>(
+    input_raw: &'a serde_json::value::RawValue,
+    normalize_ids: bool,
+) -> Result<std::borrow::Cow<'a, serde_json::value::RawValue>, String> {
+    use serde_json::value::{RawValue, to_raw_value};
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+
+    let trimmed = input_raw.get().trim_start();
+    if trimmed.starts_with('"') {
+        let input: String = serde_json::from_str(input_raw.get()).map_err(|e| e.to_string())?;
+        let wrapped = serde_json::json!([{
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": input }]
+        }]);
+        return to_raw_value(&wrapped)
+            .map(Cow::Owned)
+            .map_err(|e| e.to_string());
+    }
+    if !trimmed.starts_with('[') {
+        if normalize_ids
+            && let Some(updated) = crate::responses_ids::normalize_raw_input_field(input_raw)
+        {
+            return Ok(Cow::Owned(updated));
+        }
+        return Ok(Cow::Borrowed(input_raw));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RoleProbe {
+        #[serde(default)]
+        role: Option<String>,
+    }
+
+    let items: Vec<&RawValue> = serde_json::from_str(input_raw.get()).map_err(|e| e.to_string())?;
+    let mut any_changed = false;
+    let mut out_items: Vec<Cow<'a, RawValue>> = Vec::with_capacity(items.len());
+    for item in items {
+        let mut current: Cow<'a, RawValue> = Cow::Borrowed(item);
+        if item.get().trim_start().starts_with('{')
+            && serde_json::from_str::<RoleProbe>(current.get())
+                .ok()
+                .and_then(|p| p.role)
+                .as_deref()
+                == Some("system")
+            && let Ok(borrowed_item) =
+                serde_json::from_str::<BTreeMap<String, &RawValue>>(current.get())
+        {
+            let mut item_map: BTreeMap<String, Cow<'_, RawValue>> = borrowed_item
+                .into_iter()
+                .map(|(k, v)| (k, Cow::Borrowed(v)))
+                .collect();
+            let dev_raw =
+                RawValue::from_string("\"developer\"".to_owned()).map_err(|e| e.to_string())?;
+            item_map.insert("role".to_owned(), Cow::Owned(dev_raw));
+            current = Cow::Owned(to_raw_value(&item_map).map_err(|e| e.to_string())?);
+            any_changed = true;
+        }
+        if normalize_ids
+            && let Some(id_updated) = crate::responses_ids::normalize_raw_input_field(&current)
+        {
+            current = Cow::Owned(id_updated);
+            any_changed = true;
+        }
+        out_items.push(current);
+    }
+
+    if !any_changed {
+        Ok(Cow::Borrowed(input_raw))
+    } else {
+        to_raw_value(&out_items)
+            .map(Cow::Owned)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn apply_raw_installation_scope(
+    root: &mut std::collections::BTreeMap<
+        String,
+        std::borrow::Cow<'_, serde_json::value::RawValue>,
+    >,
+    installation_id: &str,
+) -> Result<(), String> {
+    if installation_id.trim().is_empty() {
+        return Ok(());
+    }
+    let mut meta_val = match root.get("client_metadata") {
+        Some(existing) => {
+            serde_json::from_str::<Value>(existing.get()).map_err(|e| e.to_string())?
+        }
+        None => Value::Object(Map::new()),
+    };
+    let Some(metadata) = meta_val.as_object_mut() else {
+        return Ok(());
+    };
+    metadata.insert(
+        "x-codex-installation-id".to_string(),
+        Value::String(installation_id.to_string()),
+    );
+    for key in ["installation_id", "installationId"] {
+        if metadata.contains_key(key) {
+            metadata.insert(key.to_string(), Value::String(installation_id.to_string()));
+        }
+    }
+    let encoded = serde_json::value::to_raw_value(&meta_val).map_err(|e| e.to_string())?;
+    root.insert(
+        "client_metadata".to_string(),
+        std::borrow::Cow::Owned(encoded),
+    );
+    Ok(())
+}
+
+fn normalize_responses_raw_map<'a>(
+    borrowed: std::collections::BTreeMap<String, &'a serde_json::value::RawValue>,
+    upstream_model: &str,
+    normalize_ids: bool,
+    force_lite_parallel_false: bool,
+    installation_id: Option<&str>,
+) -> Result<
+    (
+        std::collections::BTreeMap<String, std::borrow::Cow<'a, serde_json::value::RawValue>>,
+        bool,
+    ),
+    String,
+> {
+    use serde_json::value::{RawValue, to_raw_value};
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+
+    let downstream_stream = borrowed
+        .get("stream")
+        .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
+        .unwrap_or(false);
+
+    let mut root: BTreeMap<String, Cow<'a, RawValue>> = BTreeMap::new();
+    for (k, v) in borrowed {
+        if matches!(
+            k.as_str(),
+            "max_output_tokens"
+                | "max_completion_tokens"
+                | "temperature"
+                | "top_p"
+                | "truncation"
+                | "user"
+                | "context_management"
+                | "background"
+        ) {
+            continue;
+        }
+        root.insert(k, Cow::Borrowed(v));
+    }
+
+    root.insert(
+        "model".to_string(),
+        Cow::Owned(to_raw_value(upstream_model).map_err(|e| e.to_string())?),
+    );
+    if let Some(existing_input) = root.remove("input") {
+        let normalized_input = match existing_input {
+            Cow::Borrowed(raw) => normalize_raw_responses_input(raw, normalize_ids)?,
+            Cow::Owned(boxed) => {
+                Cow::Owned(normalize_raw_responses_input(&boxed, normalize_ids)?.into_owned())
+            }
+        };
+        root.insert("input".to_string(), normalized_input);
+    }
+
+    root.insert(
+        "stream".to_string(),
+        Cow::Owned(RawValue::from_string("true".to_owned()).map_err(|e| e.to_string())?),
+    );
+    root.insert(
+        "store".to_string(),
+        Cow::Owned(RawValue::from_string("false".to_owned()).map_err(|e| e.to_string())?),
+    );
+    root.insert(
+        "include".to_string(),
+        Cow::Owned(
+            RawValue::from_string("[\"reasoning.encrypted_content\"]".to_owned())
+                .map_err(|e| e.to_string())?,
+        ),
+    );
+
+    let mut has_tools = false;
+    if let Some(tools_raw) = root.get("tools")
+        && let Ok(mut tools_val) = serde_json::from_str::<Value>(tools_raw.get())
+    {
+        has_tools = tools_val.as_array().is_some_and(|arr| !arr.is_empty());
+        normalize_tool_aliases(Some(&mut tools_val));
+        root.insert(
+            "tools".to_string(),
+            Cow::Owned(to_raw_value(&tools_val).map_err(|e| e.to_string())?),
+        );
+    }
+    if let Some(tc_raw) = root.get("tool_choice")
+        && let Ok(mut tc_val) = serde_json::from_str::<Value>(tc_raw.get())
+    {
+        if let Some(object) = tc_val.as_object_mut() {
+            normalize_tool_type(object.get_mut("type"));
+            normalize_tool_aliases(object.get_mut("tools"));
+        }
+        root.insert(
+            "tool_choice".to_string(),
+            Cow::Owned(to_raw_value(&tc_val).map_err(|e| e.to_string())?),
+        );
+    }
+
+    if force_lite_parallel_false {
+        root.insert(
+            "parallel_tool_calls".to_string(),
+            Cow::Owned(RawValue::from_string("false".to_owned()).map_err(|e| e.to_string())?),
+        );
+    } else if has_tools {
+        if !root.contains_key("parallel_tool_calls") {
+            root.insert(
+                "parallel_tool_calls".to_string(),
+                Cow::Owned(RawValue::from_string("true".to_owned()).map_err(|e| e.to_string())?),
+            );
+        }
+    } else {
+        root.remove("parallel_tool_calls");
+    }
+
+    let instr_state = root.get("instructions").map(|raw| {
+        let trimmed = raw.get().trim();
+        if trimmed == "null" {
+            Some(true)
+        } else if trimmed == "\"\"" {
+            Some(false)
+        } else if trimmed.len() <= 16 {
+            match serde_json::from_str::<Option<String>>(trimmed) {
+                Ok(None) => Some(true),
+                Ok(Some(s)) if s.is_empty() => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    if matches!(upstream_model, "gpt-6.2-sol" | "gpt-6.2-astra") {
+        if matches!(instr_state, Some(Some(_))) {
+            root.remove("instructions");
+        }
+    } else if matches!(instr_state, None | Some(Some(true))) {
+        root.insert(
+            "instructions".to_string(),
+            Cow::Owned(RawValue::from_string("\"\"".to_owned()).map_err(|e| e.to_string())?),
+        );
+    }
+
+    if let Some(st_raw) = root.get("service_tier") {
+        let tier = serde_json::from_str::<Option<String>>(st_raw.get())
+            .ok()
+            .flatten();
+        match tier.as_deref() {
+            Some("fast" | "priority") => {
+                root.insert(
+                    "service_tier".to_string(),
+                    Cow::Owned(
+                        RawValue::from_string("\"priority\"".to_owned())
+                            .map_err(|e| e.to_string())?,
+                    ),
+                );
+            }
+            _ => {
+                root.remove("service_tier");
+            }
+        }
+    }
+
+    if let Some(inst_id) = installation_id {
+        apply_raw_installation_scope(&mut root, inst_id)?;
+    }
+
+    Ok((root, downstream_stream))
+}
+
 pub fn normalize_responses_request(
     body: &[u8],
     upstream_model: &str,
 ) -> Result<(Bytes, bool), String> {
-    let mut value: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
-    let Some(root) = value.as_object_mut() else {
-        return Err("request body must be a JSON object".to_string());
+    let borrowed: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        serde_json::from_slice(body).map_err(|error| {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+                "request body must be a JSON object".to_string()
+            } else {
+                error.to_string()
+            }
+        })?;
+    let (root, downstream_stream) =
+        normalize_responses_raw_map(borrowed, upstream_model, false, false, None)?;
+    let mut out = Vec::with_capacity(body.len() + 256);
+    serde_json::to_writer(&mut out, &root).map_err(|error| error.to_string())?;
+    Ok((Bytes::from(out), downstream_stream))
+}
+
+pub fn normalize_ws_response_create_raw(
+    body: &str,
+    upstream_model: &str,
+    is_codex_oauth: bool,
+    responses_lite: bool,
+    installation_id: Option<&str>,
+) -> Result<String, String> {
+    use serde_json::value::{RawValue, to_raw_value};
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+
+    let borrowed: BTreeMap<String, &RawValue> =
+        serde_json::from_str(body).map_err(|error| error.to_string())?;
+    let root = if is_codex_oauth {
+        let (root, _) = normalize_responses_raw_map(
+            borrowed,
+            upstream_model,
+            true,
+            responses_lite,
+            installation_id,
+        )?;
+        root
+    } else {
+        let mut root: BTreeMap<String, Cow<'_, RawValue>> = BTreeMap::new();
+        for (k, v) in borrowed {
+            if k == "background" {
+                continue;
+            }
+            root.insert(k, Cow::Borrowed(v));
+        }
+        root.insert(
+            "model".to_string(),
+            Cow::Owned(to_raw_value(upstream_model).map_err(|e| e.to_string())?),
+        );
+        root.insert(
+            "stream".to_string(),
+            Cow::Owned(RawValue::from_string("true".to_owned()).map_err(|e| e.to_string())?),
+        );
+        if responses_lite {
+            root.insert(
+                "parallel_tool_calls".to_string(),
+                Cow::Owned(RawValue::from_string("false".to_owned()).map_err(|e| e.to_string())?),
+            );
+        }
+        if let Some(existing_input) = root.get("input")
+            && let Some(updated_input) =
+                crate::responses_ids::normalize_raw_input_field(existing_input)
+        {
+            root.insert("input".to_string(), Cow::Owned(updated_input));
+        }
+        if let Some(inst_id) = installation_id {
+            apply_raw_installation_scope(&mut root, inst_id)?;
+        }
+        root
     };
-    let downstream_stream = root.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    normalize_responses_object(root, upstream_model);
-    serde_json::to_vec(&value)
-        .map(|value| (Bytes::from(value), downstream_stream))
-        .map_err(|error| error.to_string())
+    let mut out = Vec::with_capacity(body.len() + 256);
+    serde_json::to_writer(&mut out, &root).map_err(|error| error.to_string())?;
+    String::from_utf8(out).map_err(|error| error.to_string())
 }
 
 pub fn normalize_response_create_value(value: &mut Value, upstream_model: &str) {
@@ -3246,11 +3587,32 @@ pub fn normalize_response_create_value(value: &mut Value, upstream_model: &str) 
 }
 
 pub fn scope_request_installation(body: &[u8], installation_id: &str) -> Result<Bytes, String> {
-    let mut value: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
-    scope_installation_value(&mut value, installation_id);
-    serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|error| error.to_string())
+    if installation_id.trim().is_empty() {
+        let _: serde::de::IgnoredAny =
+            serde_json::from_slice(body).map_err(|error| error.to_string())?;
+        return Ok(Bytes::copy_from_slice(body));
+    }
+    let borrowed: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        match serde_json::from_slice(body) {
+            Ok(map) => map,
+            Err(error) => {
+                if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+                    return Ok(Bytes::copy_from_slice(body));
+                }
+                return Err(error.to_string());
+            }
+        };
+    let mut root: std::collections::BTreeMap<
+        String,
+        std::borrow::Cow<'_, serde_json::value::RawValue>,
+    > = borrowed
+        .into_iter()
+        .map(|(k, v)| (k, std::borrow::Cow::Borrowed(v)))
+        .collect();
+    apply_raw_installation_scope(&mut root, installation_id)?;
+    let mut out = Vec::with_capacity(body.len() + 128);
+    serde_json::to_writer(&mut out, &root).map_err(|error| error.to_string())?;
+    Ok(Bytes::from(out))
 }
 
 pub fn scope_response_create_installation_value(value: &mut Value, installation_id: &str) {
