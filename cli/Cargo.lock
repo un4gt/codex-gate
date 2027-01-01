@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "faro-cli"
-version = "0.0.71-beta"
+version = "0.0.72-beta"
 dependencies = [
  "base64 0.22.1",
  "clap",
