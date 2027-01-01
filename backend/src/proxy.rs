@@ -1350,11 +1350,27 @@ async fn proxy_request(
             {
                 out_body = rewritten;
                 upstream_service_tier = Some("priority".to_string());
-            } else if let Ok(mut value) = serde_json::from_slice::<Value>(&out_body) {
-                value["service_tier"] = Value::String("priority".into());
-                if let Ok(encoded) = serde_json::to_vec(&value) {
-                    out_body = Bytes::from(encoded);
-                    upstream_service_tier = Some("priority".to_string());
+            } else if let Ok(borrowed) = serde_json::from_slice::<
+                std::collections::BTreeMap<String, &serde_json::value::RawValue>,
+            >(&out_body)
+            {
+                let mut root: std::collections::BTreeMap<
+                    String,
+                    std::borrow::Cow<'_, serde_json::value::RawValue>,
+                > = borrowed
+                    .into_iter()
+                    .map(|(k, v)| (k, std::borrow::Cow::Borrowed(v)))
+                    .collect();
+                if let Ok(priority_raw) = serde_json::value::to_raw_value("priority") {
+                    root.insert(
+                        "service_tier".to_string(),
+                        std::borrow::Cow::Owned(priority_raw),
+                    );
+                    let mut encoded = Vec::with_capacity(out_body.len() + 32);
+                    if serde_json::to_writer(&mut encoded, &root).is_ok() {
+                        out_body = Bytes::from(encoded);
+                        upstream_service_tier = Some("priority".to_string());
+                    }
                 }
             }
         }
@@ -6245,7 +6261,7 @@ impl ProxyTapBody {
             drop(capture);
             drop(inner);
             drop(cfg);
-            util::maybe_trim_allocator_memory(5_000);
+            util::maybe_trim_allocator_memory(1_000);
         });
         Self { receiver }
     }
@@ -6830,11 +6846,13 @@ impl SseParser {
         }
     }
     fn push_bytes(&mut self, data: &Bytes) -> SsePushOut {
-        let events = if self.strict_responses_usage {
-            self.decoder.push_bytes_until_error(data)
-        } else {
-            self.decoder.push_bytes(data)
-        };
+        let need_output_check =
+            !self.done_first_token || self.observation.first_output_kind.is_none();
+        let events = self.decoder.push_bytes_for_observation(
+            data,
+            self.strict_responses_usage,
+            need_output_check,
+        );
         self.observe(events)
     }
     fn non_retryable_terminal(&self) -> bool {
@@ -6843,7 +6861,9 @@ impl SseParser {
             .is_some_and(|(status, _, _)| !should_retry_response_status(status.as_u16() as i32))
     }
     fn finish(&mut self) -> SsePushOut {
-        let events = self.decoder.finish();
+        let need_output_check =
+            !self.done_first_token || self.observation.first_output_kind.is_none();
+        let events = self.decoder.finish_for_observation(need_output_check);
         self.observe(events)
     }
     fn observe(&mut self, events: Vec<Value>) -> SsePushOut {

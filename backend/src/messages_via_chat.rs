@@ -36,8 +36,29 @@ pub fn messages_request_to_chat(
     upstream_model: &str,
     affinity_identity: Option<&AffinityIdentity>,
 ) -> Result<ConvertedRequest, String> {
-    let root = serde_json::from_slice::<Value>(body)
-        .map_err(|error| format!("invalid messages request JSON: {error}"))?;
+    use serde_json::value::{RawValue, to_raw_value};
+    use std::collections::BTreeMap;
+
+    let borrowed: BTreeMap<String, &RawValue> = match serde_json::from_slice(body) {
+        Ok(map) => map,
+        Err(error) => {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+                return Err("messages request must be a JSON object".to_string());
+            }
+            return Err(format!("invalid messages request JSON: {error}"));
+        }
+    };
+
+    let mut meta = Map::new();
+    for (key, raw) in &borrowed {
+        if matches!(key.as_str(), "messages" | "tools" | "system") {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(raw.get())
+            .map_err(|error| format!("invalid messages request JSON: {error}"))?;
+        meta.insert(key.clone(), parsed);
+    }
+    let root = Value::Object(meta);
     let Some(object) = root.as_object() else {
         return Err("messages request must be a JSON object".to_string());
     };
@@ -102,25 +123,32 @@ pub fn messages_request_to_chat(
         chat.insert("reasoning_effort".to_string(), Value::String(effort));
     }
 
-    let mut messages = Vec::new();
-    if let Some(system) = object.get("system").filter(|value| !value.is_null())
-        && let Some(content) = system_content(system, &mut context)
-        && !is_empty_content(&content)
+    let mut messages: Vec<Box<RawValue>> = Vec::new();
+    if let Some(system_raw) = borrowed.get("system")
+        && system_raw.get().trim() != "null"
     {
-        messages.push(json!({ "role": "system", "content": content }));
+        let system: Value = serde_json::from_str(system_raw.get())
+            .map_err(|error| format!("invalid messages request JSON: {error}"))?;
+        if let Some(content) = system_content(&system, &mut context)
+            && !is_empty_content(&content)
+        {
+            messages.push(
+                to_raw_value(&json!({ "role": "system", "content": content }))
+                    .map_err(|error| format!("failed to encode chat request: {error}"))?,
+            );
+        }
     }
-    convert_anthropic_messages(
-        object.get("messages").unwrap_or(&Value::Null),
+    convert_anthropic_messages_raw(
+        borrowed.get("messages").copied(),
         &mut messages,
         &mut context,
-    );
+    )?;
     if messages.is_empty() {
         return Err("messages request has no convertible messages".to_string());
     }
 
-    let tools = convert_tools(object.get("tools"), &mut context);
+    let tools = convert_tools_raw(borrowed.get("tools").copied(), &mut context)?;
     if !tools.is_empty() {
-        chat.insert("tools".to_string(), Value::Array(tools));
         convert_tool_choice(object.get("tool_choice"), &mut chat, &mut context);
     } else if object
         .get("tool_choice")
@@ -137,9 +165,30 @@ pub fn messages_request_to_chat(
             Value::String(identity.derived_prompt_cache_key()),
         );
     }
-    chat.insert("messages".to_string(), Value::Array(messages));
 
-    let encoded = serde_json::to_vec(&Value::Object(chat))
+    let mut chat_raw: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
+    for (key, val) in chat {
+        chat_raw.insert(
+            key,
+            to_raw_value(&val)
+                .map_err(|error| format!("failed to encode chat request: {error}"))?,
+        );
+    }
+    if !tools.is_empty() {
+        chat_raw.insert(
+            "tools".to_string(),
+            to_raw_value(&tools)
+                .map_err(|error| format!("failed to encode chat request: {error}"))?,
+        );
+    }
+    chat_raw.insert(
+        "messages".to_string(),
+        to_raw_value(&messages)
+            .map_err(|error| format!("failed to encode chat request: {error}"))?,
+    );
+
+    let mut encoded = Vec::with_capacity(body.len() + 256);
+    serde_json::to_writer(&mut encoded, &chat_raw)
         .map_err(|error| format!("failed to encode chat request: {error}"))?;
     Ok(ConvertedRequest {
         body: Bytes::from(encoded),
@@ -217,22 +266,29 @@ fn system_content(value: &Value, context: &mut ConversionContext) -> Option<Valu
     }
 }
 
-fn convert_anthropic_messages(
-    input: &Value,
-    messages: &mut Vec<Value>,
+fn convert_anthropic_messages_raw(
+    input: Option<&serde_json::value::RawValue>,
+    messages: &mut Vec<Box<serde_json::value::RawValue>>,
     context: &mut ConversionContext,
-) {
-    let Some(input) = input.as_array() else {
+) -> Result<(), String> {
+    let Some(raw) = input else {
         context.warn("missing_messages");
-        return;
+        return Ok(());
     };
-    for message in input {
+    let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get()) else {
+        context.warn("missing_messages");
+        return Ok(());
+    };
+    let mut local = Vec::with_capacity(4);
+    for item_raw in items {
+        let message: Value = serde_json::from_str(item_raw.get())
+            .map_err(|error| format!("invalid messages request JSON: {error}"))?;
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         match role {
-            "user" => convert_user_message(message, messages, context),
+            "user" => convert_user_message(&message, &mut local, context),
             "assistant" => {
-                if let Some(message) = assistant_message(message, context) {
-                    messages.push(message);
+                if let Some(converted) = assistant_message(&message, context) {
+                    local.push(converted);
                 }
             }
             "system" | "developer" => {
@@ -241,12 +297,19 @@ fn convert_anthropic_messages(
                     .and_then(|content| system_content(content, context))
                     && !is_empty_content(&content)
                 {
-                    messages.push(json!({ "role": "system", "content": content }));
+                    local.push(json!({ "role": "system", "content": content }));
                 }
             }
             _ => context.warn("dropped_unknown_message_role"),
         }
+        for converted in local.drain(..) {
+            messages.push(
+                serde_json::value::to_raw_value(&converted)
+                    .map_err(|error| format!("failed to encode chat request: {error}"))?,
+            );
+        }
     }
+    Ok(())
 }
 
 fn convert_user_message(
@@ -444,50 +507,86 @@ fn tool_use_call(block: &Value, context: &mut ConversionContext) -> Option<Value
     Some(Value::Object(call))
 }
 
-fn convert_tools(tools: Option<&Value>, context: &mut ConversionContext) -> Vec<Value> {
-    let Some(tools) = tools.and_then(Value::as_array) else {
-        return Vec::new();
+fn convert_tools_raw(
+    tools: Option<&serde_json::value::RawValue>,
+    context: &mut ConversionContext,
+) -> Result<Vec<Box<serde_json::value::RawValue>>, String> {
+    use serde_json::value::{RawValue, to_raw_value};
+
+    #[derive(serde::Serialize)]
+    struct ChatFunctionDef<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+        name: &'a str,
+        parameters: &'a RawValue,
+    }
+
+    #[derive(serde::Serialize)]
+    struct ChatToolDef<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<&'a RawValue>,
+        function: ChatFunctionDef<'a>,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
+
+    let Some(tools_raw) = tools else {
+        return Ok(Vec::new());
     };
-    let mut converted = Vec::new();
+    let Ok(tool_slices) = serde_json::from_str::<Vec<&RawValue>>(tools_raw.get()) else {
+        return Ok(Vec::new());
+    };
+    let default_schema = RawValue::from_string(r#"{"properties":{},"type":"object"}"#.to_string())
+        .map_err(|error| format!("failed to encode chat request: {error}"))?;
+    let mut converted = Vec::with_capacity(tool_slices.len());
     let mut names = HashSet::new();
-    for tool in tools {
-        let Some(name) = tool
+    for tool_raw in tool_slices {
+        let Ok(fields) =
+            serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(tool_raw.get())
+        else {
+            context.warn("dropped_tool_without_name");
+            continue;
+        };
+        let Some(name) = fields
             .get("name")
-            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
             .filter(|name| !name.is_empty())
         else {
             context.warn("dropped_tool_without_name");
             continue;
         };
-        if !names.insert(name.to_string()) {
+        if !names.insert(name.clone()) {
             context.warn("dropped_duplicate_tool_name");
             continue;
         }
-        let schema = tool
+        let schema = fields
             .get("input_schema")
-            .filter(|value| value.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-        let mut function = Map::new();
-        function.insert("name".to_string(), Value::String(name.to_string()));
-        if let Some(description) = tool.get("description").and_then(Value::as_str)
-            && !description.is_empty()
-        {
-            function.insert(
-                "description".to_string(),
-                Value::String(description.to_string()),
-            );
-        }
-        function.insert("parameters".to_string(), schema);
-        let mut converted_tool = Map::new();
-        converted_tool.insert("type".to_string(), Value::String("function".into()));
-        converted_tool.insert("function".to_string(), Value::Object(function));
-        if let Some(cache) = cache_control(tool) {
-            converted_tool.insert("cache_control".to_string(), cache);
-        }
-        converted.push(Value::Object(converted_tool));
+            .copied()
+            .filter(|raw| raw.get().trim_start().starts_with('{'))
+            .unwrap_or(&default_schema);
+        let description = fields
+            .get("description")
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+            .filter(|desc| !desc.is_empty());
+        let cache = fields
+            .get("cache_control")
+            .copied()
+            .filter(|raw| raw.get().trim_start().starts_with('{'));
+        let entry = ChatToolDef {
+            cache_control: cache,
+            function: ChatFunctionDef {
+                description: description.as_deref(),
+                name: &name,
+                parameters: schema,
+            },
+            kind: "function",
+        };
+        converted.push(
+            to_raw_value(&entry)
+                .map_err(|error| format!("failed to encode chat request: {error}"))?,
+        );
     }
-    converted
+    Ok(converted)
 }
 
 fn convert_tool_choice(
@@ -737,25 +836,63 @@ fn thinking_block(text: &str) -> Value {
 /// has no Anthropic token-count endpoint, so return a deterministic estimate
 /// instead of failing the request.
 pub fn estimate_messages_input_tokens(body: &[u8]) -> Option<i64> {
-    let root = serde_json::from_slice::<Value>(body).ok()?;
+    use serde_json::value::RawValue;
+
+    let trimmed = body.trim_ascii_start();
+    if !trimmed.starts_with(b"{") {
+        let _ = serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;
+        let tokens = body.len().max(4) / 4;
+        return Some(i64::try_from(tokens.max(1)).unwrap_or(i64::MAX));
+    }
+    let borrowed: std::collections::BTreeMap<String, &RawValue> =
+        serde_json::from_slice(body).ok()?;
     let mut weight = 0usize;
     let mut message_count = 0usize;
     let mut tool_count = 0usize;
-    if let Some(system) = root.get("system") {
-        weight = weight.saturating_add(content_weight(system));
+    if let Some(system_raw) = borrowed.get("system") {
+        let system: Value = serde_json::from_str(system_raw.get()).ok()?;
+        weight = weight.saturating_add(content_weight(&system));
     }
-    if let Some(messages) = root.get("messages").and_then(Value::as_array) {
+    if let Some(messages_raw) = borrowed.get("messages")
+        && let Ok(messages) = serde_json::from_str::<Vec<&RawValue>>(messages_raw.get())
+    {
         message_count = messages.len();
-        for message in messages {
+        for msg_raw in messages {
+            let message: Value = serde_json::from_str(msg_raw.get()).ok()?;
             if let Some(content) = message.get("content") {
                 weight = weight.saturating_add(content_weight(content));
             }
         }
     }
-    if let Some(tools) = root.get("tools").and_then(Value::as_array) {
+    if let Some(tools_raw) = borrowed.get("tools")
+        && let Ok(tools) = serde_json::from_str::<Vec<&RawValue>>(tools_raw.get())
+    {
         tool_count = tools.len();
-        for tool in tools {
-            weight = weight.saturating_add(tool_weight(tool));
+        for tool_raw in tools {
+            if let Ok(fields) = serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(
+                tool_raw.get(),
+            ) {
+                let name = fields
+                    .get("name")
+                    .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                    .unwrap_or_default();
+                let desc = fields
+                    .get("description")
+                    .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                    .unwrap_or_default();
+                weight = weight
+                    .saturating_add(text_weight(&name))
+                    .saturating_add(text_weight(&desc));
+                if let Some(schema_raw) = fields.get("input_schema") {
+                    if schema_raw.get().trim() != "null" {
+                        weight = weight.saturating_add(text_weight(schema_raw.get()));
+                    } else {
+                        weight = weight.saturating_add(4);
+                    }
+                } else {
+                    weight = weight.saturating_add(4);
+                }
+            }
         }
     }
     if weight == 0 {
@@ -803,18 +940,6 @@ fn block_weight(block: &Value) -> usize {
             .saturating_add(8),
         _ => json_weight(block),
     }
-}
-
-fn tool_weight(tool: &Value) -> usize {
-    let mut weight = text_weight(tool.get("name").and_then(Value::as_str).unwrap_or(""));
-    weight = weight.saturating_add(text_weight(
-        tool.get("description")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    ));
-    weight.saturating_add(json_weight(
-        tool.get("input_schema").unwrap_or(&Value::Null),
-    ))
 }
 
 pub fn chat_response_to_messages(body: &[u8], requested_model: &str) -> Result<Bytes, String> {

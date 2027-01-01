@@ -1,10 +1,11 @@
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use time::format_description;
 use time::{Duration, OffsetDateTime};
 
 static LAST_ALLOCATOR_TRIM_MS: AtomicI64 = AtomicI64::new(0);
+static TRAILING_TRIM_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn now_ms() -> i64 {
     let dur = SystemTime::now()
@@ -62,12 +63,27 @@ pub fn trim_allocator_memory() {
     }
 }
 
-/// Rate-limited allocator trim for request/stream completion paths so high-QPS traffic
-/// pays only an atomic load while large-context turns still return free pages promptly.
+/// Rate-limited allocator trim with trailing-edge debounce for request/stream completion paths.
+/// High-QPS traffic pays at most one trim per `min_interval_ms`, while the final turn of a burst
+/// always schedules one trailing trim so idle RSS settles immediately without waiting for new traffic.
 pub fn maybe_trim_allocator_memory(min_interval_ms: i64) {
+    let interval = min_interval_ms.max(0);
     let now = now_ms();
     let prev = LAST_ALLOCATOR_TRIM_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(prev) < min_interval_ms.max(0) {
+    let elapsed = now.saturating_sub(prev);
+    if elapsed < interval {
+        let wait_ms = (interval - elapsed).max(50) as u64;
+        if !TRAILING_TRIM_PENDING.swap(true, Ordering::AcqRel) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    TRAILING_TRIM_PENDING.store(false, Ordering::Release);
+                    trim_allocator_memory();
+                });
+            } else {
+                TRAILING_TRIM_PENDING.store(false, Ordering::Release);
+            }
+        }
         return;
     }
     if LAST_ALLOCATOR_TRIM_MS

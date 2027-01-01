@@ -65,8 +65,32 @@ pub fn responses_request_to_chat(
     upstream_model: &str,
     affinity_identity: Option<&AffinityIdentity>,
 ) -> Result<ConvertedRequest, String> {
-    let root = serde_json::from_slice::<Value>(body)
-        .map_err(|error| format!("invalid responses request JSON: {error}"))?;
+    use serde_json::value::{RawValue, to_raw_value};
+    use std::collections::BTreeMap;
+
+    let borrowed: BTreeMap<String, &RawValue> = match serde_json::from_slice(body) {
+        Ok(map) => map,
+        Err(error) => {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+                return Err("responses request must be a JSON object".to_string());
+            }
+            return Err(format!("invalid responses request JSON: {error}"));
+        }
+    };
+
+    let mut meta = Map::new();
+    for (key, raw) in &borrowed {
+        if matches!(
+            key.as_str(),
+            "input" | "instructions" | "tools" | "additional_tools"
+        ) {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(raw.get())
+            .map_err(|error| format!("invalid responses request JSON: {error}"))?;
+        meta.insert(key.clone(), parsed);
+    }
+    let root = Value::Object(meta);
     let Some(object) = root.as_object() else {
         return Err("responses request must be a JSON object".to_string());
     };
@@ -94,31 +118,38 @@ pub fn responses_request_to_chat(
         ),
     );
 
-    let tools = convert_tools(object, &mut context);
-    if !tools.is_empty() {
-        chat.insert("tools".to_string(), Value::Array(tools));
-    }
+    let tools = convert_tools_raw(
+        borrowed.get("tools").copied(),
+        borrowed.get("additional_tools").copied(),
+        &mut context,
+    )?;
 
-    let mut messages = Vec::new();
-    if let Some(instructions) = object.get("instructions")
-        && !instructions.is_null()
+    let mut messages: Vec<Box<RawValue>> = Vec::new();
+    if let Some(instructions_raw) = borrowed.get("instructions")
+        && instructions_raw.get().trim() != "null"
     {
-        messages.push(json!({
+        let instructions: Value = serde_json::from_str(instructions_raw.get())
+            .map_err(|error| format!("invalid responses request JSON: {error}"))?;
+        let sys_msg = json!({
             "role": "system",
-            "content": response_content_to_chat(instructions, &mut context),
-        }));
+            "content": response_content_to_chat(&instructions, &mut context),
+        });
+        drop(instructions);
+        messages.push(
+            to_raw_value(&sys_msg)
+                .map_err(|error| format!("failed to encode chat request: {error}"))?,
+        );
     }
     let mut conversion_warnings = Vec::new();
-    convert_input(
-        object.get("input").unwrap_or(&Value::Null),
+    convert_input_raw(
+        borrowed.get("input").copied(),
         &context,
         &mut messages,
         &mut conversion_warnings,
-    );
+    )?;
     for warning in conversion_warnings {
         push_warning(&mut context.warnings, &warning);
     }
-    chat.insert("messages".to_string(), Value::Array(messages));
 
     copy_field(object, &mut chat, "temperature", "temperature");
     copy_field(object, &mut chat, "top_p", "top_p");
@@ -168,7 +199,29 @@ pub fn responses_request_to_chat(
     }
     record_unsupported_fields(object, &mut context);
 
-    let encoded = serde_json::to_vec(&Value::Object(chat))
+    let mut chat_raw: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
+    for (key, val) in chat {
+        chat_raw.insert(
+            key,
+            to_raw_value(&val)
+                .map_err(|error| format!("failed to encode chat request: {error}"))?,
+        );
+    }
+    if !tools.is_empty() {
+        chat_raw.insert(
+            "tools".to_string(),
+            to_raw_value(&tools)
+                .map_err(|error| format!("failed to encode chat request: {error}"))?,
+        );
+    }
+    chat_raw.insert(
+        "messages".to_string(),
+        to_raw_value(&messages)
+            .map_err(|error| format!("failed to encode chat request: {error}"))?,
+    );
+
+    let mut encoded = Vec::with_capacity(body.len() + 256);
+    serde_json::to_writer(&mut encoded, &chat_raw)
         .map_err(|error| format!("failed to encode chat request: {error}"))?;
     Ok(ConvertedRequest {
         body: Bytes::from(encoded),
@@ -256,34 +309,48 @@ fn with_cache_control(mut converted: Value, source: &Value) -> Value {
     converted
 }
 
-fn convert_input(
-    input: &Value,
+fn convert_input_raw(
+    input: Option<&serde_json::value::RawValue>,
     context: &ConversionContext,
-    messages: &mut Vec<Value>,
+    messages: &mut Vec<Box<serde_json::value::RawValue>>,
     warnings: &mut Vec<String>,
-) {
-    if let Some(text) = input.as_str() {
-        messages.push(json!({ "role": "user", "content": text }));
-        return;
+) -> Result<(), String> {
+    use serde_json::value::{RawValue, to_raw_value};
+
+    let Some(input_raw) = input else {
+        return Ok(());
+    };
+    let trimmed = input_raw.get().trim();
+    if trimmed == "null" {
+        return Ok(());
     }
-    let Some(items) = input.as_array() else {
-        if !input.is_null() {
-            push_warning(warnings, "dropped_unknown_input");
-        }
-        return;
+    if trimmed.starts_with('"') {
+        let text: String = serde_json::from_str(trimmed)
+            .map_err(|error| format!("invalid responses request JSON: {error}"))?;
+        messages.push(
+            to_raw_value(&json!({ "role": "user", "content": text }))
+                .map_err(|error| format!("failed to encode chat request: {error}"))?,
+        );
+        return Ok(());
+    }
+    let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(trimmed) else {
+        push_warning(warnings, "dropped_unknown_input");
+        return Ok(());
     };
 
     let mut pending_calls = Vec::new();
-    for item in items {
+    for item_raw in items {
+        let item: Value = serde_json::from_str(item_raw.get())
+            .map_err(|error| format!("invalid responses request JSON: {error}"))?;
         let kind = item
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
         if matches!(kind, "function_call" | "custom_tool_call") {
-            pending_calls.push(convert_call_input(item, context));
+            pending_calls.push(convert_call_input(&item, context));
             continue;
         }
-        flush_calls(messages, &mut pending_calls);
+        flush_calls_raw(messages, &mut pending_calls)?;
         match kind {
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -295,7 +362,10 @@ fn convert_input(
                 for warning in local_context.warnings {
                     push_warning(warnings, &warning);
                 }
-                messages.push(json!({ "role": role, "content": content }));
+                messages.push(
+                    to_raw_value(&json!({ "role": role, "content": content }))
+                        .map_err(|error| format!("failed to encode chat request: {error}"))?,
+                );
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let call_id = item
@@ -308,23 +378,30 @@ fn convert_input(
                     .or_else(|| item.get("input"))
                     .cloned()
                     .unwrap_or(Value::String(String::new()));
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": stringify_tool_output(&output),
-                }));
+                messages.push(
+                    to_raw_value(&json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": stringify_tool_output(&output),
+                    }))
+                    .map_err(|error| format!("failed to encode chat request: {error}"))?,
+                );
             }
             "reasoning" => {
-                let text = reasoning_summary_text(item);
+                let text = reasoning_summary_text(&item);
                 if !text.is_empty() {
-                    messages.push(json!({ "role": "assistant", "content": text }));
+                    messages.push(
+                        to_raw_value(&json!({ "role": "assistant", "content": text }))
+                            .map_err(|error| format!("failed to encode chat request: {error}"))?,
+                    );
                 }
             }
             "item_reference" => push_warning(warnings, "dropped_item_reference"),
             _ => push_warning(warnings, "dropped_unknown_input_item"),
         }
     }
-    flush_calls(messages, &mut pending_calls);
+    flush_calls_raw(messages, &mut pending_calls)?;
+    Ok(())
 }
 
 fn convert_call_input(item: &Value, context: &ConversionContext) -> Value {
@@ -356,15 +433,23 @@ fn convert_call_input(item: &Value, context: &ConversionContext) -> Value {
     })
 }
 
-fn flush_calls(messages: &mut Vec<Value>, pending_calls: &mut Vec<Value>) {
+fn flush_calls_raw(
+    messages: &mut Vec<Box<serde_json::value::RawValue>>,
+    pending_calls: &mut Vec<Value>,
+) -> Result<(), String> {
     if pending_calls.is_empty() {
-        return;
+        return Ok(());
     }
-    messages.push(json!({
+    let msg = json!({
         "role": "assistant",
         "content": Value::Null,
         "tool_calls": std::mem::take(pending_calls),
-    }));
+    });
+    messages.push(
+        serde_json::value::to_raw_value(&msg)
+            .map_err(|error| format!("failed to encode chat request: {error}"))?,
+    );
+    Ok(())
 }
 
 fn stringify_tool_output(value: &Value) -> String {
@@ -384,30 +469,57 @@ fn reasoning_summary_text(item: &Value) -> String {
         .join("\n")
 }
 
-fn convert_tools(object: &Map<String, Value>, context: &mut ConversionContext) -> Vec<Value> {
-    let mut definitions = Vec::new();
-    if let Some(tools) = object.get("tools").and_then(Value::as_array) {
-        definitions.extend(tools.iter());
-    }
-    if let Some(tools) = object.get("additional_tools").and_then(Value::as_array) {
-        definitions.extend(tools.iter());
+fn convert_tools_raw(
+    tools: Option<&serde_json::value::RawValue>,
+    additional_tools: Option<&serde_json::value::RawValue>,
+    context: &mut ConversionContext,
+) -> Result<Vec<Box<serde_json::value::RawValue>>, String> {
+    use serde_json::value::{RawValue, to_raw_value};
+
+    #[derive(serde::Deserialize)]
+    struct ToolKindNameProbe {
+        #[serde(rename = "type", default)]
+        kind: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     }
 
-    let reserved_function_names = definitions
+    let mut definitions: Vec<&RawValue> = Vec::new();
+    if let Some(raw) = tools
+        && let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(raw.get())
+    {
+        definitions.extend(items);
+    }
+    if let Some(raw) = additional_tools
+        && let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(raw.get())
+    {
+        definitions.extend(items);
+    }
+    if definitions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let probes: Vec<Option<ToolKindNameProbe>> = definitions
         .iter()
-        .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("function"))
-        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .map(|raw| serde_json::from_str::<ToolKindNameProbe>(raw.get()).ok())
+        .collect();
+
+    let reserved_function_names = probes
+        .iter()
+        .flatten()
+        .filter(|tool| tool.kind.as_deref() == Some("function"))
+        .filter_map(|tool| tool.name.as_deref())
         .map(normalize_tool_name)
         .collect::<HashSet<_>>();
     let mut used = HashSet::new();
-    let mut converted = Vec::new();
-    for (index, tool) in definitions.into_iter().enumerate() {
-        let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut converted: Vec<Box<RawValue>> = Vec::with_capacity(definitions.len());
+    for (index, (tool_raw, probe)) in definitions.into_iter().zip(probes).enumerate() {
+        let kind = probe.as_ref().and_then(|p| p.kind.as_deref()).unwrap_or("");
         match kind {
             "function" => {
-                let name = tool
-                    .get("name")
-                    .and_then(Value::as_str)
+                let name = probe
+                    .as_ref()
+                    .and_then(|p| p.name.as_deref())
                     .unwrap_or("unknown_tool")
                     .to_string();
                 let chat_name = unique_tool_name(&name, index, &mut used);
@@ -417,12 +529,12 @@ fn convert_tools(object: &Map<String, Value>, context: &mut ConversionContext) -
                 context
                     .chat_name_by_response_name
                     .insert(name, chat_name.clone());
-                converted.push(chat_function(tool, &chat_name, None));
+                converted.push(chat_function_raw(tool_raw, &chat_name, None)?);
             }
             "custom" => {
-                let name = tool
-                    .get("name")
-                    .and_then(Value::as_str)
+                let name = probe
+                    .as_ref()
+                    .and_then(|p| p.name.as_deref())
                     .unwrap_or("custom_tool")
                     .to_string();
                 let chat_name = unique_generated_tool_name(
@@ -437,25 +549,23 @@ fn convert_tools(object: &Map<String, Value>, context: &mut ConversionContext) -
                 context
                     .chat_name_by_response_name
                     .insert(name, chat_name.clone());
-                converted.push(chat_function(
-                    tool,
-                    &chat_name,
-                    Some(json!({
-                        "type": "object",
-                        "properties": { "input": { "type": "string" } },
-                        "required": ["input"],
-                        "additionalProperties": false,
-                    })),
-                ));
+                let forced = to_raw_value(&json!({
+                    "type": "object",
+                    "properties": { "input": { "type": "string" } },
+                    "required": ["input"],
+                    "additionalProperties": false,
+                }))
+                .map_err(|error| format!("failed to encode chat request: {error}"))?;
+                converted.push(chat_function_raw(tool_raw, &chat_name, Some(&forced))?);
             }
-            "namespace" => convert_namespace(
-                tool,
+            "namespace" => convert_namespace_raw(
+                tool_raw,
                 index,
                 &mut used,
                 &reserved_function_names,
                 context,
                 &mut converted,
-            ),
+            )?,
             "web_search"
             | "web_search_preview"
             | "file_search"
@@ -469,32 +579,46 @@ fn convert_tools(object: &Map<String, Value>, context: &mut ConversionContext) -
             _ => context.warn("dropped_unknown_tool"),
         }
     }
-    converted
+    Ok(converted)
 }
 
-fn convert_namespace(
-    tool: &Value,
+fn convert_namespace_raw(
+    tool_raw: &serde_json::value::RawValue,
     namespace_index: usize,
     used: &mut HashSet<String>,
     reserved_function_names: &HashSet<String>,
     context: &mut ConversionContext,
-    converted: &mut Vec<Value>,
-) {
-    let namespace = tool
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("namespace")
-        .to_string();
-    let Some(tools) = tool.get("tools").and_then(Value::as_array) else {
+    converted: &mut Vec<Box<serde_json::value::RawValue>>,
+) -> Result<(), String> {
+    use serde_json::value::RawValue;
+
+    let Ok(fields) =
+        serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(tool_raw.get())
+    else {
         context.warn("dropped_empty_namespace");
-        return;
+        return Ok(());
     };
-    for (tool_index, nested) in tools.iter().enumerate() {
-        let name = nested
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("tool")
-            .to_string();
+    let namespace = fields
+        .get("name")
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        .unwrap_or_else(|| "namespace".to_string());
+    let Some(nested_raw) = fields.get("tools") else {
+        context.warn("dropped_empty_namespace");
+        return Ok(());
+    };
+    let Ok(nested_tools) = serde_json::from_str::<Vec<&RawValue>>(nested_raw.get()) else {
+        context.warn("dropped_empty_namespace");
+        return Ok(());
+    };
+    for (tool_index, nested) in nested_tools.into_iter().enumerate() {
+        let name =
+            serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(nested.get())
+                .ok()
+                .and_then(|m| {
+                    m.get("name")
+                        .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                })
+                .unwrap_or_else(|| "tool".to_string());
         let response_name = format!("{namespace}.{name}");
         let chat_name = unique_generated_tool_name(
             &format!("lg_ns_{namespace}_{name}"),
@@ -514,26 +638,52 @@ fn convert_namespace(
         context
             .chat_name_by_response_name
             .insert(response_name, chat_name.clone());
-        converted.push(chat_function(nested, &chat_name, None));
+        converted.push(chat_function_raw(nested, &chat_name, None)?);
     }
+    Ok(())
 }
 
-fn chat_function(tool: &Value, name: &str, forced_parameters: Option<Value>) -> Value {
-    let mut function = Map::new();
-    function.insert("name".to_string(), Value::String(name.to_string()));
-    if let Some(description) = tool.get("description") {
-        function.insert("description".to_string(), description.clone());
+fn chat_function_raw(
+    tool_raw: &serde_json::value::RawValue,
+    name: &str,
+    forced_parameters: Option<&serde_json::value::RawValue>,
+) -> Result<Box<serde_json::value::RawValue>, String> {
+    use serde_json::value::{RawValue, to_raw_value};
+
+    #[derive(serde::Serialize)]
+    struct ChatFnInner<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a RawValue>,
+        name: &'a str,
+        parameters: &'a RawValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strict: Option<&'a RawValue>,
     }
-    function.insert(
-        "parameters".to_string(),
-        forced_parameters
-            .or_else(|| tool.get("parameters").cloned())
-            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-    );
-    if let Some(strict) = tool.get("strict") {
-        function.insert("strict".to_string(), strict.clone());
+
+    #[derive(serde::Serialize)]
+    struct ChatFnOuter<'a> {
+        function: ChatFnInner<'a>,
+        #[serde(rename = "type")]
+        kind: &'static str,
     }
-    json!({ "type": "function", "function": function })
+
+    let fields: std::collections::BTreeMap<String, &RawValue> =
+        serde_json::from_str(tool_raw.get()).unwrap_or_default();
+    let default_params = RawValue::from_string(r#"{"properties":{},"type":"object"}"#.to_string())
+        .map_err(|error| format!("failed to encode chat request: {error}"))?;
+    let parameters = forced_parameters
+        .or_else(|| fields.get("parameters").copied())
+        .unwrap_or(&default_params);
+    to_raw_value(&ChatFnOuter {
+        function: ChatFnInner {
+            description: fields.get("description").copied(),
+            name,
+            parameters,
+            strict: fields.get("strict").copied(),
+        },
+        kind: "function",
+    })
+    .map_err(|error| format!("failed to encode chat request: {error}"))
 }
 
 fn unique_tool_name(base: &str, index: usize, used: &mut HashSet<String>) -> String {
@@ -932,6 +1082,9 @@ impl SseDecoder {
         };
         let event = self.process_line(line.strip_suffix(b"\r").unwrap_or(line));
         buffer.clear();
+        if buffer.capacity() > 32 * 1024 {
+            buffer.shrink_to(8 * 1024);
+        }
         self.buffer = buffer;
         Ok(event)
     }
@@ -982,6 +1135,9 @@ impl SseDecoder {
             data: self.data_lines.join("\n"),
         };
         self.data_lines.clear();
+        if self.data_lines.capacity() > 64 {
+            self.data_lines.shrink_to(16);
+        }
         self.event_bytes = 0;
         Some(event)
     }

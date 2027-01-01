@@ -30,7 +30,38 @@ fn convert_request(
     affinity: Option<&AffinityIdentity>,
     count_tokens: bool,
 ) -> Result<ConvertedRequest, String> {
-    let root: Value = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+    use serde_json::value::{RawValue, to_raw_value};
+
+    #[derive(serde::Serialize)]
+    struct ResponsesToolDef<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+        name: &'a str,
+        parameters: &'a RawValue,
+        strict: bool,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
+
+    let borrowed: BTreeMap<String, &RawValue> = match serde_json::from_slice(body) {
+        Ok(map) => map,
+        Err(err) => {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+                return Err("Messages request must be an object".into());
+            }
+            return Err(err.to_string());
+        }
+    };
+
+    let mut meta = serde_json::Map::new();
+    for (key, raw) in &borrowed {
+        if matches!(key.as_str(), "messages" | "tools" | "system") {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(raw.get()).map_err(|err| err.to_string())?;
+        meta.insert(key.clone(), parsed);
+    }
+    let root = Value::Object(meta);
     let object = root
         .as_object()
         .ok_or("Messages request must be an object")?;
@@ -44,13 +75,17 @@ fn convert_request(
                 .ok_or("Responses conversion requires positive max_tokens")?,
         )
     };
-    let messages = root["messages"]
-        .as_array()
+    let messages_raw = borrowed
+        .get("messages")
         .ok_or("messages must be an array")?;
+    let message_slices: Vec<&RawValue> = serde_json::from_str(messages_raw.get())
+        .map_err(|_| "messages must be an array".to_string())?;
     let mut context = ConversionContext::default();
-    let mut input = Vec::new();
-    for message in messages {
-        let role = field(message, "role")?;
+    let mut input: Vec<Box<RawValue>> = Vec::with_capacity(message_slices.len());
+    for message_raw in message_slices {
+        let message: Value =
+            serde_json::from_str(message_raw.get()).map_err(|err| err.to_string())?;
+        let role = field(&message, "role")?;
         if !matches!(role, "user" | "assistant" | "system") {
             return Err(format!("unsupported Messages role: {role}"));
         }
@@ -69,40 +104,70 @@ fn convert_request(
                     (_, "text") => parts.push(text_part(role, field(block, "text")?)),
                     ("user", "image") => parts.push(input_image(block)?),
                     ("assistant", "tool_use") => {
-                        flush_message(&mut input, &mut parts, role);
+                        flush_message_raw(&mut input, &mut parts, role)?;
                         let args = block["input"]
                             .as_object()
                             .ok_or("tool_use.input must be an object")?;
-                        input.push(json!({
-                            "type": "function_call", "call_id": field(block, "id")?,
-                            "name": field(block, "name")?, "arguments": args_to_string(args)?,
-                        }));
+                        input.push(
+                            to_raw_value(&json!({
+                                "type": "function_call", "call_id": field(block, "id")?,
+                                "name": field(block, "name")?, "arguments": args_to_string(args)?,
+                            }))
+                            .map_err(|err| err.to_string())?,
+                        );
                     }
                     ("user", "tool_result") => {
-                        flush_message(&mut input, &mut parts, role);
+                        flush_message_raw(&mut input, &mut parts, role)?;
                         let output = tool_output(block, &mut context)?;
-                        input.push(json!({
-                            "type": "function_call_output", "call_id": field(block, "tool_use_id")?,
-                            "output": output,
-                        }));
+                        input.push(
+                            to_raw_value(&json!({
+                                "type": "function_call_output", "call_id": field(block, "tool_use_id")?,
+                                "output": output,
+                            }))
+                            .map_err(|err| err.to_string())?,
+                        );
                     }
                     (_, kind) => return Err(format!("unsupported {role} content block: {kind}")),
                 }
             }
         }
-        flush_message(&mut input, &mut parts, role);
+        flush_message_raw(&mut input, &mut parts, role)?;
     }
     if input.is_empty() {
         return Err("Messages request has no convertible input".into());
     }
 
-    let mut out = json!({"model": upstream_model, "input": input});
+    let mut out: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
+    out.insert(
+        "model".into(),
+        to_raw_value(upstream_model).map_err(|err| err.to_string())?,
+    );
+    out.insert(
+        "input".into(),
+        to_raw_value(&input).map_err(|err| err.to_string())?,
+    );
+    drop(input);
+
     if let Some(max_tokens) = max_tokens {
-        out["max_output_tokens"] = json!(max_tokens);
-        out["stream"] = json!(root["stream"].as_bool().unwrap_or(false));
-        out["store"] = json!(false);
+        out.insert(
+            "max_output_tokens".into(),
+            to_raw_value(&max_tokens).map_err(|err| err.to_string())?,
+        );
+        out.insert(
+            "stream".into(),
+            to_raw_value(&root["stream"].as_bool().unwrap_or(false))
+                .map_err(|err| err.to_string())?,
+        );
+        out.insert(
+            "store".into(),
+            to_raw_value(&false).map_err(|err| err.to_string())?,
+        );
     }
-    if let Some(system) = object.get("system").filter(|value| !value.is_null()) {
+    if let Some(system_raw) = borrowed.get("system")
+        && system_raw.get().trim() != "null"
+    {
+        let system: Value =
+            serde_json::from_str(system_raw.get()).map_err(|err| err.to_string())?;
         let instructions = if let Some(text) = system.as_str() {
             text.to_owned()
         } else {
@@ -121,43 +186,81 @@ fn convert_request(
             }
             parts.join("\n\n")
         };
-        out["instructions"] = json!(instructions);
+        drop(system);
+        out.insert(
+            "instructions".into(),
+            to_raw_value(&instructions).map_err(|err| err.to_string())?,
+        );
     }
-    if let Some(tools) = root["tools"].as_array().filter(|tools| !tools.is_empty()) {
-        let mut definitions = Vec::with_capacity(tools.len());
-        for tool in tools {
-            if tool.get("cache_control").is_some() {
+    if let Some(tools_raw) = borrowed.get("tools")
+        && let Ok(tools) = serde_json::from_str::<Vec<&RawValue>>(tools_raw.get())
+        && !tools.is_empty()
+    {
+        let mut definitions: Vec<Box<RawValue>> = Vec::with_capacity(tools.len());
+        for tool_raw in tools {
+            let tool_fields: BTreeMap<String, &RawValue> = serde_json::from_str(tool_raw.get())
+                .map_err(|_| {
+                    "only function tools with an input_schema are supported".to_string()
+                })?;
+            if tool_fields.contains_key("cache_control") {
                 context.warn("dropped_cache_control");
             }
-            let schema = tool["input_schema"]
-                .as_object()
+            let schema = tool_fields
+                .get("input_schema")
+                .copied()
+                .filter(|raw| raw.get().trim_start().starts_with('{'))
                 .ok_or("only function tools with an input_schema are supported")?;
-            let mut definition = json!({
-                "type": "function", "name": field(tool, "name")?, "parameters": schema,
-                "strict": tool["strict"].as_bool().unwrap_or(false),
-            });
-            if let Some(description) = tool["description"].as_str() {
-                definition["description"] = json!(description);
-            }
-            definitions.push(definition);
+            let name: String = tool_fields
+                .get("name")
+                .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                .ok_or_else(|| "missing or invalid name".to_string())?;
+            let strict = tool_fields
+                .get("strict")
+                .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
+                .unwrap_or(false);
+            let description: Option<String> = tool_fields
+                .get("description")
+                .and_then(|raw| serde_json::from_str(raw.get()).ok());
+            definitions.push(
+                to_raw_value(&ResponsesToolDef {
+                    description: description.as_deref(),
+                    name: &name,
+                    parameters: schema,
+                    strict,
+                    kind: "function",
+                })
+                .map_err(|err| err.to_string())?,
+            );
         }
-        out["tools"] = json!(definitions);
+        out.insert(
+            "tools".into(),
+            to_raw_value(&definitions).map_err(|err| err.to_string())?,
+        );
         if let Some(choice) = object.get("tool_choice").filter(|value| !value.is_null()) {
-            out["tool_choice"] = match field(choice, "type")? {
+            let converted_choice = match field(choice, "type")? {
                 "auto" => json!("auto"),
                 "any" => json!("required"),
                 "none" => json!("none"),
                 "tool" => json!({"type": "function", "name": field(choice, "name")?}),
                 kind => return Err(format!("unsupported tool choice: {kind}")),
             };
+            out.insert(
+                "tool_choice".into(),
+                to_raw_value(&converted_choice).map_err(|err| err.to_string())?,
+            );
             if !count_tokens && choice["disable_parallel_tool_use"] == true {
-                out["parallel_tool_calls"] = json!(false);
+                out.insert(
+                    "parallel_tool_calls".into(),
+                    to_raw_value(&false).map_err(|err| err.to_string())?,
+                );
             }
         }
     }
     if count_tokens {
+        let mut encoded = Vec::with_capacity(body.len() + 128);
+        serde_json::to_writer(&mut encoded, &out).map_err(|err| err.to_string())?;
         return Ok(ConvertedRequest {
-            body: Bytes::from(serde_json::to_vec(&out).map_err(|err| err.to_string())?),
+            body: Bytes::from(encoded),
             context,
         });
     }
@@ -165,11 +268,17 @@ fn convert_request(
         && root.pointer("/thinking/type").and_then(Value::as_str) != Some("disabled")
     {
         let effort = if effort == "max" { "xhigh" } else { &effort };
-        out["reasoning"] = json!({"effort": effort});
+        out.insert(
+            "reasoning".into(),
+            to_raw_value(&json!({"effort": effort})).map_err(|err| err.to_string())?,
+        );
     }
     for name in ["temperature", "top_p"] {
         if let Some(value) = object.get(name).filter(|value| !value.is_null()) {
-            out[name] = value.clone();
+            out.insert(
+                name.into(),
+                to_raw_value(value).map_err(|err| err.to_string())?,
+            );
         }
     }
     if let Some(format) = root
@@ -179,9 +288,13 @@ fn convert_request(
         if field(format, "type")? != "json_schema" || !format["schema"].is_object() {
             return Err("invalid structured output format".into());
         }
-        out["text"] = json!({"format": {
-            "type": "json_schema", "name": "response", "schema": format["schema"], "strict": true,
-        }});
+        out.insert(
+            "text".into(),
+            to_raw_value(&json!({"format": {
+                "type": "json_schema", "name": "response", "schema": format["schema"], "strict": true,
+            }}))
+            .map_err(|err| err.to_string())?,
+        );
     }
     if root["stop_sequences"]
         .as_array()
@@ -196,10 +309,15 @@ fn convert_request(
         context.warn("dropped_cache_control");
     }
     if let Some(affinity) = affinity {
-        out["prompt_cache_key"] = json!(affinity.derived_prompt_cache_key());
+        out.insert(
+            "prompt_cache_key".into(),
+            to_raw_value(&affinity.derived_prompt_cache_key()).map_err(|err| err.to_string())?,
+        );
     }
+    let mut encoded = Vec::with_capacity(body.len() + 256);
+    serde_json::to_writer(&mut encoded, &out).map_err(|err| err.to_string())?;
     Ok(ConvertedRequest {
-        body: Bytes::from(serde_json::to_vec(&out).map_err(|err| err.to_string())?),
+        body: Bytes::from(encoded),
         context,
     })
 }
@@ -214,10 +332,16 @@ fn args_to_string(args: &serde_json::Map<String, Value>) -> Result<String, Strin
     serde_json::to_string(args).map_err(|err| err.to_string())
 }
 
-fn flush_message(input: &mut Vec<Value>, parts: &mut Vec<Value>, role: &str) {
+fn flush_message_raw(
+    input: &mut Vec<Box<serde_json::value::RawValue>>,
+    parts: &mut Vec<Value>,
+    role: &str,
+) -> Result<(), String> {
     if !parts.is_empty() {
-        input.push(json!({"type": "message", "role": role, "content": std::mem::take(parts)}));
+        let item = json!({"type": "message", "role": role, "content": std::mem::take(parts)});
+        input.push(serde_json::value::to_raw_value(&item).map_err(|err| err.to_string())?);
     }
+    Ok(())
 }
 
 fn text_part(role: &str, text: &str) -> Value {
@@ -508,7 +632,7 @@ impl ResponsesSseToMessages {
         if self.terminal {
             return Vec::new();
         }
-        let events = self.decoder.push_bytes_until_error(body);
+        let events = self.decoder.push_bytes_until_error_stripping_echoes(body);
         self.process(events)
     }
 
@@ -516,7 +640,7 @@ impl ResponsesSseToMessages {
         if self.terminal {
             return Vec::new();
         }
-        let events = self.decoder.finish();
+        let events = self.decoder.finish_stripping_echoes();
         let mut out = self.process(events);
         out.extend(self.fail_stream("Responses stream ended before a terminal event"));
         out

@@ -278,12 +278,65 @@ pub fn apply_body_overrides(
         return Ok(body);
     }
 
-    let mut value: Value = serde_json::from_slice(&body)
-        .map_err(|error| format!("request body is not valid JSON: {error}"))?;
-    apply_body_overrides_to_value(overrides, target, &mut value, context)?;
-    serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|error| format!("request body overrides could not be encoded: {error}"))
+    let borrowed: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        match serde_json::from_slice(&body) {
+            Ok(map) => map,
+            Err(error) => {
+                if serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_ok() {
+                    let has_set = overrides.body.iter().any(|rule| {
+                        rule.scope.matches(target)
+                            && rule.operation == RequestOverrideOperation::Set
+                    });
+                    if has_set {
+                        return Err("request body overrides require a JSON object body".to_string());
+                    }
+                    return Ok(body);
+                }
+                return Err(format!("request body is not valid JSON: {error}"));
+            }
+        };
+
+    let mut targeted_roots = HashSet::new();
+    for rule in overrides
+        .body
+        .iter()
+        .filter(|rule| rule.scope.matches(target))
+    {
+        let segments = body_path_segments(&rule.path)?;
+        if let Some(first) = segments.first() {
+            targeted_roots.insert(first.clone());
+        }
+    }
+
+    let mut selected = Map::new();
+    let mut root: std::collections::BTreeMap<
+        String,
+        std::borrow::Cow<'_, serde_json::value::RawValue>,
+    > = std::collections::BTreeMap::new();
+    for (key, raw) in borrowed {
+        if targeted_roots.contains(&key) {
+            let parsed: Value = serde_json::from_str(raw.get())
+                .map_err(|error| format!("request body is not valid JSON: {error}"))?;
+            selected.insert(key, parsed);
+        } else {
+            root.insert(key, std::borrow::Cow::Borrowed(raw));
+        }
+    }
+
+    let mut selected_value = Value::Object(selected);
+    apply_body_overrides_to_value(overrides, target, &mut selected_value, context)?;
+    if let Value::Object(updated) = selected_value {
+        for (key, val) in updated {
+            let raw = serde_json::value::to_raw_value(&val)
+                .map_err(|error| format!("request body overrides could not be encoded: {error}"))?;
+            root.insert(key, std::borrow::Cow::Owned(raw));
+        }
+    }
+
+    let mut out = Vec::with_capacity(body.len() + 128);
+    serde_json::to_writer(&mut out, &root)
+        .map_err(|error| format!("request body overrides could not be encoded: {error}"))?;
+    Ok(Bytes::from(out))
 }
 
 pub fn apply_body_overrides_to_value(
@@ -721,5 +774,25 @@ mod tests {
         let decoded = RequestOverrides::from_storage(&overrides.to_storage());
 
         assert_eq!(decoded, overrides);
+    }
+
+    #[test]
+    fn body_overrides_preserve_untouched_raw_field_key_order() {
+        let raw_body = Bytes::from_static(
+            br#"{"model":"gpt-5.4","tools":[{"z_last":1,"a_first":2}],"input":[{"role":"user","content":"hi"}]}"#,
+        );
+        let updated = apply_body_overrides(
+            &codex_overrides(),
+            RequestOverrideTarget::Responses,
+            raw_body,
+            &RequestOverrideContext::with_request_id("req-999"),
+        )
+        .expect("apply body overrides");
+        let text = std::str::from_utf8(&updated).expect("utf8 json");
+        assert!(
+            text.contains(r#""tools":[{"z_last":1,"a_first":2}]"#),
+            "expected untouched tools raw order in {text}"
+        );
+        assert!(text.contains(r#""x-codex-window-id":"req-999""#));
     }
 }

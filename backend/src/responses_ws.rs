@@ -901,7 +901,7 @@ async fn serve_websocket(websocket: hyper_tungstenite::HyperWebsocket, ctx: WsCo
                     }
                 }
                 drop(original_text);
-                util::maybe_trim_allocator_memory(5_000);
+                util::maybe_trim_allocator_memory(1_000);
                 if !turn_complete {
                     close_status = StatusCode::BAD_GATEWAY;
                     close_error_type = Some("websocket_turn_failed".to_string());
